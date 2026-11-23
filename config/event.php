@@ -10,6 +10,6 @@
 return [
     // 示例（待对应模块实现后启用）：
     // 'safety.user_blocked' => [
-    //     [app\modules\chat\listener\CloseConversationOnBlock::class, 'handle'],
+    //     [app\Modules\Chat\Listener\CloseConversationOnBlock::class, 'handle'],
     // ],
 ];

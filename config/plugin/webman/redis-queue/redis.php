@@ -1,8 +1,11 @@
 <?php
 
 /**
- * Redis 7 连接配置（供 webman/redis-queue 与业务缓存使用）。
- * 所有业务 Key 必须带统一前缀 fogport:，见 PROJECT_SPEC.md 第 6 节。
+ * Redis 7 连接配置（仅供 webman/redis-queue 队列插件使用）。
+ *
+ * 与 config/redis.php（业务 Redis）是两套相互独立、不可合并的配置（PROJECT_SPEC.md 3.1.1）：
+ * 本文件只服务队列的投递与消费，业务代码（捞罐池、WS 票据、限流、Pub/Sub 等）一律走 config/redis.php。
+ * Key 统一带 fogport: 前缀，见 PROJECT_SPEC.md 第 6 节。
  */
 return [
     'default' => [

@@ -23,12 +23,11 @@ docker exec fogport-app php webman migrate
 app/
 ├── Modules/          # 业务模块：Identity / Safety / Can / Chat / Notification
 │                     # 模块间只通过 Facade 通信，禁止跨模块读写他人表
-├── Shared/           # 纯技术基础设施：Exception / Middleware / Support / Storage / Realtime
 ├── bootstrap/        # 进程启动引导（Database 注册查询构造器与 Eloquent）
 ├── command/          # webman 命令行命令
 ├── model/            # Eloquent 模型基类
 ├── process/          # 自定义进程：Websocket / Crontab
-├── queue/redis/      # 异步队列消费者（慢 I/O）
+├── queue/redis/      # 异步队列消费者（fast / slow 双进程池）
 └── support/          # 通用工具（UuidV7 等）
 
 database/
@@ -67,13 +66,14 @@ docker exec fogport-app php webman migrate:status               # 查看状态
 
 ## 进程模型
 
-`php start.php start` 拉起 5 类进程，事件循环按进程分派：
+`php start.php start` 拉起 5 类进程（队列消费拆为双进程池），事件循环按进程分派：
 
 | 进程 | 事件循环 | 职责 |
 | --- | --- | --- |
 | `webman` | event (libevent) | 主 HTTP 服务，高频 CRUD |
 | `websocket` | event | WS 长连接（8788） |
-| `task` | **swoole** | 慢 I/O 队列消费（AI 接口、推送、媒体清理） |
+| `consumer_fast` | event | 消费 `push-high` 队列：离线推送，秒级送达 |
+| `consumer_slow` | **swoole** | 消费 `moderation-normal` / `cleanup-low` 队列：三方内容机审、RustFS 媒体清理 |
 | `crontab` | event | 定时修剪捞罐池、清理闪聊队列 |
 | `monitor` | event | 开发期文件热重载 |
 
