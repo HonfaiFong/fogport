@@ -27,10 +27,20 @@ class Database implements Bootstrap
      */
     public static function start(?Worker $worker): void
     {
+        static::register(config('database.connections', []), config('database.default', 'pgsql'));
+    }
+
+    /**
+     * 按传入的连接配置完成装配。与 start() 拆开是为了让 Feature 测试能用独立的测试库复用同一套启动逻辑。
+     *
+     * @param array $connections config/database.php 的 connections 结构
+     * @param string $default 默认连接名
+     * @return void
+     */
+    public static function register(array $connections, string $default): void
+    {
         $capsule = new Capsule(Container::getInstance());
 
-        $connections = config('database.connections', []);
-        $default = config('database.default', 'pgsql');
         foreach ($connections as $name => $config) {
             $capsule->addConnection($config, $name);
         }

@@ -39,7 +39,8 @@
     "symfony/console": "^7.0",
     "robmorgan/phinx": "^0.16",
     "webman/redis": "^2.1",
-    "illuminate/redis": "^11.51"
+    "illuminate/redis": "^11.51",
+    "workerman/http-client": "^3.1"
   },
   "suggest": {
     "ext-event": "For better performance. "

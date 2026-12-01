@@ -2,6 +2,8 @@
 
 namespace app\exception;
 
+use app\support\TraceId;
+use support\exception\NotFoundException;
 use support\Log;
 use Throwable;
 use Webman\Http\Request;
@@ -27,10 +29,17 @@ class Handler extends ExceptionHandler
 
     public function render(Request $request, Throwable $exception): Response
     {
+        // 无匹配路由：框架的 render() 依赖已移除的 translation 组件，且对 JSON 请求返回 HTTP 200 + 另一套信封，
+        // 这里直接按统一信封输出真实的 404。回退路径不经过全局中间件，需要校验或生成 trace_id。
+        if ($exception instanceof NotFoundException) {
+            $traceId = TraceId::resolve($request->header('x-trace-id'));
+
+            return $this->json(ErrorCode::NOT_FOUND, '资源不存在', $traceId, 404)->header('X-Trace-Id', $traceId);
+        }
+
         $traceId = (string) $request->header('x-trace-id', '');
 
-        // 优先尊重异常自带的 render()（如框架的 PageNotFoundException、自定义业务异常）。
-        // 框架默认行为即如此，不可跳过：否则无路由的 404 会被误判成 500。
+        // 其余异常若自带 render()（自定义业务异常），尊重其渲染结果。
         if (method_exists($exception, 'render') && ($response = $exception->render($request))) {
             return $response;
         }

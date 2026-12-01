@@ -1,0 +1,43 @@
+<?php
+
+use app\middleware\AuthMiddleware;
+use app\middleware\RateLimitMiddleware;
+use app\Modules\Identity\Controller\AuthController;
+use app\Modules\Identity\Controller\MeController;
+use Webman\Route;
+
+/**
+ * Identity 模块路由（前缀 /v1）。
+ *
+ * 执行顺序：全局中间件 → 组中间件 → 路由自身中间件（按声明顺序）。
+ * 因此需要登录态的组把 AuthMiddleware 放在组上，user 维度的限流放在具体路由上，才能拿到 userId。
+ * 没有解绑接口：第三方绑定一经建立只能随账号注销一起删除。
+ */
+
+$rateLimit = static fn (string $scene, string $keyMode = 'ip'): RateLimitMiddleware => new RateLimitMiddleware($scene, $keyMode);
+
+Route::group('/v1', static function () use ($rateLimit): void {
+    // ---- 匿名入口 ----
+    Route::post('/auth/social/challenges', [AuthController::class, 'challenge'])
+        ->middleware([new AuthMiddleware(true), $rateLimit('challenge')]);
+    Route::post('/auth/social/{provider}/login', [AuthController::class, 'socialLogin'])->middleware([$rateLimit('exchange')]);
+    Route::post('/auth/register', [AuthController::class, 'register'])->middleware([$rateLimit('register')]);
+    Route::post('/auth/refresh', [AuthController::class, 'refresh'])->middleware([$rateLimit('refresh')]);
+    Route::post('/auth/deletion/requests', [AuthController::class, 'requestDeletion'])->middleware([$rateLimit('exchange')]);
+    Route::post('/auth/deletion/confirm', [AuthController::class, 'confirmDeletion'])->middleware([$rateLimit('exchange')]);
+
+    // ---- 需要登录态 ----
+    Route::group('/auth', static function () use ($rateLimit): void {
+        Route::post('/reauth/{provider}', [AuthController::class, 'reauth'])->middleware([$rateLimit('exchange', 'user')]);
+        Route::post('/logout', [AuthController::class, 'logout']);
+        Route::post('/logout-all', [AuthController::class, 'logoutAll']);
+    })->middleware([new AuthMiddleware()]);
+
+    Route::group('/me', static function () use ($rateLimit): void {
+        Route::get('', [MeController::class, 'show']);
+        Route::patch('', [MeController::class, 'update']);
+        Route::delete('', [MeController::class, 'destroy'])->middleware([$rateLimit('exchange', 'user')]);
+        Route::get('/identities', [MeController::class, 'identities']);
+        Route::post('/identities/{provider}', [MeController::class, 'bind'])->middleware([$rateLimit('exchange', 'user')]);
+    })->middleware([new AuthMiddleware()]);
+});

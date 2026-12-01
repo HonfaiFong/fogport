@@ -31,7 +31,8 @@
 | **对象存储** | RustFS（兼容 S3 协议） | 由**独立设备**提供，不在本地 compose 中启动；通过 `async-aws/s3`（或 `aws/aws-sdk-php`）对接，配置 `path_style_endpoint = true`；客户端走 Presigned URL 直传。SDK 待选型安装 |
 | **实时长连接** | Workerman WebSocket 进程 + Redis Pub/Sub（或 GatewayWorker） | 与 HTTP 同仓库启动，通过 Redis 跨进程路由推送到对应连接 |
 | **消息推送** | 自建统一推送抽象层（`PushChannelInterface`） | 适配 APNs + FCM + 华/米/OV/荣厂商通道，支持分阶段接入 |
-| **鉴权与 ID** | `firebase/php-jwt` + `ramsey/uuid` (UUIDv7) | AccessToken（短效）+ RefreshToken（可吊销）；WS 走一次性 Ticket |
+| **鉴权与 ID** | `firebase/php-jwt` + `ramsey/uuid` (UUIDv7) | AccessToken（短效 JWT）+ RefreshToken（随机 opaque，可吊销）；WS 走一次性 Ticket。详见 `docs/specs/01-identity.md` |
+| **上游 HTTP** | `workerman/http-client` | 第三方登录换取 openid 等上游调用；在 Fiber 协程内以同步写法等待，不阻塞 Event Worker |
 
 ### 2.2 Webman 多进程拓扑（`config/process.php`）
 
@@ -64,6 +65,10 @@
 3. `swoole` 的 `swoole-curl` 组件在编译期需要 `libcurl4-openssl-dev` 与 `libssl-dev`。
 4. `webman/redis-queue` 插件自带的 `consumer` 进程必须设为 `enable => false`（见 `config/plugin/webman/redis-queue/process.php`），队列消费统一由 `consumer_fast` / `consumer_slow` 双池承担，避免两批消费者争抢同一队列且事件循环驱动不一致。
 5. **本项目禁用 Session**：`config/bootstrap.php` 刻意不注册 `support\bootstrap\Session`，`config/session.php` 已删除。登录态一律由 JWT（AccessToken + RefreshToken）承载，**严禁使用** `$request->session()` 存储验证码或登录态。
+6. **HTTP Worker 的协程包裹**：`webman` 进程仍使用 Event 循环，但 webman 在该循环下以同步回调处理请求。为了在等待第三方登录上游（`workerman/http-client`）时不阻塞 Worker，`app\process\Http::onMessage()` 把每个请求放进一个原生 Fiber 协程。唯一的挂起点是上游调用；PDO / phpredis 的同步 I/O 行为不变，**严禁在数据库事务内触发任何上游调用**。
+7. **`.env` 覆盖进程环境变量**：每个 Worker 启动时框架会用可变模式重新加载项目 `.env`，其中的值会覆盖容器 / 进程注入的同名环境变量。配置必须落在 `.env`，或保证部署环境没有 `.env` 文件。
+8. **请求对象会被缓存复用**：Workerman 把处理完的请求对象 `destroy()` 后作为模板缓存，报文相同的下一个请求直接复用它，而 `destroy()` 只清理 `context / properties / connection`。任何挂在请求上的状态都必须放进 `$request->context`（登录态见 `support\Request::setIdentity()`），**严禁给请求对象声明属性来存放请求态**。
+9. **`APP_DEBUG` 默认关闭**：`config/app.php` 的 `debug` 由 `APP_DEBUG` 解析，未设置或无法识别一律为 false；生产兜底错误只返回固定提示与 `trace_id`，完整堆栈只进日志。
 
 ### 2.4 队列双层隔离策略（防队头阻塞）
 
@@ -109,10 +114,10 @@ fogport/
 │   │   └── Database.php         # 注册 Capsule：查询构造器 / Eloquent / DB Facade
 │   ├── command/                 # CLI：migrate / migrate:rollback / migrate:status
 │   ├── exception/               # BusinessException / ErrorCode / 全局 Handler（统一 7.1 响应格式）
-│   ├── middleware/              # TraceId / TrustedProxyIp / Auth / RateLimit（禁写业务逻辑）
+│   ├── middleware/              # TraceId / Auth / RateLimit（实例进程内复用，禁止保存请求态）
 │   ├── model/
 │   │   └── Model.php            # 唯一 Eloquent 基类（UUIDv7 主键约定），禁止放具体业务表模型
-│   ├── process/                 # 自定义进程：Http / Websocket / Crontab / Monitor
+│   ├── process/                 # 自定义进程：Http（Fiber 协程包裹）/ Websocket / Crontab / Monitor
 │   ├── queue/redis/             # 异步队列消费入口（薄壳，仅反序列化并委托 Module Service）
 │   │   ├── fast/
 │   │   │   └── PushConsumer.php        # 队列 push-high（离线推送，秒级送达）
@@ -121,12 +126,18 @@ fogport/
 │   │       └── CleanupConsumer.php     # 队列 cleanup-low（RustFS 媒体清理）
 │   ├── support/                 # 全局纯技术基础设施（禁止写业务逻辑）
 │   │   ├── UuidV7.php           # UUIDv7 生成
-│   │   ├── ApiResponse.php      # 统一响应封装（待建）
+│   │   ├── ApiResponse.php      # 统一成功响应封装（失败响应由 Exception Handler 生成）
+│   │   ├── RateLimiter.php      # Redis 固定窗口限流
 │   │   ├── HmacSigner.php       # 签名工具（待建）
 │   │   ├── Storage/             # RustFsSigner：生成直传 Presigned URL 与访问 URL（待建）
 │   │   └── Realtime/            # RealtimePusher：向 Redis Pub/Sub 发布推送指令（待建）
 │   └── Modules/                 # 业务域（跨模块只能经 Facade + webman/event）
-│       ├── Identity/            # [模块1] 登录认证、真身资料、分身卡、WS票据、出口脱敏 Presenter
+│       ├── Identity/            # [模块1] 第三方登录（微信/QQ）、双 Token 会话、真身资料、绑定与注销、出口脱敏 Presenter
+│       │   ├── Controller/      # AuthController / MeController（+ 模块基类：入参校验与按请求装配）
+│       │   ├── Service/         # TokenService / TicketStore / AuthService / AccountService
+│       │   ├── Social/          # 微信 / QQ 上游网关：Provider + 传输层
+│       │   ├── Model/ Presenter/ DTO/
+│       │   └── routes.php       # 由 config/route.php 引入
 │       ├── Safety/              # [模块2] 双向拉黑、敏感词初筛、举报与众包 Shadowban、多维封禁
 │       ├── Can/                 # [模块3] 情绪之海、罐头/评论 CRUD、单帖匿名映射、捞罐算法、媒体直传
 │       ├── Chat/                # [模块4] 私聊会话、seq 增量同步、亮真身状态机、闪聊撮合、WS 处理器
@@ -262,9 +273,10 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 
 | 所属模块 | 表名 | 核心字段与关键约束 |
 | --- | --- | --- |
-| **Identity** | `users` | `id`, `phone_hash (UNIQUE)`, `nickname`, `avatar_key`, `bio`, `gender`, `trust_score (default 10)`, `is_guardian (bool)`, `status (1正常/2禁言/3封禁)`, `created_at` |
+| **Identity** | `users` | `id`, `nickname`, `avatar_key`, `bio`, `gender`, `trust_score (default 10)`, `is_guardian (bool)`, `status (1正常/2禁言/3封禁)`, `terms_version`, `privacy_version`, `terms_accepted_at`, `created_at`；手机号登录已下线，`phone_hash` 由迁移移除 |
+| **Identity** | `user_social_identities` | `id`, `user_id (FK CASCADE)`, `provider (wechat/qq)`, `app_id`, `openid`, `created_at`；`UNIQUE(provider,app_id,openid)`、`UNIQUE(user_id,provider)`。不存第三方 token |
 | **Identity** | `personas` | `id`, `user_id`, `alias_name`, `avatar_code`, `mood_tag`, `is_ephemeral`, `is_deleted`, `created_at` |
-| **Identity** | `user_refresh_tokens` | `id`, `user_id`, `token_hash (UNIQUE)`, `device_id`, `expires_at`, `revoked_at` |
+| **Identity** | `user_refresh_tokens` | `id`（即 Access Token 的 `sid`）, `user_id`, `token_hash (UNIQUE，SHA-256)`, `device_id`, `expires_at`, `revoked_at` |
 | **Identity** | `user_push_devices` | `id`, `user_id`, `platform (ios/android)`, `vendor (apns/fcm/huawei/xiaomi/oppo/vivo/honor)`, `push_token`, `device_id`, `updated_at`；`UNIQUE(device_id, vendor)` |
 | **Can** | `seas` | `id (SMALLINT)`, `slug (UNIQUE)`, `name`, `warning_banner`, `allow_real_only`, `sort_order` |
 | **Can** | `cans` | `id`, `sea_id`, `author_user_id`, `identity_mode`, `persona_id`, `author_snapshot (JSONB)`, `content`, `media_items (JSONB)`, `visibility (PUBLIC/PRIVATE/SHADOW_HIDDEN/DELETED)`, `allow_comment`, `show_guardian`, `like_count`, `reply_count`, `created_at` |
@@ -276,7 +288,7 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | **Chat** | `messages` | `id`, `conversation_id`, `seq (BIGINT)`, `sender_user_id`, `msg_type (TEXT/IMAGE/VOICE/SYSTEM_REVEAL)`, `body (JSONB)`, `client_msg_id`, `created_at`；`UNIQUE(conversation_id, seq)`，`UNIQUE(conversation_id, sender_user_id, client_msg_id)` |
 | **Safety** | `user_blocks` | `PK(blocker_user_id, blocked_user_id)`, `source_context`, `created_at` + 反向联合索引 |
 | **Safety** | `reports` | `id`, `reporter_id`, `target_type`, `target_id`, `target_user_id`, `reason (YP/HARASSMENT/AD/PORN)`, `weight`, `status`, `created_at`；`UNIQUE(reporter_id, target_type, target_id)` |
-| **Safety** | `banned_fingerprints` | `id`, `type (PHONE_HASH/DEVICE_ID)`, `value_hash (UNIQUE)`, `reason`, `expires_at` |
+| **Safety** | `banned_fingerprints` | `id`, `type (DEVICE_ID)`, `value_hash (UNIQUE)`, `reason`, `expires_at`；`PHONE_HASH` 类型随手机号登录下线作废，跨注销的封禁标识保留方案待定（见 `docs/specs/01-identity.md`） |
 | **Notification** | `notifications` | `id`, `user_id`, `type`, `payload (JSONB 脱敏后)`, `is_read`, `created_at` |
 
 ---
@@ -287,8 +299,8 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 
 | Key 格式 | 数据结构 | TTL | 用途说明 |
 | --- | --- | --- | --- |
-| `fogport:sms:code:{phone_hash}` | String | 5 min | 登录短信验证码 |
-| `fogport:rl:{scene}:{key}` | String / ZSET | 按窗口 | 短信、发帖、举报、闪聊分级限流 |
+| `fogport:auth:ticket:{kind}:{nonce}` | String (JSON) | 5 min | Identity 一次性票据：`challenge`（第三方登录挑战）/ `register` / `reauth` / `deletion`；消费用 Lua 原子完成，见 `docs/specs/01-identity.md` |
+| `fogport:rl:{scene}:{key}` | String / ZSET | 按窗口 | 第三方登录、发帖、举报、闪聊分级限流 |
 | `fogport:ws:ticket:{nonce}` | String (JSON) | 30 sec | WS 一次性建连票据（校验时必须用 `GETDEL` 原子消费防重放） |
 | `fogport:ws:online:{user_id}` | Set | 动态续期 | 记录用户在线状态/所在节点标识，用于闪聊在线校验与离线 Push 判定 |
 | `fogport:ws:bus` | Pub/Sub Channel | 持久 | HTTP 进程向 WS 进程推送实时帧的广播通道 |
@@ -312,17 +324,23 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 }
 ```
 
+带请求体的接口只接受 `Content-Type: application/json`（或 `application/*+json`）且内容为 JSON 对象；表单编码、非法 JSON、`null`、列表一律 400。`trace_id` 由全局 `TraceIdMiddleware` 生成或透传，无匹配路由返回同信封的 404。
+
 ### 7.2 REST API 清单（前缀 `/v1`）
 
 | 模块 | Method & Path | 核心职责 |
 | --- | --- | --- |
-| **Auth** | `POST /auth/sms/send` | 发送短信验证码（IP + 手机号限流） |
-| **Auth** | `POST /auth/login` | 手机号验证码登录/注册，校验封禁指纹，签发双 Token |
-| **Auth** | `POST /auth/refresh` / `POST /auth/logout` | 刷新 Token / 吊销当前设备 RefreshToken |
-| **Identity** | `GET/PATCH /me` | 获取/更新真身主页资料 |
-| **Identity** | `GET/POST/PATCH/DELETE /personas` | 分身卡列表与管理 |
-| **Identity** | `PUT /devices/push-token` | 上报客户端平台、厂商（APNs/FCM/华米OV荣）与 Push Token |
-| **Identity** | `GET /users/{userId}` | 查看指定用户的真身公开主页（校验双向拉黑） |
+| **Auth** | `POST /auth/social/challenges` | 签发第三方登录挑战（5 分钟一次性；`login` 匿名，`bind` / `reauth` 需登录态，`delete` 供封禁账号注销） |
+| **Auth** | `POST /auth/social/{provider}/login` | 微信 `code` / QQ `access_token` 换已验证身份；已绑定签发双 Token，未绑定只发注册票据 |
+| **Auth** | `POST /auth/register` | 确认协议 / 隐私版本后注册（事务内创建 用户 + 绑定 + 会话，新建 201；撞上同一身份的并发注册时复用已有账号 200） |
+| **Auth** | `POST /auth/refresh` / `POST /auth/logout` / `POST /auth/logout-all` | 刷新（事务内校验账号状态并轮换）/ 吊销当前会话 / 全端退出 |
+| **Auth** | `POST /auth/reauth/{provider}` | 重新验证已有绑定，签发只能用于 `action`（`bind` / `delete`）的操作票据 |
+| **Auth** | `POST /auth/deletion/requests` / `POST /auth/deletion/confirm` | 被封禁账号的注销申请与确认（不签发会话） |
+| **Identity** | `GET/PATCH /me` / `DELETE /me` | 获取 / 更新真身资料（仅 nickname、bio、gender；请求体必须是严格 JSON 对象）/ 注销（需 `action: delete` 的重新验证票据） |
+| **Identity** | `GET /me/identities` / `POST /me/identities/{provider}` | 第三方绑定列表（`provider`、`linked_at`）/ 绑定新平台（无解绑接口） |
+| **Identity** | `GET/POST/PATCH/DELETE /personas` | 分身卡列表与管理（待建） |
+| **Identity** | `PUT /devices/push-token` | 上报客户端平台、厂商（APNs/FCM/华米OV荣）与 Push Token（待建） |
+| **Identity** | `GET /users/{userId}` | 查看指定用户的真身公开主页（校验双向拉黑；Safety 可用后开放） |
 | **Can** | `GET /seas` | 获取情绪之海列表及各板块顶部雷区预警 |
 | **Can** | `GET/POST /cans` | 按情绪海分页游标浏览罐头 / 发布新罐头（支持真身或分身） |
 | **Can** | `POST /cans/pick` | **随机捞罐头**（消费 Redis 权重池 + 去重 + 过滤黑名单） |

@@ -14,11 +14,44 @@
 
 namespace support;
 
+use app\exception\BusinessException;
+use app\exception\ErrorCode;
+
 /**
  * Class Request
  * @package support
  */
 class Request extends \Webman\Http\Request
 {
+    /** 登录态在 $context 中的键 */
+    private const IDENTITY_KEY = 'identity';
 
+    /**
+     * 写入当前请求的登录态（AuthMiddleware）。
+     *
+     * Workerman 会把处理完的请求对象 destroy() 后作为模板缓存，报文相同的下一个请求直接复用它；
+     * destroy() 只清理 context / properties / connection，所以登录态必须放在 $context 里，
+     * 放在声明属性上会跨请求残留。登录态也只存在于请求对象上，严禁转移到静态属性或单例中（PROJECT_SPEC.md 1.2 红线 2）。
+     */
+    public function setIdentity(string $userId, string $sessionId): void
+    {
+        $this->context[self::IDENTITY_KEY] = ['user_id' => $userId, 'sid' => $sessionId];
+    }
+
+    public function clearIdentity(): void
+    {
+        unset($this->context[self::IDENTITY_KEY]);
+    }
+
+    /** @return array{user_id: string, sid: string}|null */
+    public function identity(): ?array
+    {
+        return $this->context[self::IDENTITY_KEY] ?? null;
+    }
+
+    /** 受保护路由上的登录态；路由漏挂 AuthMiddleware 时按未登录处理，而不是带着空身份继续执行 */
+    public function requireIdentity(): array
+    {
+        return $this->identity() ?? throw new BusinessException(ErrorCode::UNAUTHORIZED, '', 401);
+    }
 }

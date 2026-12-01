@@ -1,0 +1,219 @@
+<?php
+
+namespace tests\Feature\Identity;
+
+use app\exception\ErrorCode;
+use app\Modules\Identity\Service\TicketStore;
+use Illuminate\Support\Facades\DB;
+use PHPUnit\Framework\Attributes\DataProvider;
+use tests\Support\IdentityTestApp;
+
+/**
+ * 重新验证、绑定（含冲突）、注销与重注册（真实 PostgreSQL + Redis，上游为桩）。
+ */
+final class BindingTest extends IdentityTestCase
+{
+    public function testReauthMustDeclareBindOrDeleteAndMapToOwnExistingBinding(): void
+    {
+        $session = $this->registerVia('wechat', 'alice');
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $reauth = fn (string $credential, string $action): array => $this->auth->reauth(
+            'wechat', $this->auth->createChallenge('wechat', TicketStore::PURPOSE_REAUTH, $userId, $sid)['challenge'], $credential, $userId, $sid, $action,
+        );
+
+        // 用途必须是 bind / delete 之一
+        $this->assertBusinessError(fn () => $reauth('alice', 'login'), ErrorCode::INVALID_PARAM, 400);
+        $this->assertBusinessError(fn () => $reauth('alice', ''), ErrorCode::INVALID_PARAM, 400);
+
+        // 凭据对应的不是本人绑定的那个身份
+        $this->assertBusinessError(fn () => $reauth('mallory', TicketStore::ACTION_BIND), ErrorCode::FORBIDDEN, 403, '平台凭据必须映射到本人已有绑定');
+
+        // 尚未绑定的平台不能用于重新验证
+        $this->assertBusinessError(fn () => $this->reauthTicket($session, 'qq', 'alice', TicketStore::ACTION_BIND), ErrorCode::FORBIDDEN, 403);
+
+        $result = $reauth('alice', TicketStore::ACTION_DELETE);
+        $this->assertSame(['reauth_ticket', 'expires_in'], array_keys($result));
+        $this->assertSame(300, $result['expires_in']);
+    }
+
+    public function testReauthTicketIsBoundToSessionActionAndSingleUse(): void
+    {
+        $session = $this->registerVia();
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $otherSid = $this->sidOf($this->loginVia());
+        $bind = fn (string $ticket, ?string $sessionId = null) => $this->account->bind(
+            $userId, $sessionId ?? $sid, 'qq', $ticket, $this->bindChallenge($userId, $sessionId ?? $sid, 'qq'), 'alice-qq',
+        );
+        $remove = fn (string $ticket) => $this->account->delete($userId, $sid, $ticket);
+
+        // 另一会话不能使用这张票据；上一步的失败已经把票据作废
+        $ticket = $this->reauthTicket($session);
+        $this->assertBusinessError(fn () => $bind($ticket, $otherSid), ErrorCode::SOCIAL_TICKET_INVALID, 400, '票据绑定了发起重新验证的那个会话');
+        $this->assertBusinessError(fn () => $bind($ticket), ErrorCode::SOCIAL_TICKET_INVALID, 400, '被错误尝试过的票据已经作废');
+
+        // 用途：为注销签发的票据不能用来绑定，为绑定签发的票据不能用来注销
+        $ticket = $this->reauthTicket($session, 'wechat', 'alice', TicketStore::ACTION_DELETE);
+        $this->assertBusinessError(fn () => $bind($ticket), ErrorCode::SOCIAL_TICKET_INVALID, 400, '注销用途的票据不能绑定');
+        $ticket = $this->reauthTicket($session);
+        $this->assertBusinessError(fn () => $remove($ticket), ErrorCode::SOCIAL_TICKET_INVALID, 400, '绑定用途的票据不能注销');
+        $this->assertSame(1, static::rowCount('users'), '用途不符的尝试不能注销账号');
+        $this->assertSame(1, static::rowCount('user_social_identities'), '用途不符的尝试不能写入绑定');
+
+        // 正常使用一次
+        $this->account->bind($userId, $sid, 'qq', $this->reauthTicket($session), $this->bindChallenge($userId, $sid, 'qq'), 'alice-qq');
+        $this->assertSame(['qq', 'wechat'], array_column($this->account->identities($userId)['identities'], 'provider'));
+    }
+
+    public function testBindIsIdempotentForSameIdentityAndConflictsForAnother(): void
+    {
+        $session = $this->registerVia('wechat', 'alice');
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $bind = fn (string $provider, string $credential): array => $this->account->bind(
+            $userId, $sid, $provider, $this->reauthTicket($session), $this->bindChallenge($userId, $sid, $provider), $credential,
+        );
+
+        $this->assertSame(['wechat'], array_column($bind('wechat', 'alice')['identities'], 'provider'), '与当前同一身份重复绑定幂等成功');
+        $this->assertBusinessError(fn () => $bind('wechat', 'alice-2'), ErrorCode::SOCIAL_IDENTITY_CONFLICT, 409, '同平台另一身份冲突');
+        $this->assertSame(1, static::rowCount('user_social_identities'), '冲突不能留下绑定');
+
+        $this->assertSame(['qq', 'wechat'], array_column($bind('qq', 'alice-qq')['identities'], 'provider'));
+        $this->assertSame(['qq', 'wechat'], array_column($bind('qq', 'alice-qq')['identities'], 'provider'), 'qq 同一身份重复绑定幂等');
+        $this->assertSame(['provider', 'linked_at'], array_keys($this->account->identities($userId)['identities'][0]));
+        $this->assertBusinessError(fn () => $bind('qq', 'alice-qq-2'), ErrorCode::SOCIAL_IDENTITY_CONFLICT, 409);
+    }
+
+    public function testIdentityBoundToAnotherAccountIsRejected(): void
+    {
+        $this->registerVia('wechat', 'shared');
+        $session = $this->registerVia('qq', 'bob');
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+
+        // bob 没有微信绑定，想把 alice 的微信身份绑到自己账号上
+        $this->assertBusinessError(
+            fn () => $this->account->bind(
+                $userId, $sid, 'wechat',
+                $this->reauthTicket($session, 'qq', 'bob'), $this->bindChallenge($userId, $sid, 'wechat'), 'shared',
+            ),
+            ErrorCode::SOCIAL_IDENTITY_CONFLICT, 409,
+        );
+        $this->assertSame(['qq'], array_column($this->account->identities($userId)['identities'], 'provider'));
+        $this->assertSame(2, static::rowCount('user_social_identities'));
+    }
+
+    public function testBindWithRejectedCredentialBurnsBothTickets(): void
+    {
+        $session = $this->registerVia();
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $ticket = $this->reauthTicket($session);
+        $challenge = $this->bindChallenge($userId, $sid, 'qq');
+
+        $this->assertBusinessError(
+            fn () => $this->account->bind($userId, $sid, 'qq', $ticket, $challenge, 'reject:bad-token'),
+            ErrorCode::SOCIAL_CREDENTIAL_REJECTED, 400,
+        );
+        // 平台拒绝之后票据与挑战都已作废，必须重新走一次重新验证
+        $this->assertBusinessError(
+            fn () => $this->account->bind($userId, $sid, 'qq', $ticket, $challenge, 'alice-qq'),
+            ErrorCode::SOCIAL_CHALLENGE_INVALID, 400,
+        );
+        $this->assertSame(1, static::rowCount('user_social_identities'));
+    }
+
+    public static function sessionEndMethods(): array
+    {
+        return ['只退出当前会话' => ['revoke'], '全端退出' => ['revokeAll']];
+    }
+
+    /** 票据与挑战都已通过校验，失效发生在等待上游期间 */
+    #[DataProvider('sessionEndMethods')]
+    public function testBindIsRejectedWhenSessionEndsWhileWaitingForUpstream(string $method): void
+    {
+        $session = $this->registerVia();
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $this->providers['qq']->onVerify = function () use ($method, $userId, $sid): void {
+            $this->tokens->{$method}($userId, $sid);
+        };
+
+        $this->assertBusinessError(
+            fn () => $this->account->bind($userId, $sid, 'qq', $this->reauthTicket($session), $this->bindChallenge($userId, $sid, 'qq'), 'alice-qq'),
+            ErrorCode::TOKEN_REVOKED, 401, '等待上游期间会话失效后不能写入绑定',
+        );
+        $this->assertSame(['alice-qq'], $this->providers['qq']->verified, '上游确实已被调用');
+        $this->assertSame(1, static::rowCount('user_social_identities'), '不能留下绑定');
+    }
+
+    public function testBindIsRejectedWhenAccountIsBannedWhileWaitingForUpstream(): void
+    {
+        $session = $this->registerVia();
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $this->providers['qq']->onVerify = fn () => $this->ban($userId);
+
+        $this->assertBusinessError(
+            fn () => $this->account->bind($userId, $sid, 'qq', $this->reauthTicket($session), $this->bindChallenge($userId, $sid, 'qq'), 'alice-qq'),
+            ErrorCode::ACCOUNT_BANNED, 403, '等待上游期间被封禁后不能写入绑定',
+        );
+        $this->assertSame(['alice-qq'], $this->providers['qq']->verified);
+        $this->assertSame(1, static::rowCount('user_social_identities'));
+    }
+
+    public function testDeleteRequiresDeletePurposeReauthTicketAndCascadesAllIdentityData(): void
+    {
+        $session = $this->registerVia();
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+
+        $this->assertBusinessError(
+            fn () => $this->account->delete($userId, $sid, self::randomNonce()),
+            ErrorCode::SOCIAL_TICKET_INVALID, 400, '没有有效票据不能注销',
+        );
+
+        DB::table('personas')->insert([
+            'id' => '019a0000-0000-7000-8000-0000000000a1', 'user_id' => $userId, 'alias_name' => '分身', 'created_at' => '2026-12-01 00:00:00+00',
+        ]);
+        DB::table('user_push_devices')->insert([
+            'id' => '019a0000-0000-7000-8000-0000000000a2', 'user_id' => $userId, 'platform' => 'ios', 'vendor' => 'apns',
+            'push_token' => 'tok', 'device_id' => 'dev-1', 'updated_at' => '2026-12-01 00:00:00+00',
+        ]);
+        $this->loginVia();
+        $this->assertSame(2, static::rowCount('user_refresh_tokens'));
+
+        $this->account->delete($userId, $sid, $this->reauthTicket($session, 'wechat', 'alice', TicketStore::ACTION_DELETE));
+
+        foreach (['users', 'personas', 'user_push_devices', 'user_refresh_tokens', 'user_social_identities'] as $table) {
+            $this->assertSame(0, static::rowCount($table), "$table 应随账号级联删除");
+        }
+        $this->assertBusinessError(fn () => $this->tokens->authenticate($session['access_token']), ErrorCode::TOKEN_REVOKED, 401, '注销后旧 Access Token 失效');
+    }
+
+    public function testDeletedIdentityMustRegisterAgainWithNewUuid(): void
+    {
+        $first = $this->registerVia('wechat', 'alice');
+        $this->account->delete($first['user']['id'], $this->sidOf($first), $this->reauthTicket($first, 'wechat', 'alice', TicketStore::ACTION_DELETE));
+
+        $afterDeletion = $this->loginVia('wechat', 'alice');
+        $this->assertArrayHasKey('registration_ticket', $afterDeletion, '注销后同一外部身份不能直接登录');
+        $this->assertSame(0, static::rowCount('users'));
+
+        $config = IdentityTestApp::config();
+        $reborn = $this->auth->register($afterDeletion['registration_ticket'], $config['terms_version'], $config['privacy_version'])['data'];
+        $this->assertNotSame($first['user']['id'], $reborn['user']['id'], '重新注册得到新的 UUID');
+        $this->assertSame(1, static::rowCount('users'));
+    }
+
+    private function bindChallenge(string $userId, string $sessionId, string $provider): string
+    {
+        return $this->auth->createChallenge($provider, TicketStore::PURPOSE_BIND, $userId, $sessionId)['challenge'];
+    }
+
+    private static function randomNonce(): string
+    {
+        return rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+    }
+}

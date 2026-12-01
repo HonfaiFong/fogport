@@ -21,13 +21,19 @@ final class ErrorCode
     public const INTERNAL_ERROR = 10006;
 
     // ===== Identity 2xxxx =====
-    public const SMS_CODE_INVALID = 20001;
-    public const SMS_SEND_TOO_FREQUENT = 20002;
+    // 20001 / 20002 原为短信验证码错误，手机号登录已下线，编号保留不复用
     public const TOKEN_EXPIRED = 20003;
     public const TOKEN_REVOKED = 20004;
     public const ACCOUNT_BANNED = 20005;
     public const PERSONA_NOT_FOUND = 20006;
     public const PERSONA_LIMIT_EXCEEDED = 20007;
+    public const SOCIAL_CHALLENGE_INVALID = 20008;
+    public const SOCIAL_TICKET_INVALID = 20009;
+    public const SOCIAL_PROVIDER_UNAVAILABLE = 20010;
+    public const SOCIAL_UPSTREAM_ERROR = 20011;
+    public const SOCIAL_IDENTITY_CONFLICT = 20012;
+    public const TERMS_VERSION_MISMATCH = 20013;
+    public const SOCIAL_CREDENTIAL_REJECTED = 20014;
 
     // ===== Safety 3xxxx =====
     public const CONTENT_BLOCKED = 30001;

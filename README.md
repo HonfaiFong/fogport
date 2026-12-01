@@ -7,6 +7,7 @@
 ```bash
 # 1. 准备环境变量
 cp .env.example .env      # 按需修改；.env 不提交
+# 启动前在 .env 设置至少 32 字节的随机 JWT_ACCESS_SECRET，可用 openssl rand -hex 32 生成。
 
 # 2. 启动（首次会自动构建 PHP 镜像，含 swoole 编译约 3-5 分钟）
 docker compose up -d --build
@@ -15,7 +16,9 @@ docker compose up -d --build
 docker exec fogport-app php webman migrate
 ```
 
-访问 <http://127.0.0.1:8787/> 应返回 `404`（尚无业务路由，属正常）。
+访问 <http://127.0.0.1:8787/> 应返回 `404`（业务路由都在 `/v1` 下，根路径无内容，属正常）。
+
+已实现的接口见 `docs/specs/01-identity.md`（第三方登录 / 注册 / 刷新 / 退出 / `/me` / 绑定 / 注销）。第三方平台默认关闭（`IDENTITY_WECHAT_ENABLED` / `IDENTITY_QQ_ENABLED`），未开启时对应入口返回 `404`。
 
 ## 目录结构
 

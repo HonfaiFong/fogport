@@ -12,4 +12,9 @@
  * @license   http://www.opensource.org/licenses/mit-license.php MIT License
  */
 
-return [];
+return [
+    // 全局：生成 / 透传 trace_id，成功与失败响应统一携带（code / message / trace_id / data）
+    '' => [
+        app\middleware\TraceIdMiddleware::class,
+    ],
+];

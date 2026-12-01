@@ -15,7 +15,8 @@
 use support\Request;
 
 return [
-    'debug' => true,
+    // 安全默认：未显式设置 APP_DEBUG=true 时不向客户端暴露任何底层错误信息
+    'debug' => filter_var(env('APP_DEBUG', false), FILTER_VALIDATE_BOOL),
     'error_reporting' => E_ALL,
     'default_timezone' => 'Asia/Shanghai',
     'request_class' => Request::class,
