@@ -167,12 +167,12 @@ Claims 只有 `iss / aud / sub / sid / iat / exp`。`firebase/php-jwt` 只校验
 | `POST /auth/register` | 匿名 | `{registration_ticket, terms_version, privacy_version}` | 新建账号 **201**，复用并发注册已建立的账号 200；data 同登录（已注册） |
 | `POST /auth/refresh` | 匿名 | `{refresh_token}` | 200：`{access_token, token_type, expires_in, refresh_token, refresh_expires_at}` |
 | `POST /auth/logout` / `POST /auth/logout-all` | 登录态 | 无 | 200：`{}` |
-| `POST /auth/reauth/{provider}` | 登录态 | `{challenge, code | access_token, action}`，`action` 为 `bind` 或 `delete` | 200：`{reauth_ticket, expires_in: 300}` |
-| `POST /auth/deletion/requests` | 匿名，仅封禁账号 | `{provider, challenge, code | access_token}` | 200：`{deletion_ticket, expires_in: 300}` |
+| `POST /auth/reauth/{provider}` | 登录态 | `{challenge, code \| access_token, action}`，`action` 为 `bind` 或 `delete` | 200：`{reauth_ticket, expires_in: 300}` |
+| `POST /auth/deletion/requests` | 匿名，仅封禁账号 | `{provider, challenge, code \| access_token}` | 200：`{deletion_ticket, expires_in: 300}` |
 | `POST /auth/deletion/confirm` | 匿名 | `{deletion_ticket}` | 204 |
 | `GET /me` / `PATCH /me` | 登录态 | `PATCH`：`{nickname?, bio?, gender?}` | 200：`{id, nickname, avatar_url, bio, gender, created_at}` |
 | `GET /me/identities` | 登录态 | 无 | 200：`{identities: [{provider, linked_at}]}` |
-| `POST /me/identities/{provider}` | 登录态 | `{reauth_ticket, challenge, code | access_token}` | 200：同绑定列表 |
+| `POST /me/identities/{provider}` | 登录态 | `{reauth_ticket, challenge, code \| access_token}` | 200：同绑定列表 |
 | `DELETE /me` | 登录态 | `{reauth_ticket}`（`action: delete` 签发） | 204 |
 
 登录与注册响应中的 `user` 和 `GET /me`、`PATCH /me` 共用这六个资料字段（`ProfilePresenter`）。`avatar_url` 当前固定为 `null`，客户端显示内置默认头像。账号状态和协议确认记录仅保存在 `users` 表。

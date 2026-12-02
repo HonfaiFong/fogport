@@ -8,8 +8,8 @@
  */
 
 // 直接解析 .env，因为 Phinx 以独立 CLI 进程运行，不经过 webman 的 Dotenv 引导
-$envFile = __DIR__ . '/.env';
-$env = static function (string $key, $default = null) use ($envFile) {
+$env = static function (string $key, $default = null) {
+    $envFile = __DIR__ . '/.env';
     static $vars = null;
     if ($vars === null) {
         $vars = [];

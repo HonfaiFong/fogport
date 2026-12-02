@@ -15,7 +15,6 @@ use app\exception\BusinessException;
 use tests\Support\IdentityTestApp;
 
 IdentityTestApp::boot();
-$input = json_decode((string) getenv('IDENTITY_WORKER_INPUT'), true, 512, JSON_THROW_ON_ERROR);
 $services = IdentityTestApp::services();
 
 $startAt = (float) getenv('IDENTITY_WORKER_START_AT');
@@ -24,15 +23,23 @@ while (microtime(true) < $startAt) {
 }
 
 try {
-    $result = match ($input['action']) {
-        'refresh' => $services['tokens']->refresh($input['refresh_token'])->toArray(),
-        'register' => $services['auth']->register($input['ticket'], '1.0', '1.0'),
-        'consume' => $services['tickets']->consumeChallenge($input['challenge'], $input['purpose'] ?? 'login', $input['provider'] ?? 'wechat'),
-        default => throw new InvalidArgumentException("未知动作 {$input['action']}"),
-    };
-    echo json_encode(['ok' => true, 'result' => $result], JSON_THROW_ON_ERROR), "\n";
+    $input = json_decode((string) getenv('IDENTITY_WORKER_INPUT'), true, 512, JSON_THROW_ON_ERROR);
+    if ($input['action'] === 'consume') {
+        $services['tickets']->consumeChallenge($input['challenge'], $input['purpose'] ?? 'login', $input['provider'] ?? 'wechat');
+        $result = null;
+    } else {
+        $result = match ($input['action']) {
+            'refresh' => $services['tokens']->refresh($input['refresh_token'])->toArray(),
+            'register' => $services['auth']->register($input['ticket'], '1.0', '1.0'),
+            default => throw new InvalidArgumentException("未知动作 {$input['action']}"),
+        };
+    }
+    $output = ['ok' => true, 'result' => $result];
 } catch (BusinessException $e) {
-    echo json_encode(['ok' => false, 'code' => $e->getCode()], JSON_THROW_ON_ERROR), "\n";
+    $output = ['ok' => false, 'code' => $e->getCode()];
 } catch (Throwable $e) {
-    echo json_encode(['ok' => false, 'error' => $e::class, 'message' => $e->getMessage()], JSON_THROW_ON_ERROR), "\n";
+    $output = ['ok' => false, 'error' => $e::class, 'message' => $e->getMessage()];
 }
+
+/** @noinspection PhpUnhandledExceptionInspection 编码失败应使测试工作进程失败。 */
+echo json_encode($output, JSON_THROW_ON_ERROR), "\n";

@@ -14,10 +14,13 @@ use Phinx\Migration\AbstractMigration;
  * 若库内只有开发测试数据，确认后清空 users 即可。空库直接通过。
  *
  * 回滚只能尽力而为：新用户没有手机号，phone_hash 以可空列 + 唯一索引的形式恢复。
+ *
+ * @noinspection PhpIllegalPsrClassPathInspection Phinx 根据迁移文件名查找全局类。
  */
 final class ModifyUsersRemovePhoneHash extends AbstractMigration
 {
-    private const BLOCKED_USERS_SQL =
+    /** @noinspection SqlNoDataSourceInspection 由 Phinx 的 PostgreSQL 连接执行。 */
+    private const string BLOCKED_USERS_SQL =
         'SELECT COUNT(*) AS total FROM users u '
         . 'WHERE NOT EXISTS (SELECT 1 FROM user_social_identities i WHERE i.user_id = u.id) '
         . 'OR u.terms_version IS NULL OR u.privacy_version IS NULL OR u.terms_accepted_at IS NULL';

@@ -2,6 +2,7 @@
 
 namespace tests\Feature\Identity;
 
+use JsonException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Service\TicketStore;
 use Illuminate\Support\Facades\DB;
@@ -11,6 +12,7 @@ use Illuminate\Support\Facades\DB;
  */
 final class SocialLoginTest extends IdentityTestCase
 {
+    /** @throws JsonException */
     public function testChallengeRejectsUnknownPurposeAndUnavailableProvider(): void
     {
         $this->assertBusinessError(
@@ -36,6 +38,7 @@ final class SocialLoginTest extends IdentityTestCase
         );
     }
 
+    /** @throws JsonException */
     public function testUnknownIdentityGetsRegistrationTicketAndNoTokens(): void
     {
         $challenge = $this->auth->createChallenge('wechat', TicketStore::PURPOSE_LOGIN, null, null)['challenge'];
@@ -44,10 +47,11 @@ final class SocialLoginTest extends IdentityTestCase
 
         $this->assertSame(['registration_ticket', 'expires_in'], array_keys($result));
         $this->assertSame(300, $result['expires_in']);
-        $this->assertSame(0, static::rowCount('users'));
-        $this->assertSame(0, static::rowCount('user_refresh_tokens'));
+        $this->assertSame(0, self::rowCount('users'));
+        $this->assertSame(0, self::rowCount('user_refresh_tokens'));
     }
 
+    /** @throws JsonException */
     public function testChallengeIsSingleUseAndBoundToPurposeAndProvider(): void
     {
         $challenge = $this->auth->createChallenge('wechat', TicketStore::PURPOSE_LOGIN, null, null)['challenge'];
@@ -87,6 +91,7 @@ final class SocialLoginTest extends IdentityTestCase
         );
     }
 
+    /** @throws JsonException */
     public function testBindChallengeIsBoundToUserAndSession(): void
     {
         $session = $this->registerVia();
@@ -105,6 +110,7 @@ final class SocialLoginTest extends IdentityTestCase
         );
     }
 
+    /** @throws JsonException */
     public function testRegisterCreatesUserBindingAndSessionTogether(): void
     {
         $session = $this->registerVia();
@@ -123,7 +129,7 @@ final class SocialLoginTest extends IdentityTestCase
         $this->assertSame('stub-app-wechat', $binding->app_id);
         $this->assertSame('o-alice', $binding->openid);
 
-        $this->assertSame(1, static::rowCount('user_refresh_tokens'));
+        $this->assertSame(1, self::rowCount('user_refresh_tokens'));
         $this->assertSame($userId, $this->tokens->parseAccessToken($session['access_token'])[0]);
         // Refresh Token 只存 SHA-256，明文不落库
         $hash = DB::table('user_refresh_tokens')->value('token_hash');
@@ -131,6 +137,7 @@ final class SocialLoginTest extends IdentityTestCase
         $this->assertNotSame($session['refresh_token'], $hash);
     }
 
+    /** @throws JsonException */
     public function testRegisterRejectsMismatchedTermsVersionsWithoutBurningTicket(): void
     {
         $challenge = $this->auth->createChallenge('wechat', TicketStore::PURPOSE_LOGIN, null, null)['challenge'];
@@ -145,12 +152,13 @@ final class SocialLoginTest extends IdentityTestCase
         $this->assertBusinessError(fn () => $this->auth->register($ticket, '1.0', '1.0'), ErrorCode::SOCIAL_TICKET_INVALID, 400);
     }
 
+    /** @throws JsonException */
     public function testRegisteringAnIdentityAlreadyTakenReusesTheExistingAccount(): void
     {
         // 同一第三方身份拿到两张注册票据（例如登录与注册之间另一端先完成了注册）
         $tickets = [
-            $this->loginVia('wechat', 'alice')['registration_ticket'],
-            $this->loginVia('wechat', 'alice')['registration_ticket'],
+            $this->loginVia()['registration_ticket'],
+            $this->loginVia()['registration_ticket'],
         ];
         $first = $this->auth->register($tickets[0], '1.0', '1.0');
         $this->assertTrue($first['created'], '首次注册是新建账号');
@@ -163,31 +171,33 @@ final class SocialLoginTest extends IdentityTestCase
         $this->assertSame($userId, $second['data']['user']['id']);
         $this->assertSame('已改名', $second['data']['user']['nickname'], '复用不能覆盖已有资料');
         $this->assertArrayHasKey('access_token', $second['data'], '复用账号照常签发会话');
-        $this->assertSame(1, static::rowCount('users'), '不会出现第二个用户');
-        $this->assertSame(1, static::rowCount('user_social_identities'));
-        $this->assertSame(2, static::rowCount('user_refresh_tokens'), '两次注册各有一个会话');
+        $this->assertSame(1, self::rowCount('users'), '不会出现第二个用户');
+        $this->assertSame(1, self::rowCount('user_social_identities'));
+        $this->assertSame(2, self::rowCount('user_refresh_tokens'), '两次注册各有一个会话');
     }
 
+    /** @throws JsonException */
     public function testReusingAnExistingAccountStillChecksItsStatus(): void
     {
         $tickets = [
-            $this->loginVia('wechat', 'alice')['registration_ticket'],
-            $this->loginVia('wechat', 'alice')['registration_ticket'],
+            $this->loginVia()['registration_ticket'],
+            $this->loginVia()['registration_ticket'],
         ];
         $userId = $this->auth->register($tickets[0], '1.0', '1.0')['data']['user']['id'];
         $this->ban($userId);
 
         $this->assertBusinessError(fn () => $this->auth->register($tickets[1], '1.0', '1.0'), ErrorCode::ACCOUNT_BANNED, 403, '复用时同样校验账号状态');
-        $this->assertSame(1, static::rowCount('user_refresh_tokens'), '被拒绝的复用不能签发会话');
+        $this->assertSame(1, self::rowCount('user_refresh_tokens'), '被拒绝的复用不能签发会话');
     }
 
+    /** @throws JsonException */
     public function testBannedUserCannotLoginButMutedUserCan(): void
     {
         $session = $this->registerVia();
         $this->ban($session['user']['id']);
 
         $this->assertBusinessError(fn () => $this->loginVia(), ErrorCode::ACCOUNT_BANNED, 403);
-        $this->assertSame(1, static::rowCount('user_refresh_tokens'), '被封禁的登录尝试不能签发会话');
+        $this->assertSame(1, self::rowCount('user_refresh_tokens'), '被封禁的登录尝试不能签发会话');
 
         DB::table('users')->update(['status' => 2]);
         $muted = $this->loginVia();
@@ -195,6 +205,7 @@ final class SocialLoginTest extends IdentityTestCase
         $this->assertSame($session['user'], $muted['user']);
     }
 
+    /** @throws JsonException */
     public function testResponsesAndTokensExposeOnlyWhitelistedFields(): void
     {
         $session = $this->registerVia();
@@ -218,7 +229,7 @@ final class SocialLoginTest extends IdentityTestCase
 
         $serialized = json_encode([$session, $identities, $claims]);
         foreach (['openid', 'app_id', 'token_hash', 'trust_score', 'is_guardian', 'phone_hash', 'o-alice', 'stub-app'] as $secret) {
-            $this->assertStringNotContainsString($secret, $serialized, "出站数据不得包含 {$secret}");
+            $this->assertStringNotContainsString($secret, $serialized, "出站数据不得包含 $secret");
         }
     }
 }

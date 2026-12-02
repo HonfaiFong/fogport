@@ -2,8 +2,8 @@
 
 namespace app\Modules\Admin\Controller;
 
-use support\Request;
 use support\Response;
+use stdClass;
 
 /**
  * 后台管理控制器（占位）。
@@ -18,9 +18,9 @@ use support\Response;
  */
 class AdminController
 {
-    public function index(Request $request): Response
+    public function index(): Response
     {
         // TODO: 实现待复核列表（分页 + 举报权重排序）
-        return json(['code' => 0, 'message' => 'ok', 'data' => new \stdClass()]);
+        return json(['code' => 0, 'message' => 'ok', 'data' => new stdClass()]);
     }
 }

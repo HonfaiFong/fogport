@@ -3,6 +3,7 @@
 namespace app\Modules\Identity\Controller;
 
 use app\support\ApiResponse;
+use JsonException;
 use support\Request;
 use support\Response;
 
@@ -11,7 +12,11 @@ use support\Response;
  */
 final class AuthController extends Controller
 {
-    /** POST /v1/auth/social/challenges（匿名；绑定 / 重新验证用途需登录态） */
+    /**
+     * POST /v1/auth/social/challenges（匿名；绑定 / 重新验证用途需登录态）
+     *
+     * @throws JsonException
+     */
     public function challenge(Request $request): Response
     {
         $body = self::body($request);
@@ -27,7 +32,11 @@ final class AuthController extends Controller
         ));
     }
 
-    /** POST /v1/auth/social/{provider}/login（匿名） */
+    /**
+     * POST /v1/auth/social/{provider}/login（匿名）
+     *
+     * @throws JsonException
+     */
     public function socialLogin(Request $request, string $provider): Response
     {
         $provider = self::providerName($provider);
@@ -41,7 +50,11 @@ final class AuthController extends Controller
         ));
     }
 
-    /** POST /v1/auth/register（匿名）：新建账号 201，复用并发注册已建立的账号 200 */
+    /**
+     * POST /v1/auth/register（匿名）：新建账号 201，复用并发注册已建立的账号 200
+     *
+     * @throws JsonException
+     */
     public function register(Request $request): Response
     {
         $body = self::body($request);
@@ -56,7 +69,11 @@ final class AuthController extends Controller
         return ApiResponse::ok($request, $registration['data'], $registration['created'] ? 201 : 200);
     }
 
-    /** POST /v1/auth/refresh（匿名） */
+    /**
+     * POST /v1/auth/refresh（匿名）
+     *
+     * @throws JsonException
+     */
     public function refresh(Request $request): Response
     {
         $body = self::body($request);
@@ -65,7 +82,11 @@ final class AuthController extends Controller
         return ApiResponse::ok($request, $this->tokens->refresh(self::requireString($body, 'refresh_token', 128))->toArray());
     }
 
-    /** POST /v1/auth/logout */
+    /**
+     * POST /v1/auth/logout
+     *
+     * @throws JsonException
+     */
     public function logout(Request $request): Response
     {
         $identity = self::identity($request);
@@ -74,7 +95,11 @@ final class AuthController extends Controller
         return ApiResponse::ok($request);
     }
 
-    /** POST /v1/auth/logout-all */
+    /**
+     * POST /v1/auth/logout-all
+     *
+     * @throws JsonException
+     */
     public function logoutAll(Request $request): Response
     {
         $this->tokens->revokeAll(self::identity($request)['user_id']);
@@ -82,7 +107,11 @@ final class AuthController extends Controller
         return ApiResponse::ok($request);
     }
 
-    /** POST /v1/auth/reauth/{provider}：action 声明票据只能用于 bind 还是 delete */
+    /**
+     * POST /v1/auth/reauth/{provider}：action 声明票据只能用于 bind 还是 delete
+     *
+     * @throws JsonException
+     */
     public function reauth(Request $request, string $provider): Response
     {
         $provider = self::providerName($provider);
@@ -101,7 +130,11 @@ final class AuthController extends Controller
         ));
     }
 
-    /** POST /v1/auth/deletion/requests（匿名，仅被封禁账号） */
+    /**
+     * POST /v1/auth/deletion/requests（匿名，仅被封禁账号）
+     *
+     * @throws JsonException
+     */
     public function requestDeletion(Request $request): Response
     {
         $body = self::body($request);
@@ -115,7 +148,11 @@ final class AuthController extends Controller
         ));
     }
 
-    /** POST /v1/auth/deletion/confirm（匿名） */
+    /**
+     * POST /v1/auth/deletion/confirm（匿名）
+     *
+     * @throws JsonException
+     */
     public function confirmDeletion(Request $request): Response
     {
         $body = self::body($request);

@@ -8,6 +8,8 @@ use Phinx\Migration\AbstractMigration;
  * 设计要点：
  * - vendor 覆盖 APNs / FCM / 华米OV荣厂商通道
  * - UNIQUE(device_id, vendor)，同一设备同一厂商只保留一条，重复上报走 upsert
+ *
+ * @noinspection PhpIllegalPsrClassPathInspection Phinx 根据迁移文件名查找全局类。
  */
 final class CreateUserPushDevices extends AbstractMigration
 {

@@ -6,6 +6,7 @@ use app\Modules\Identity\Social\SocialProvider;
 use app\Modules\Identity\Social\VerifiedIdentity;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
+use Closure;
 
 /**
  * 上游平台桩：不联网，凭据直接映射为身份。
@@ -18,7 +19,7 @@ final class StubSocialProvider implements SocialProvider
     public array $verified = [];
 
     /** 在"上游往返"期间执行的回调，用来模拟等待上游时会话被退出、账号被封禁等并发变化 */
-    public ?\Closure $onVerify = null;
+    public ?Closure $onVerify = null;
 
     public function __construct(private readonly string $provider)
     {
@@ -39,6 +40,6 @@ final class StubSocialProvider implements SocialProvider
             throw new BusinessException(ErrorCode::SOCIAL_CREDENTIAL_REJECTED, '', 400);
         }
 
-        return new VerifiedIdentity($this->provider, "stub-app-{$this->provider}", "o-{$credential}");
+        return new VerifiedIdentity($this->provider, "stub-app-$this->provider", "o-$credential");
     }
 }

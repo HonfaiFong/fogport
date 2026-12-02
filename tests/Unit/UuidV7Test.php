@@ -23,7 +23,7 @@ class UuidV7Test extends TestCase
         $this->assertMatchesRegularExpression(
             '/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/',
             $uuid,
-            "生成的 UUID 不符合 v7 格式: {$uuid}"
+            "生成的 UUID 不符合 v7 格式: $uuid"
         );
     }
 

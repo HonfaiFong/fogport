@@ -2,6 +2,8 @@
 
 namespace app\Modules\Identity\Social;
 
+use app\exception\BusinessException;
+
 /**
  * 单个第三方平台的身份校验器。
  *
@@ -16,7 +18,7 @@ interface SocialProvider
      * 用平台凭据换取已验证的身份。
      *
      * @param string $credential 微信为 SDK 回传的一次性授权 code；QQ 为 SDK 返回的 access_token
-     * @throws \app\exception\BusinessException 凭据被平台拒绝（SOCIAL_CREDENTIAL_REJECTED）或上游不可用（SOCIAL_UPSTREAM_ERROR）
+     * @throws BusinessException 凭据被平台拒绝（SOCIAL_CREDENTIAL_REJECTED）或上游不可用（SOCIAL_UPSTREAM_ERROR）
      */
     public function verify(string $credential): VerifiedIdentity;
 }

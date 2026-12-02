@@ -2,9 +2,9 @@
 
 namespace tests\Feature\Identity;
 
+use JsonException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Service\TicketStore;
-use Illuminate\Support\Facades\DB;
 
 /**
  * 多进程并发：同一个旧 Refresh Token、同一个第三方身份、同一个挑战，被多个真正并行的进程同时使用。
@@ -12,8 +12,9 @@ use Illuminate\Support\Facades\DB;
  */
 final class ConcurrencyTest extends IdentityTestCase
 {
-    private const WORKERS = 8;
+    private const int WORKERS = 8;
 
+    /** @throws JsonException */
     public function testConcurrentRefreshWithSameTokenSucceedsExactlyOnce(): void
     {
         $session = $this->registerVia();
@@ -25,15 +26,16 @@ final class ConcurrencyTest extends IdentityTestCase
         $renewed = $this->tokens->refresh($winners[0]['result']['refresh_token']);
         $this->assertSame($this->sidOf($session), $this->tokens->parseAccessToken($renewed->accessToken)[1]);
         $this->assertBusinessError(fn () => $this->tokens->refresh($session['refresh_token']), ErrorCode::TOKEN_REVOKED, 401);
-        $this->assertSame(1, static::rowCount('user_refresh_tokens'));
+        $this->assertSame(1, self::rowCount('user_refresh_tokens'));
     }
 
+    /** @throws JsonException */
     public function testConcurrentRegistrationOfSameIdentityCreatesExactlyOneUser(): void
     {
         // 两张注册票据指向同一个第三方身份（登录与注册之间另一端也完成了登录）
         $tickets = [
-            $this->loginVia('wechat', 'alice')['registration_ticket'],
-            $this->loginVia('wechat', 'alice')['registration_ticket'],
+            $this->loginVia()['registration_ticket'],
+            $this->loginVia()['registration_ticket'],
         ];
 
         $results = $this->runInParallel([
@@ -47,11 +49,12 @@ final class ConcurrencyTest extends IdentityTestCase
         }
         $this->assertCount(1, array_filter($results, fn (array $result): bool => $result['result']['created']), '恰好一端新建账号');
         $this->assertSame($results[0]['result']['data']['user']['id'], $results[1]['result']['data']['user']['id'], '另一端复用了同一个账号');
-        $this->assertSame(1, static::rowCount('users'), '并发注册不得造出两个用户');
-        $this->assertSame(1, static::rowCount('user_social_identities'));
-        $this->assertSame(2, static::rowCount('user_refresh_tokens'), '两次成功注册各有一个会话，落败的新建事务整体回滚');
+        $this->assertSame(1, self::rowCount('users'), '并发注册不得造出两个用户');
+        $this->assertSame(1, self::rowCount('user_social_identities'));
+        $this->assertSame(2, self::rowCount('user_refresh_tokens'), '两次成功注册各有一个会话，落败的新建事务整体回滚');
     }
 
+    /** @throws JsonException */
     public function testConcurrentConsumptionOfOneChallengeSucceedsExactlyOnce(): void
     {
         $challenge = $this->auth->createChallenge('wechat', TicketStore::PURPOSE_LOGIN, null, null)['challenge'];
@@ -63,6 +66,8 @@ final class ConcurrencyTest extends IdentityTestCase
 
     /**
      * @return array 每个工作进程的输出
+     *
+     * @throws JsonException
      */
     private function runInParallel(array $jobs): array
     {
@@ -82,7 +87,7 @@ final class ConcurrencyTest extends IdentityTestCase
             $stderr = stream_get_contents($pipes[2]);
             fclose($pipes[1]);
             fclose($pipes[2]);
-            $this->assertSame(0, proc_close($process), "工作进程异常退出：{$stderr}");
+            $this->assertSame(0, proc_close($process), "工作进程异常退出：$stderr");
             $results[] = json_decode($stdout, true, 512, JSON_THROW_ON_ERROR);
         }
 

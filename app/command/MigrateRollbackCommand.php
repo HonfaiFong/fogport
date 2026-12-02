@@ -34,8 +34,7 @@ class MigrateRollbackCommand extends Command
 
         $manager->rollback(
             $input->getOption('env'),
-            $input->getOption('target'),
-            false
+            $input->getOption('target')
         );
 
         return Command::SUCCESS;

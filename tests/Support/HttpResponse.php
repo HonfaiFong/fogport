@@ -31,7 +31,7 @@ final readonly class HttpResponse
 
     public function rawBody(): string
     {
-        return (string) $this->response->rawBody();
+        return $this->response->rawBody();
     }
 
     /** @return array|null 解码后的 JSON，非 JSON 时为 null */

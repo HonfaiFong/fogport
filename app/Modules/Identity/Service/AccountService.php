@@ -11,6 +11,7 @@ use app\Modules\Identity\Social\SocialVerifier;
 use app\support\UuidV7;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
+use JsonException;
 
 /**
  * 账号自助：真身资料、第三方绑定（不含解绑）与注销。
@@ -18,12 +19,12 @@ use Illuminate\Support\Facades\DB;
  * 绑定与注销都必须先通过重新验证：reauth 票据绑定 user / sid 与动作，5 分钟单用途。
  * 写入在同一把 users 行锁下串行，加锁顺序与登录 / 刷新一致：users → user_refresh_tokens → user_social_identities。
  */
-final class AccountService
+final readonly class AccountService
 {
     public function __construct(
-        private readonly TokenService $tokens,
-        private readonly TicketStore $tickets,
-        private readonly SocialVerifier $social,
+        private TokenService $tokens,
+        private TicketStore $tickets,
+        private SocialVerifier $social,
     ) {
     }
 
@@ -63,6 +64,9 @@ final class AccountService
      * - 与当前同一身份重复绑定：幂等成功
      * - 同一平台绑定另一身份：409
      * - 目标身份已绑定其他账号：409
+     *
+     * @throws JsonException
+     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
      */
     public function bind(
         string $userId,
@@ -80,6 +84,7 @@ final class AccountService
         $identity = $this->social->verify($provider, $credential);
 
         try {
+            /** @noinspection PhpUnhandledExceptionInspection 其他事务异常回滚后交给全局异常处理器。 */
             DB::transaction(function () use ($userId, $sessionId, $identity): void {
                 // 上游往返期间会话可能已退出 / 被吊销，账号可能刚被封禁：按 users → session 的顺序加锁后重新确认
                 $user = User::query()->whereKey($userId)->lockForUpdate()->first();
@@ -97,7 +102,7 @@ final class AccountService
                     throw new BusinessException(ErrorCode::SOCIAL_IDENTITY_CONFLICT, '', 409);
                 }
 
-                UserSocialIdentity::create([
+                UserSocialIdentity::query()->create([
                     'id' => UuidV7::generate(),
                     'user_id' => $userId,
                     'provider' => $identity->provider,
@@ -112,7 +117,11 @@ final class AccountService
         return $this->identities($userId);
     }
 
-    /** 注销当前账号：消费与本会话绑定、声明为「注销」的重新验证票据 */
+    /**
+     * 注销当前账号：消费与本会话绑定、声明为「注销」的重新验证票据
+     *
+     * @throws JsonException
+     */
     public function delete(string $userId, string $sessionId, string $reauthTicket): void
     {
         $this->tickets->consume(TicketStore::KIND_REAUTH, $reauthTicket, [
@@ -121,7 +130,11 @@ final class AccountService
         $this->destroyUser($userId);
     }
 
-    /** 确认被封禁账号的注销申请：只认注销票据，不需要会话 */
+    /**
+     * 确认被封禁账号的注销申请：只认注销票据，不需要会话
+     *
+     * @throws JsonException
+     */
     public function confirmDeletion(string $deletionTicket): void
     {
         $ticket = $this->tickets->consume(TicketStore::KIND_DELETION, $deletionTicket);
@@ -130,6 +143,7 @@ final class AccountService
 
     private function destroyUser(string $userId): void
     {
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         DB::transaction(static function () use ($userId): void {
             // 分身、第三方绑定、设备推送关联、会话 Token 都由外键级联随用户行在同一事务内删除；
             // Can / Chat 等模块有实际数据后再在此事务内追加清理

@@ -12,7 +12,7 @@ use Illuminate\Redis\Connections\Connection;
  */
 final class RateLimiter
 {
-    private const HIT_LUA = <<<'LUA'
+    private const string HIT_LUA = <<<'LUA'
         local current = redis.call('INCR', KEYS[1])
         if current == 1 then
             redis.call('EXPIRE', KEYS[1], ARGV[1])
@@ -33,6 +33,7 @@ final class RateLimiter
     public function allow(string $scene, string $key, int $limit, int $windowSeconds): bool
     {
         // 不要手动拼前缀：phpredis 会把 OPT_PREFIX 自动套到 EVAL 的 KEYS 上（手动拼会变成 fogport:fogport:...）
+        /** @noinspection PhpPossiblePolymorphicInvocationInspection Webman 配置使用 PhpRedis，连接支持 eval。 */
         $current = $this->redis->eval(self::HIT_LUA, 1, "rl:$scene:$key", $windowSeconds);
 
         return (int) $current <= $limit;

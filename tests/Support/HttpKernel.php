@@ -2,9 +2,9 @@
 
 namespace tests\Support;
 
-use app\bootstrap\Database;
+use JsonException;
+use Throwable;
 use app\Modules\Identity\Service\TokenService;
-use Monolog\Logger;
 use support\App;
 use support\Log;
 use support\Request;
@@ -12,6 +12,10 @@ use Webman\Config;
 use Webman\Middleware;
 use Webman\Route;
 use Workerman\Protocols\Http\Response;
+use ErrorException;
+use RuntimeException;
+use Webman\Bootstrap;
+use app\process\Http;
 
 /**
  * 进程内的真实 HTTP 边界：加载真实的 config/ 与路由，用 app\process\Http::onMessage 分发请求
@@ -25,21 +29,19 @@ use Workerman\Protocols\Http\Response;
 final class HttpKernel
 {
     /** 测试用 JWT 密钥（与 IdentityTestApp::config() 一致，至少 32 字节） */
-    public const JWT_SECRET = 'identity-test-secret-not-for-production-32b';
+    public const string JWT_SECRET = 'identity-test-secret-not-for-production-32b';
 
     private static ?self $instance = null;
 
     /** @var array<string, Request> 与 baseRead 一致的请求模板缓存，键为原始报文 */
     private array $templates = [];
 
-    private FakeConnection $connection;
-
-    private \app\process\Http $kernel;
+    private Http $kernel;
 
     private function __construct()
     {
         if (IdentityTestApp::database() === null || IdentityTestApp::redisConfig() === null) {
-            throw new \RuntimeException('HTTP 内核需要 IDENTITY_TEST_DB_* 与 IDENTITY_TEST_REDIS_* 环境变量');
+            throw new RuntimeException('HTTP 内核需要 IDENTITY_TEST_DB_* 与 IDENTITY_TEST_REDIS_* 环境变量');
         }
 
         $database = IdentityTestApp::database();
@@ -80,12 +82,12 @@ final class HttpKernel
         }
         Middleware::load(config('middleware', []));
         foreach (config('bootstrap', []) as $bootstrap) {
-            /** @var \Webman\Bootstrap $bootstrap */
+            /** @var Bootstrap $bootstrap */
             $bootstrap::start(null);
         }
         Route::load([config_path()]);
 
-        $this->kernel = new \app\process\Http(Request::class, Log::channel('default'), app_path(), public_path());
+        $this->kernel = new Http(Request::class, Log::channel(), app_path(), public_path());
     }
 
     public static function boot(): self
@@ -102,29 +104,26 @@ final class HttpKernel
     /**
      * 发送一次请求。$options：json（数组，编码为请求体）、rawBody（原始请求体）、contentType、token（Bearer）、
      * headers（追加 / 覆盖的头，值为 null 表示去掉默认头）、remoteIp（TCP 对端 IP）。
+     *
+     * @throws Throwable
      */
     public function request(string $method, string $path, array $options = []): HttpResponse
     {
         $raw = self::rawRequest($method, $path, $options);
-        $this->connection = new FakeConnection($options['remoteIp'] ?? '203.0.113.10');
+        $connection = new FakeConnection($options['remoteIp'] ?? '203.0.113.10');
 
-        if (isset($this->templates[$raw])) {
-            $request = $this->templates[$raw];
-            $request->connection = $this->connection;
-        } else {
-            $request = new Request($raw);
-            $request->connection = $this->connection;
-        }
+        $request = $this->templates[$raw] ?? new Request($raw);
+        $request->connection = $connection;
 
         // 与 Worker 的 support/bootstrap.php 一致：分发期间的 PHP 警告按异常处理，暴露生产环境里会变成 500 的问题
         set_error_handler(static function (int $level, string $message, string $file = '', int $line = 0): bool {
             if (error_reporting() & $level) {
-                throw new \ErrorException($message, 0, $level, $file, $line);
+                throw new ErrorException($message, 0, $level, $file, $line);
             }
             return true;
         });
         try {
-            $this->kernel->onMessage($this->connection, $request);
+            $this->kernel->onMessage($connection, $request);
         } finally {
             restore_error_handler();
         }
@@ -134,9 +133,10 @@ final class HttpKernel
         $template->destroy();
         $this->templates[$raw] = $template;
 
-        return new HttpResponse($this->connection->last ?? new Response(500, [], 'no response'));
+        return new HttpResponse($connection->last ?? new Response(500, [], 'no response'));
     }
 
+    /** @throws JsonException */
     private static function rawRequest(string $method, string $path, array $options): string
     {
         $body = array_key_exists('rawBody', $options) ? (string) $options['rawBody'] : '';
@@ -172,7 +172,7 @@ final class HttpKernel
     private static function setEnv(array $variables): void
     {
         foreach ($variables as $key => $value) {
-            putenv("{$key}={$value}");
+            putenv("$key=$value");
             $_ENV[$key] = $value;
             $_SERVER[$key] = $value;
         }

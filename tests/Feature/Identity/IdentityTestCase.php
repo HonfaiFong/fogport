@@ -2,6 +2,7 @@
 
 namespace tests\Feature\Identity;
 
+use JsonException;
 use app\exception\BusinessException;
 use app\Modules\Identity\Service\AccountService;
 use app\Modules\Identity\Service\AuthService;
@@ -14,7 +15,9 @@ use Phinx\Migration\Manager;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\BufferedOutput;
+use Symfony\Component\Console\Output\OutputInterface;
 use tests\Support\IdentityTestApp;
+use tests\Support\StubSocialProvider;
 
 /**
  * Identity 集成测试基类：真实 PostgreSQL + Redis，上游为桩。
@@ -58,7 +61,11 @@ abstract class IdentityTestCase extends TestCase
         ] = $services;
     }
 
-    /** 走完整的 挑战 → 登录 → 注册 流程，返回 register() 的响应数组 */
+    /**
+     * 走完整的 挑战 → 登录 → 注册 流程，返回 register() 的响应数组
+     *
+     * @throws JsonException
+     */
     protected function registerVia(string $provider = 'wechat', string $credential = 'alice'): array
     {
         $challenge = $this->auth->createChallenge($provider, TicketStore::PURPOSE_LOGIN, null, null)['challenge'];
@@ -68,7 +75,11 @@ abstract class IdentityTestCase extends TestCase
         return $this->auth->register($ticket, $config['terms_version'], $config['privacy_version'])['data'];
     }
 
-    /** 已注册身份直接登录（挑战 → 登录），返回 socialLogin() 的响应数组 */
+    /**
+     * 已注册身份直接登录（挑战 → 登录），返回 socialLogin() 的响应数组
+     *
+     * @throws JsonException
+     */
     protected function loginVia(string $provider = 'wechat', string $credential = 'alice'): array
     {
         $challenge = $this->auth->createChallenge($provider, TicketStore::PURPOSE_LOGIN, null, null)['challenge'];
@@ -76,7 +87,11 @@ abstract class IdentityTestCase extends TestCase
         return $this->auth->socialLogin($provider, $challenge, $credential);
     }
 
-    /** 已登录用户走 挑战 → reauth 流程拿到操作票据（票据只能用于 $action：绑定或注销） */
+    /**
+     * 已登录用户走 挑战 → reauth 流程拿到操作票据（票据只能用于 $action：绑定或注销）
+     *
+     * @throws JsonException
+     */
     protected function reauthTicket(
         array $session,
         string $provider = 'wechat',
@@ -115,7 +130,7 @@ abstract class IdentityTestCase extends TestCase
 
     protected static function rowCount(string $table): int
     {
-        return (int) DB::table($table)->count();
+        return DB::table($table)->count();
     }
 
     protected static function migrate(?int $target = null): void
@@ -139,14 +154,14 @@ abstract class IdentityTestCase extends TestCase
     /** information_schema 里是否存在的列数（0 / 1） */
     protected static function columnCount(string $table, string $column): int
     {
-        return (int) DB::table('information_schema.columns')
+        return DB::table('information_schema.columns')
             ->where('table_schema', 'public')->where('table_name', $table)->where('column_name', $column)
             ->count();
     }
 
     protected static function indexCount(string $index): int
     {
-        return (int) DB::table('pg_indexes')->where('schemaname', 'public')->where('indexname', $index)->count();
+        return DB::table('pg_indexes')->where('schemaname', 'public')->where('indexname', $index)->count();
     }
 
     private static function phinx(): Manager
@@ -169,6 +184,6 @@ abstract class IdentityTestCase extends TestCase
                     'schema' => 'public',
                 ],
             ],
-        ]), new ArrayInput([]), new BufferedOutput(BufferedOutput::VERBOSITY_SILENT, false));
+        ]), new ArrayInput([]), new BufferedOutput(OutputInterface::VERBOSITY_SILENT, false));
     }
 }

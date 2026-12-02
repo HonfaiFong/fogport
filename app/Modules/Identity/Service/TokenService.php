@@ -27,9 +27,9 @@ use UnexpectedValueException;
  */
 final class TokenService
 {
-    public const ALGORITHM = 'HS256';
+    public const string ALGORITHM = 'HS256';
 
-    private const REFRESH_TOKEN_PATTERN = '/^[A-Za-z0-9_-]{43}$/';
+    private const string REFRESH_TOKEN_PATTERN = '/^[A-Za-z0-9_-]{43}$/';
 
     private readonly Key $key;
 
@@ -64,12 +64,11 @@ final class TokenService
         $now = CarbonImmutable::now();
         $expiresAt = $now->addSeconds($this->refreshTtl);
 
-        UserRefreshToken::create([
+        UserRefreshToken::query()->create([
             'id' => $sessionId,
             'user_id' => $userId,
             'token_hash' => self::hash($refreshToken),
             'expires_at' => $expiresAt,
-            'created_at' => $now,
         ]);
 
         return new IssuedTokens($this->issueAccessToken($userId, $sessionId), $this->accessTtl, $refreshToken, $expiresAt);
@@ -93,6 +92,7 @@ final class TokenService
         $newToken = self::randomToken();
         $now = self::dbTime(CarbonImmutable::now());
 
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         [$user, $sessionId, $expiresAt] = DB::transaction(function () use ($refreshToken, $newToken, $now): array {
             $candidate = DB::table('user_refresh_tokens')
                 ->where('token_hash', self::hash($refreshToken))
@@ -233,6 +233,7 @@ final class TokenService
 
     private static function randomToken(): string
     {
+        /** @noinspection PhpUnhandledExceptionInspection 安全随机源失效应交给全局异常处理器。 */
         return rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
     }
 

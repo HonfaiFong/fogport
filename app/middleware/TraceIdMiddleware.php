@@ -15,7 +15,7 @@ use Webman\MiddlewareInterface;
  */
 class TraceIdMiddleware implements MiddlewareInterface
 {
-    private const HEADER = 'x-trace-id';
+    private const string HEADER = 'x-trace-id';
 
     public function process(Request $request, callable $handler): Response
     {

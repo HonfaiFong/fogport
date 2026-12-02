@@ -24,7 +24,7 @@ use app\exception\ErrorCode;
 class Request extends \Webman\Http\Request
 {
     /** 登录态在 $context 中的键 */
-    private const IDENTITY_KEY = 'identity';
+    private const string IDENTITY_KEY = 'identity';
 
     /**
      * 写入当前请求的登录态（AuthMiddleware）。

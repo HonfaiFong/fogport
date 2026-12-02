@@ -2,6 +2,9 @@
 
 namespace tests\Feature\Identity;
 
+use JsonException;
+use Random\RandomException;
+use Throwable;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Service\TicketStore;
 use app\support\UuidV7;
@@ -26,6 +29,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         HttpKernel::boot();
     }
 
+    /** @throws Throwable */
     public function testUnauthenticatedOrMalformedTokensAreRejectedByRealMiddlewareChain(): void
     {
         $kernel = HttpKernel::boot();
@@ -44,6 +48,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         }
     }
 
+    /** @throws Throwable */
     public function testUnknownRouteReturnsUnified404EnvelopeWithoutLeakingInternals(): void
     {
         $response = HttpKernel::boot()->request('GET', '/v1/nope', ['headers' => ['Accept' => 'application/json']]);
@@ -55,6 +60,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         $this->assertSame($response->json()['trace_id'], $response->headers()['x-trace-id']);
     }
 
+    /** @throws RandomException|Throwable */
     public function testRequestBodyMustBeAStrictJsonObject(): void
     {
         $kernel = HttpKernel::boot();
@@ -81,7 +87,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         [$userId, $tokens] = $this->createSession();
         $patch = fn (array $options): HttpResponse => $kernel->request('PATCH', '/v1/me', ['token' => $tokens->accessToken] + $options);
         foreach (['broken json' => ['rawBody' => '{bad json'], 'empty list' => ['rawBody' => '[]'], 'form' => ['contentType' => 'application/x-www-form-urlencoded', 'rawBody' => 'nickname=hacker']] as $label => $options) {
-            $this->assertSame(400, $patch($options)->status(), "PATCH /me 的非法请求体必须是 400 而不是被当成空补丁：{$label}");
+            $this->assertSame(400, $patch($options)->status(), "PATCH /me 的非法请求体必须是 400 而不是被当成空补丁：$label");
         }
         $this->assertSame('雾港用户', DB::table('users')->where('id', $userId)->value('nickname'), '非法请求体不能改动资料');
 
@@ -97,6 +103,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         $this->assertSame('你好', $response->json()['data']['bio']);
     }
 
+    /** @throws JsonException|RandomException|Throwable */
     public function testRegisterReturns201ForNewAccountAnd200WhenReusingConcurrentlyCreatedAccount(): void
     {
         $identity = ['provider' => 'wechat', 'app_id' => 'stub-app-wechat', 'openid' => 'o-duplicated'];
@@ -130,10 +137,11 @@ final class HttpBoundaryTest extends IdentityTestCase
 
         $identities = HttpKernel::boot()->request('GET', '/v1/me/identities', ['token' => $firstToken]);
         $this->assertSame(['provider', 'linked_at'], array_keys($identities->json()['data']['identities'][0]));
-        $this->assertSame(1, static::rowCount('users'));
-        $this->assertSame(2, static::rowCount('user_refresh_tokens'));
+        $this->assertSame(1, self::rowCount('users'));
+        $this->assertSame(2, self::rowCount('user_refresh_tokens'));
     }
 
+    /** @throws RandomException|Throwable */
     public function testRevokedSessionCannotObtainBindOrReauthChallengeFromCachedRequest(): void
     {
         $kernel = HttpKernel::boot();
@@ -165,6 +173,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         );
     }
 
+    /** @throws Throwable */
     public function testReauthEndpointRequiresBindOrDeleteAction(): void
     {
         $kernel = HttpKernel::boot();
@@ -185,12 +194,13 @@ final class HttpBoundaryTest extends IdentityTestCase
         $this->assertSame([], $this->providers['wechat']->verified, '挑战无效时不能调用上游');
     }
 
+    /** @throws Throwable */
     public function testRateLimitKeyedByRemoteIpUnlessPeerIsTrustedProxy(): void
     {
         $kernel = HttpKernel::boot();
         // 固定 IP 的计数可能残留自一分钟内的上一次运行，先清掉这几个桶
         $buckets = ['198.51.100.1', '198.51.100.2', '203.0.113.99', '192.0.2.10', '192.0.2.11'];
-        IdentityTestApp::redis()->del(...array_map(fn (string $ip): string => "rl:auth:challenge:ip:$ip", $buckets));
+        IdentityTestApp::redis()->command('del', array_map(fn (string $ip): string => "rl:auth:challenge:ip:$ip", $buckets));
 
         $challenge = function (string $remoteIp, ?string $forwardedFor = null) use ($kernel): HttpResponse {
             $options = ['remoteIp' => $remoteIp, 'json' => ['provider' => 'wechat', 'purpose' => 'login']];
@@ -212,6 +222,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         $this->assertSame(200, $challenge('203.0.113.99', 'not-an-ip')->status(), '非法的转发地址退回按代理自身计数');
     }
 
+    /** @throws JsonException|Throwable */
     public function testUnexpectedErrorsDoNotLeakInternalsWhenDebugIsOff(): void
     {
         $this->assertFalse(config('app.debug'), '测试内核按生产姿态以 APP_DEBUG=false 运行');
@@ -226,12 +237,13 @@ final class HttpBoundaryTest extends IdentityTestCase
         $this->assertSame(ErrorCode::INTERNAL_ERROR, $response->json()['code']);
         $this->assertSame('服务器内部错误，请稍后重试', $response->json()['message']);
         foreach (['SQLSTATE', 'user_social_identities', 'openid', 'null value', 'Exception', '/app/'] as $internal) {
-            $this->assertStringNotContainsString($internal, $response->rawBody(), "兜底错误不能带出 {$internal}");
+            $this->assertStringNotContainsString($internal, $response->rawBody(), "兜底错误不能带出 $internal");
         }
         $this->assertNotSame('', $response->json()['trace_id'], '仍然带 trace_id 供排查');
         $this->assertStringContainsString('Unhandled exception', json_encode(InterceptLogs::default()->getRecords()), '完整堆栈只进日志');
     }
 
+    /** @throws RandomException */
     private function nextIp(): string
     {
         // 198.18.0.0/15 是基准测试专用网段，不会与真实客户端混淆
@@ -256,6 +268,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         return [$userId, HttpKernel::tokens()->issueSession($userId)];
     }
 
+    /** @throws RandomException */
     private static function randomNonce(): string
     {
         return rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');

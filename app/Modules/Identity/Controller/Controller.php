@@ -2,6 +2,7 @@
 
 namespace app\Modules\Identity\Controller;
 
+use Throwable;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Model\UserSocialIdentity;
@@ -13,6 +14,7 @@ use app\Modules\Identity\Social\SocialVerifier;
 use JsonException;
 use support\Redis;
 use support\Request;
+use stdClass;
 
 /**
  * Identity 模块控制器基类。
@@ -23,21 +25,22 @@ use support\Request;
 abstract class Controller
 {
     /** 各平台的凭据字段：微信为 SDK 回传的一次性授权 code，QQ 为 SDK 返回的 access_token */
-    private const CREDENTIAL_FIELDS = [
+    private const array CREDENTIAL_FIELDS = [
         UserSocialIdentity::PROVIDER_WECHAT => 'code',
         UserSocialIdentity::PROVIDER_QQ => 'access_token',
     ];
 
-    private const CONTROL_CHARS = '/[\x00-\x1F\x7F]/';
+    private const string CONTROL_CHARS = '/[\x00-\x1F\x7F]/';
 
     protected AuthService $auth;
     protected AccountService $account;
     protected TokenService $tokens;
 
+    /** @throws Throwable */
     public function __construct()
     {
         $config = config('identity');
-        $redis = Redis::connection('default');
+        $redis = Redis::connection();
         $tickets = new TicketStore($redis, (int) $config['ticket_ttl']);
         $social = SocialVerifier::fromConfig($config['social']);
 
@@ -63,7 +66,7 @@ abstract class Controller
             throw new BusinessException(ErrorCode::INVALID_PARAM, '请求体不是合法的 JSON', 400);
         }
         // 用 stdClass 区分 JSON 对象与列表：`[]` 与 `{}` 转成关联数组后都是 []
-        if (!$decoded instanceof \stdClass) {
+        if (!$decoded instanceof stdClass) {
             throw new BusinessException(ErrorCode::INVALID_PARAM, '请求体必须是 JSON 对象', 400);
         }
 
@@ -89,7 +92,7 @@ abstract class Controller
     {
         $value = $body[$field] ?? null;
         if (!is_string($value) || $value === '' || mb_strlen($value) > $maxLength || preg_match(self::CONTROL_CHARS, $value)) {
-            throw new BusinessException(ErrorCode::INVALID_PARAM, "参数 {$field} 缺失或格式错误", 400);
+            throw new BusinessException(ErrorCode::INVALID_PARAM, "参数 $field 缺失或格式错误", 400);
         }
 
         return $value;

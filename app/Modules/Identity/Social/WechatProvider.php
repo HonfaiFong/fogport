@@ -17,10 +17,10 @@ use support\Log;
  */
 final class WechatProvider implements SocialProvider
 {
-    public const TOKEN_URL = 'https://api.weixin.qq.com/sns/oauth2/access_token';
+    public const string TOKEN_URL = 'https://api.weixin.qq.com/sns/oauth2/access_token';
 
     /** 微信明确表示授权 code 无效 / 已被使用：需要用户重新发起授权，不属于上游故障 */
-    private const REJECTED_CODES = [40029, 40163];
+    private const array REJECTED_CODES = [40029, 40163];
 
     public function __construct(
         private readonly string $appId,
@@ -34,12 +34,12 @@ final class WechatProvider implements SocialProvider
         return UserSocialIdentity::PROVIDER_WECHAT;
     }
 
-    public function verify(string $code): VerifiedIdentity
+    public function verify(string $credential): VerifiedIdentity
     {
         $body = $this->http->getJson(self::TOKEN_URL, [
             'appid' => $this->appId,
             'secret' => $this->secret,
-            'code' => $code,
+            'code' => $credential,
             'grant_type' => 'authorization_code',
         ]);
 

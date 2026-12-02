@@ -13,6 +13,8 @@ use Illuminate\Container\Container;
 use Illuminate\Redis\Connections\Connection;
 use Illuminate\Redis\RedisManager;
 use RuntimeException;
+use Illuminate\Support\Facades\DB;
+use PDO;
 
 /**
  * Identity 集成测试装配：真实 PostgreSQL / Redis，上游为桩 Provider。
@@ -22,10 +24,10 @@ use RuntimeException;
 final class IdentityTestApp
 {
     /** 当前最新迁移版本（ModifyUsersRemovePhoneHash） */
-    public const MIGRATION_HEAD = 20261201010200;
+    public const int MIGRATION_HEAD = 20261201010200;
 
     /** 解除手机号登录之前的最后一个版本 */
-    public const MIGRATION_LEGACY_HEAD = 20261121010300;
+    public const int MIGRATION_LEGACY_HEAD = 20261121010300;
 
     private static ?Connection $redis = null;
 
@@ -53,7 +55,7 @@ final class IdentityTestApp
             'prefix' => '',
             'schema' => 'public',
             'sslmode' => 'prefer',
-            'options' => [\PDO::ATTR_PERSISTENT => false],
+            'options' => [PDO::ATTR_PERSISTENT => false],
         ];
     }
 
@@ -106,16 +108,17 @@ final class IdentityTestApp
     /** DDL 之后 PDO 的服务端预编译语句会失效，断开让下一次查询重新建连 */
     public static function reconnect(): void
     {
-        \Illuminate\Support\Facades\DB::disconnect('pgsql');
+        DB::disconnect('pgsql');
     }
 
     public static function redis(): Connection
     {
-        if (static::$redis === null) {
-            static::$redis = (new RedisManager(new Container(), 'phpredis', ['default' => self::redisConfig()]))->connection();
+        if (self::$redis === null) {
+            /** @noinspection PhpParamsInspection Illuminate 11 RedisManager 只需基础容器即可建立常规 PhpRedis 连接。 */
+            self::$redis = (new RedisManager(new Container(), 'phpredis', ['default' => self::redisConfig()]))->connection();
         }
 
-        return static::$redis;
+        return self::$redis;
     }
 
     /** @return array{tokens: TokenService, tickets: TicketStore, verifier: SocialVerifier, providers: array<string, StubSocialProvider>, auth: AuthService, account: AccountService} */

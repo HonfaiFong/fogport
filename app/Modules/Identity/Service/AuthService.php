@@ -14,6 +14,7 @@ use app\support\UuidV7;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
+use JsonException;
 
 /**
  * 第三方登录主流程，以及会话刷新 / 退出、重新验证票据、被封禁账号的注销申请。
@@ -25,7 +26,7 @@ use Illuminate\Support\Facades\DB;
  */
 final class AuthService
 {
-    private const PURPOSES = [
+    private const array PURPOSES = [
         TicketStore::PURPOSE_LOGIN,
         TicketStore::PURPOSE_BIND,
         TicketStore::PURPOSE_REAUTH,
@@ -42,6 +43,8 @@ final class AuthService
 
     /**
      * 签发第三方登录挑战。绑定 / 重新验证的用途必须携带当前登录态，并与用户、会话绑定。
+     *
+     * @throws JsonException
      */
     public function createChallenge(string $provider, string $purpose, ?string $userId, ?string $sessionId): array
     {
@@ -67,6 +70,8 @@ final class AuthService
 
     /**
      * 已绑定用户：校验账号状态后签发双 Token；未知用户：返回 5 分钟一次性注册票据，不签发任何 JWT。
+     *
+     * @throws JsonException
      */
     public function socialLogin(string $provider, string $challenge, string $credential): array
     {
@@ -86,6 +91,8 @@ final class AuthService
      *
      * @return array{created: bool, data: array} created 为 true 表示本次新建了账号；为 false 表示同一身份在登录与
      *         注册之间已被另一端抢先注册，本次复用了那个已存在的账号（自己的事务已回滚：不覆盖它的资料，也不留孤儿用户）
+     * @throws JsonException
+     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
      */
     public function register(string $ticket, string $termsVersion, string $privacyVersion): array
     {
@@ -96,8 +103,9 @@ final class AuthService
         $identity = $this->tickets->consume(TicketStore::KIND_REGISTER, $ticket);
 
         try {
+            /** @noinspection PhpUnhandledExceptionInspection 其他事务异常回滚后交给全局异常处理器。 */
             [$user, $tokens] = DB::transaction(function () use ($identity, $termsVersion, $privacyVersion): array {
-                $user = User::create([
+                $user = User::query()->create([
                     'id' => UuidV7::generate(),
                     'nickname' => $this->config['default_nickname'],
                     'status' => User::STATUS_NORMAL,
@@ -105,7 +113,7 @@ final class AuthService
                     'privacy_version' => $privacyVersion,
                     'terms_accepted_at' => CarbonImmutable::now(),
                 ]);
-                UserSocialIdentity::create([
+                UserSocialIdentity::query()->create([
                     'id' => UuidV7::generate(),
                     'user_id' => $user->id,
                     'provider' => $identity['provider'],
@@ -130,6 +138,8 @@ final class AuthService
     /**
      * 重新验证已有绑定，签发 5 分钟单用途操作票据，只能用于签发时声明的动作（绑定新平台 / 注销）。
      * 平台凭据必须映射到本人已有的那条绑定。
+     *
+     * @throws JsonException
      */
     public function reauth(string $provider, string $challenge, string $credential, string $userId, string $sessionId, string $action): array
     {
@@ -158,6 +168,8 @@ final class AuthService
     /**
      * 被封禁账号的注销申请入口（无需会话）：凭已绑定的平台身份签发 5 分钟单用途注销票据。
      * 只发给封禁账号，且不签发任何 JWT；未封禁的账号走登录后的 DELETE /me。
+     *
+     * @throws JsonException
      */
     public function requestDeletion(string $provider, string $challenge, string $credential): array
     {
@@ -190,6 +202,7 @@ final class AuthService
      * 账号已不存在（例如查到绑定后随即被注销）时返回 null。
      *
      * @return array|null [User, IssuedTokens]
+     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
      */
     private function openSession(?string $userId): ?array
     {
@@ -197,6 +210,7 @@ final class AuthService
             return null;
         }
 
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         return DB::transaction(function () use ($userId): ?array {
             $user = User::query()->whereKey($userId)->lockForUpdate()->first();
             if ($user === null) {
@@ -213,6 +227,7 @@ final class AuthService
         return $tokens->toArray() + ['user' => ProfilePresenter::render($user)];
     }
 
+    /** @throws JsonException */
     private function registrationPayload(VerifiedIdentity $identity): array
     {
         return [

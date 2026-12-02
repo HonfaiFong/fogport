@@ -66,6 +66,7 @@ class Database implements Bootstrap
 
         // 让 Facade（DB / Schema 等）拿到容器实例，否则报 "A facade root has not been set"
         Facade::clearResolvedInstances();
+        /** @noinspection PhpParamsInspection Illuminate 11 此方法仅保存容器，Facade 使用容器键解析绑定。 */
         Facade::setFacadeApplication($container);
     }
 }

@@ -9,6 +9,7 @@ use Psr\Log\NullLogger;
 use RuntimeException;
 use support\exception\PageNotFoundException;
 use tests\Support\InterceptLogs;
+use support\Request;
 
 /**
  * 生产兜底错误：未预期异常在 debug 关闭时不向客户端暴露底层信息；无匹配路由按统一信封输出 404。
@@ -76,16 +77,16 @@ final class ErrorMaskingTest extends TestCase
         $failure = new RuntimeException('SQLSTATE[23502]: null value in column "openid" of relation "user_social_identities"');
 
         $masked = (new Handler(new NullLogger(), false))->render($request, $failure);
-        $body = json_decode((string) $masked->rawBody(), true);
+        $body = json_decode($masked->rawBody(), true);
         $this->assertSame(500, $masked->getStatusCode());
         $this->assertSame(10006, $body['code']);
         $this->assertSame('服务器内部错误，请稍后重试', $body['message']);
-        $this->assertStringNotContainsString('SQLSTATE', (string) $masked->rawBody());
+        $this->assertStringNotContainsString('SQLSTATE', $masked->rawBody());
         $this->assertSame('trace-12345678', $body['trace_id'], 'trace_id 仍然返回');
         $this->assertStringContainsString('SQLSTATE', json_encode(InterceptLogs::default()->getRecords()), '完整异常只进日志');
 
         $verbose = (new Handler(new NullLogger(), true))->render($request, $failure);
-        $this->assertStringContainsString('SQLSTATE', (string) $verbose->rawBody(), 'debug 打开时才返回原始消息');
+        $this->assertStringContainsString('SQLSTATE', $verbose->rawBody(), 'debug 打开时才返回原始消息');
     }
 
     #[DataProvider('traceIds')]
@@ -96,7 +97,7 @@ final class ErrorMaskingTest extends TestCase
             $request->setHeader('x-trace-id', $incoming);
         }
         $response = (new Handler(new NullLogger(), false))->render($request, new PageNotFoundException());
-        $body = json_decode((string) $response->rawBody(), true);
+        $body = json_decode($response->rawBody(), true);
 
         $this->assertSame(404, $response->getStatusCode());
         $this->assertSame(10004, $body['code']);
@@ -121,10 +122,10 @@ final class ErrorMaskingTest extends TestCase
         ];
     }
 
-    private function request(?string $traceId): \support\Request
+    private function request(?string $traceId): Request
     {
         $header = $traceId === null ? '' : "X-Trace-Id: $traceId\r\n";
 
-        return new \support\Request("GET /v1/nope HTTP/1.1\r\nHost: fogport.test\r\n$header\r\n");
+        return new Request("GET /v1/nope HTTP/1.1\r\nHost: fogport.test\r\n$header\r\n");
     }
 }

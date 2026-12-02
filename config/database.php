@@ -21,7 +21,7 @@ return [
             'sslmode' => 'prefer',
             // 常驻内存进程必须关闭持久连接，避免连接数泄漏
             'options' => [
-                \PDO::ATTR_PERSISTENT => false,
+                PDO::ATTR_PERSISTENT => false,
             ],
         ],
     ],

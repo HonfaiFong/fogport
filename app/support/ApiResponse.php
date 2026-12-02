@@ -2,9 +2,11 @@
 
 namespace app\support;
 
+use JsonException;
 use app\exception\ErrorCode;
 use support\Request;
 use support\Response;
+use stdClass;
 
 /**
  * 统一成功响应封装（PROJECT_SPEC.md 7.1）。
@@ -14,13 +16,14 @@ use support\Response;
  */
 final class ApiResponse
 {
+    /** @throws JsonException */
     public static function ok(Request $request, mixed $data = null, int $status = 200): Response
     {
         return new Response($status, ['Content-Type' => 'application/json'], json_encode([
             'code' => ErrorCode::SUCCESS,
             'message' => 'ok',
             'trace_id' => (string) $request->header('x-trace-id', ''),
-            'data' => $data ?? new \stdClass(),
+            'data' => $data ?? new stdClass(),
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
     }
 

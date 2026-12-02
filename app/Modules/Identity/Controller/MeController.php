@@ -2,6 +2,7 @@
 
 namespace app\Modules\Identity\Controller;
 
+use JsonException;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\support\ApiResponse;
@@ -13,13 +14,21 @@ use support\Response;
  */
 final class MeController extends Controller
 {
-    /** GET /v1/me */
+    /**
+     * GET /v1/me
+     *
+     * @throws JsonException
+     */
     public function show(Request $request): Response
     {
         return ApiResponse::ok($request, $this->account->profile(self::identity($request)['user_id']));
     }
 
-    /** PATCH /v1/me：只允许 nickname / bio / gender，缺省字段保留原值 */
+    /**
+     * PATCH /v1/me：只允许 nickname / bio / gender，缺省字段保留原值
+     *
+     * @throws JsonException
+     */
     public function update(Request $request): Response
     {
         $body = self::body($request);
@@ -28,7 +37,11 @@ final class MeController extends Controller
         return ApiResponse::ok($request, $this->account->updateProfile(self::identity($request)['user_id'], self::profilePatch($body)));
     }
 
-    /** DELETE /v1/me：需要与本会话绑定的重新验证票据 */
+    /**
+     * DELETE /v1/me：需要与本会话绑定的重新验证票据
+     *
+     * @throws JsonException
+     */
     public function destroy(Request $request): Response
     {
         $body = self::body($request);
@@ -40,13 +53,21 @@ final class MeController extends Controller
         return ApiResponse::noContent($request);
     }
 
-    /** GET /v1/me/identities */
+    /**
+     * GET /v1/me/identities
+     *
+     * @throws JsonException
+     */
     public function identities(Request $request): Response
     {
         return ApiResponse::ok($request, $this->account->identities(self::identity($request)['user_id']));
     }
 
-    /** POST /v1/me/identities/{provider} */
+    /**
+     * POST /v1/me/identities/{provider}
+     *
+     * @throws JsonException
+     */
     public function bind(Request $request, string $provider): Response
     {
         $provider = self::providerName($provider);
@@ -93,7 +114,7 @@ final class MeController extends Controller
         if (array_key_exists('gender', $body)) {
             $gender = $body['gender'];
             // 只接受 JSON 整数 0 / 1 / 2 或 null：true、"1"、1.0 都不算
-            if ($gender !== null && !(is_int($gender) && in_array($gender, [0, 1, 2], true))) {
+            if ($gender !== null && !in_array($gender, [0, 1, 2], true)) {
                 throw new BusinessException(ErrorCode::INVALID_PARAM, '性别取值无效', 400);
             }
             $patch['gender'] = $gender;

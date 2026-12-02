@@ -18,7 +18,7 @@ use support\Log;
  */
 final class QqProvider implements SocialProvider
 {
-    public const ME_URL = 'https://graph.qq.com/oauth2.0/me';
+    public const string ME_URL = 'https://graph.qq.com/oauth2.0/me';
 
     public function __construct(
         private readonly string $appId,
@@ -31,10 +31,10 @@ final class QqProvider implements SocialProvider
         return UserSocialIdentity::PROVIDER_QQ;
     }
 
-    public function verify(string $accessToken): VerifiedIdentity
+    public function verify(string $credential): VerifiedIdentity
     {
         // fmt=json：否则默认返回 JSONP 包装
-        $body = $this->http->getJson(self::ME_URL, ['access_token' => $accessToken, 'fmt' => 'json']);
+        $body = $this->http->getJson(self::ME_URL, ['access_token' => $credential, 'fmt' => 'json']);
 
         if (isset($body['error'])) {
             Log::warning('qq openid lookup rejected', ['error' => (int) $body['error']]);

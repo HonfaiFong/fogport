@@ -13,6 +13,7 @@ final class FakeConnection extends TcpConnection
 {
     public ?Response $last = null;
 
+    /** @noinspection PhpMissingParentConstructorInspection 该测试替身无需真实 socket 和事件循环。 */
     public function __construct(private readonly string $remoteIp)
     {
     }

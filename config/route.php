@@ -1,6 +1,5 @@
 <?php
 
-use Webman\Route;
 
 // 业务路由按模块聚合加载（前缀 /v1）。
 // 用 require 而非 require_once：Route::load() 重建路由表时会重新执行本文件，模块路由必须随之重新注册。

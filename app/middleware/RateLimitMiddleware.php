@@ -2,6 +2,7 @@
 
 namespace app\middleware;
 
+use Throwable;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\support\RateLimiter;
@@ -19,7 +20,7 @@ use Webman\MiddlewareInterface;
  */
 class RateLimitMiddleware implements MiddlewareInterface
 {
-    private const FORWARDED_FOR = 'x-forwarded-for';
+    private const string FORWARDED_FOR = 'x-forwarded-for';
 
     private readonly int $limit;
     private readonly int $window;
@@ -31,13 +32,14 @@ class RateLimitMiddleware implements MiddlewareInterface
     {
         $limits = config("identity.rate_limit.$scene") ?? [];
         if (!isset($limits['limit'], $limits['window'])) {
-            throw new InvalidArgumentException("identity.rate_limit.{$scene} 未配置");
+            throw new InvalidArgumentException("identity.rate_limit.$scene 未配置");
         }
         $this->limit = (int) $limits['limit'];
         $this->window = (int) $limits['window'];
         $this->trustedProxies = array_map('strval', (array) config('identity.rate_limit.trusted_proxies', []));
     }
 
+    /** @throws Throwable */
     public function process(Request $request, callable $handler): Response
     {
         /** @var \support\Request $request */
@@ -45,7 +47,7 @@ class RateLimitMiddleware implements MiddlewareInterface
             ? 'user:' . $request->requireIdentity()['user_id']
             : 'ip:' . self::clientIp($request, $this->trustedProxies);
 
-        if (!(new RateLimiter(Redis::connection('default')))->allow('auth:' . $this->scene, $key, $this->limit, $this->window)) {
+        if (!(new RateLimiter(Redis::connection()))->allow('auth:' . $this->scene, $key, $this->limit, $this->window)) {
             throw new BusinessException(ErrorCode::RATE_LIMITED, '', 429);
         }
 

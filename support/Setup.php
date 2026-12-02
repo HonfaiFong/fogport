@@ -11,6 +11,9 @@ use Symfony\Component\Console\Cursor;
 use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\ConsoleOutput;
 use Symfony\Component\Console\Terminal;
+use DateTimeZone;
+use Throwable;
+use const PHP_WINDOWS_EVENT_CTRL_C;
 
 /**
  * create-project setup wizard: interactive locale, timezone and optional components selection, then runs composer require.
@@ -19,39 +22,23 @@ class Setup
 {
     // --- Optional component package names ---
 
-    private const PACKAGE_CONSOLE           = 'webman/console';
-    private const PACKAGE_DATABASE          = 'webman/database';
-    private const PACKAGE_THINK_ORM         = 'webman/think-orm';
-    private const PACKAGE_REDIS             = 'webman/redis';
-    private const PACKAGE_ILLUMINATE_EVENTS = 'illuminate/events';
-    private const PACKAGE_ILLUMINATE_PAGINATION = 'illuminate/pagination';
-    private const PACKAGE_SYMFONY_VAR_DUMPER     = 'symfony/var-dumper';
-    private const PACKAGE_VALIDATION             = 'webman/validation';
-    private const PACKAGE_BLADE                  = 'webman/blade';
-    private const PACKAGE_TWIG                   = 'twig/twig';
-    private const PACKAGE_THINK_TEMPLATE         = 'topthink/think-template';
+    private const string PACKAGE_CONSOLE           = 'webman/console';
+    private const string PACKAGE_DATABASE          = 'webman/database';
+    private const string PACKAGE_THINK_ORM         = 'webman/think-orm';
+    private const string PACKAGE_REDIS             = 'webman/redis';
+    private const string PACKAGE_ILLUMINATE_EVENTS = 'illuminate/events';
+    private const string PACKAGE_ILLUMINATE_PAGINATION = 'illuminate/pagination';
+    private const string PACKAGE_SYMFONY_VAR_DUMPER     = 'symfony/var-dumper';
+    private const string PACKAGE_VALIDATION             = 'webman/validation';
+    private const string PACKAGE_BLADE                  = 'webman/blade';
+    private const string PACKAGE_TWIG                   = 'twig/twig';
+    private const string PACKAGE_THINK_TEMPLATE         = 'topthink/think-template';
 
-    private const SETUP_TITLE = 'Webman Setup';
-
-    // --- Timezone regions ---
-
-    private const TIMEZONE_REGIONS = [
-        'Asia'       => \DateTimeZone::ASIA,
-        'Europe'     => \DateTimeZone::EUROPE,
-        'America'    => \DateTimeZone::AMERICA,
-        'Africa'     => \DateTimeZone::AFRICA,
-        'Australia'  => \DateTimeZone::AUSTRALIA,
-        'Pacific'    => \DateTimeZone::PACIFIC,
-        'Atlantic'   => \DateTimeZone::ATLANTIC,
-        'Indian'     => \DateTimeZone::INDIAN,
-        'Antarctica' => \DateTimeZone::ANTARCTICA,
-        'Arctic'     => \DateTimeZone::ARCTIC,
-        'UTC'        => \DateTimeZone::UTC,
-    ];
+    private const string SETUP_TITLE = 'Webman Setup';
 
     // --- Locale => default timezone ---
 
-    private const LOCALE_DEFAULT_TIMEZONES = [
+    private const array LOCALE_DEFAULT_TIMEZONES = [
         'zh_CN' => 'Asia/Shanghai',
         'zh_TW' => 'Asia/Taipei',
         'en'    => 'UTC',
@@ -70,7 +57,7 @@ class Setup
 
     // --- Locale options (localized display names) ---
 
-    private const LOCALE_LABELS = [
+    private const array LOCALE_LABELS = [
         'zh_CN' => '简体中文',
         'zh_TW' => '繁體中文',
         'en'    => 'English',
@@ -89,7 +76,7 @@ class Setup
 
     // --- Multilingual messages (%s = placeholder) ---
 
-    private const MESSAGES = [
+    private const array MESSAGES = [
         'zh_CN' => [
             'remove_package_question' => '发现以下已安装组件本次未选择，是否将其卸载 ?%s',
             'removing_package'   => '- 准备移除组件 %s',
@@ -561,7 +548,7 @@ class Setup
 
     // --- Interrupt message (Ctrl+C) ---
 
-    private const INTERRUPTED_MESSAGES = [
+    private const array INTERRUPTED_MESSAGES = [
         'zh_CN' => '安装中断，可运行 composer setup-webman 可重新设置。',
         'zh_TW' => '安裝中斷，可運行 composer setup-webman 重新設置。',
         'en'    => 'Setup interrupted. Run "composer setup-webman" to restart setup.',
@@ -602,7 +589,7 @@ class Setup
 
         try {
             self::doRun($event, $io);
-        } catch (\Throwable $e) {
+        } catch (Throwable $e) {
             $io->writeError('');
             $io->writeError('<error>Setup wizard error: ' . $e->getMessage() . '</error>');
             $io->writeError('<comment>Run "composer setup-webman" to retry.</comment>');
@@ -730,7 +717,7 @@ class Setup
         // Windows: sapi ctrl handler (PHP >= 7.4)
         if (function_exists('sapi_windows_set_ctrl_handler')) {
             sapi_windows_set_ctrl_handler(static function (int $event) {
-                if ($event === \PHP_WINDOWS_EVENT_CTRL_C) {
+                if ($event === PHP_WINDOWS_EVENT_CTRL_C) {
                     self::handleInterrupt();
                 }
             });
@@ -740,7 +727,7 @@ class Setup
     /**
      * Handle Ctrl+C: restore terminal, show tip, then exit.
      */
-    private static function handleInterrupt(): void
+    private static function handleInterrupt(): never
     {
         // Restore terminal if in raw mode
         if (self::$sttyMode !== null && function_exists('shell_exec')) {
@@ -763,6 +750,7 @@ class Setup
      */
     private static function supportsInteractive(): bool
     {
+        /** @noinspection PhpInternalEntityUsedInspection Symfony Console 提供跨平台 stty 检测。 */
         return function_exists('shell_exec') && Terminal::hasSttyAvailable();
     }
 
@@ -832,8 +820,7 @@ class Setup
         $selected = $default;
 
         $maxTagWidth = max(array_map(fn(array $item) => mb_strlen($item['tag']), $items));
-        $defaultTag = $items[$default]['tag'];
-        $input = $defaultTag;
+        $input = $items[$default]['tag'];
 
         // Print title and initial options
         $output->writeln('');
@@ -930,7 +917,6 @@ class Setup
     private static function fallbackSelect(IOInterface $io, string $title, array $items, int $default): int
     {
         $maxTagWidth = max(array_map(fn(array $item) => mb_strlen($item['tag']), $items));
-        $defaultTag = $items[$default]['tag'];
 
         $io->write('');
         $io->write('<fg=blue;options=bold>' . $title . '</>');
@@ -955,7 +941,7 @@ class Setup
             // Match by tag (case-insensitive)
             foreach ($items as $i => $item) {
                 if (strcasecmp($item['tag'], $answer) === 0) {
-                    $io->write('> <info>' . $items[$i]['tag'] . ' ' . $items[$i]['label'] . '</info>');
+                    $io->write('> <info>' . $item['tag'] . ' ' . $item['label'] . '</info>');
                     return $i;
                 }
             }
@@ -1011,8 +997,7 @@ class Setup
         $selected = self::selectMenu(
             $io,
             '语言 / Language / 言語 / 언어',
-            $items,
-            0
+            $items
         );
 
         return $locales[$selected];
@@ -1038,7 +1023,7 @@ class Setup
      */
     private static function askTimezoneAutocomplete(callable $msg, string $default): string
     {
-        $allTimezones = \DateTimeZone::listIdentifiers();
+        $allTimezones = DateTimeZone::listIdentifiers();
         $output = new ConsoleOutput();
         $cursor = new Cursor($output);
 
@@ -1219,11 +1204,11 @@ class Setup
      *
      * @param string[] $allTimezones All valid timezone identifiers
      * @param string   $keyword      User input to search for
-     * @param int      $limit        Maximum number of results
      * @return string[] Matched timezone identifiers
      */
-    private static function searchTimezones(array $allTimezones, string $keyword, int $limit = 15): array
+    private static function searchTimezones(array $allTimezones, string $keyword): array
     {
+        $limit = 15;
         // 1. Substring matches (higher priority)
         $substringMatches = self::filterTimezones($allTimezones, $keyword);
         if (count($substringMatches) >= $limit) {
@@ -1272,13 +1257,13 @@ class Setup
      */
     private static function askTimezoneSelect(IOInterface $io, callable $msg, string $default): string
     {
-        $allTimezones = \DateTimeZone::listIdentifiers();
+        $allTimezones = DateTimeZone::listIdentifiers();
 
         $io->write('');
         $io->write('<fg=blue;options=bold>' . $msg('timezone_title', $default) . '</>');
         $io->write($msg('timezone_input_prompt'));
 
-        /** @var string[]|null Currently displayed search result list */
+        /** @var string[]|null $currentList Currently displayed search result list */
         $currentList = null;
 
         while (true) {
@@ -1354,7 +1339,7 @@ class Setup
         };
 
         // Console (default: yes)
-        if (self::confirmMenu($io, $msg('console_question'), true)) {
+        if (self::confirmMenu($io, $msg('console_question'))) {
             $addPackage(self::PACKAGE_CONSOLE);
         }
 
@@ -1365,7 +1350,7 @@ class Setup
             ['tag' => '2', 'label' => 'webman/think-orm'],
             ['tag' => '3', 'label' => 'webman/database && webman/think-orm'],
         ];
-        $dbChoice = self::selectMenu($io, $msg('db_question'), $dbItems, 0);
+        $dbChoice = self::selectMenu($io, $msg('db_question'), $dbItems);
         if ($dbChoice === 1) {
             $addPackage(self::PACKAGE_DATABASE);
         } elseif ($dbChoice === 2) {
@@ -1400,7 +1385,7 @@ class Setup
             ['tag' => '2', 'label' => 'twig/twig'],
             ['tag' => '3', 'label' => 'topthink/think-template'],
         ];
-        $tplChoice = self::selectMenu($io, $msg('template_question'), $tplItems, 0);
+        $tplChoice = self::selectMenu($io, $msg('template_question'), $tplItems);
         if ($tplChoice === 1) {
             $addPackage(self::PACKAGE_BLADE);
         } elseif ($tplChoice === 2) {
@@ -1500,7 +1485,7 @@ class Setup
 
         $pkgListStr = "";
         foreach ($displayPackagesToRemove as $pkg) {
-            $pkgListStr .= "\n  - {$pkg}";
+            $pkgListStr .= "\n  - $pkg";
         }
         $pkgListStr .= "\n";
 
@@ -1551,7 +1536,7 @@ class Setup
                 ]),
                 new ConsoleOutput()
             );
-        } catch (\Throwable) {
+        } catch (Throwable) {
             return 1;
         }
     }

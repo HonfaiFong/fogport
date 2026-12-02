@@ -8,6 +8,8 @@ use Phinx\Migration\AbstractMigration;
  * 设计要点：
  * - 只存 token_hash，不存明文，防数据库泄漏后被直接使用
  * - revoked_at 支持吊销；expires_at 支持过期清理
+ *
+ * @noinspection PhpIllegalPsrClassPathInspection Phinx 根据迁移文件名查找全局类。
  */
 final class CreateUserRefreshTokens extends AbstractMigration
 {

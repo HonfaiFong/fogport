@@ -10,6 +10,8 @@ use Phinx\Migration\AbstractMigration;
  * - phone_hash 唯一，存储手机号哈希而非明文
  * - trust_score 默认 10，众包风控中高信任用户可升至 50
  * - status: 1 正常 / 2 禁言 / 3 封禁
+ *
+ * @noinspection PhpIllegalPsrClassPathInspection Phinx 根据迁移文件名查找全局类。
  */
 final class CreateUsers extends AbstractMigration
 {

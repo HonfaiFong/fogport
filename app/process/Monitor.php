@@ -169,6 +169,7 @@ class Monitor
                 if (DIRECTORY_SEPARATOR === '/') {
                     if ($masterPid = $this->getMasterPid()) {
                         echo $file . " updated and reload\n";
+                        /** @noinspection PhpComposerExtensionStubsInspection 此分支仅在 Unix 上启用。 */
                         posix_kill($masterPid, SIGUSR1);
                     } else {
                         echo "Master process has gone away and can not reload\n";
@@ -256,6 +257,7 @@ class Monitor
             }
             $mem = (int)($mem / 1024);
             if ($mem >= $memoryLimit) {
+                /** @noinspection PhpComposerExtensionStubsInspection 内存监控读取 Linux /proc。 */
                 posix_kill($pid, SIGINT);
             }
         }
@@ -286,11 +288,9 @@ class Monitor
             $memoryLimit = 1024 * $memoryLimit;
         } else if ($unit === 'k') {
             $memoryLimit = ($memoryLimit / 1024);
-        } else if ($unit === 'm') {
-            $memoryLimit = (int)($memoryLimit);
         } else if ($unit === 't') {
             $memoryLimit = (1024 * 1024 * $memoryLimit);
-        } else {
+        } else if ($unit !== 'm') {
             $memoryLimit = ($memoryLimit / (1024 * 1024));
         }
         if ($memoryLimit < 50) {

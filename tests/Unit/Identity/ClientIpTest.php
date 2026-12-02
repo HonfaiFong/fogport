@@ -54,7 +54,7 @@ final class ClientIpTest extends TestCase
     public function testClientIp(array $trustedProxies, string $remoteIp, ?string $forwardedFor, string $expected): void
     {
         $headers = $forwardedFor === null ? '' : "X-Forwarded-For: $forwardedFor\r\n";
-        $request = new Request("GET /v1/me HTTP/1.1\r\nHost: fogport.test\r\n{$headers}\r\n");
+        $request = new Request("GET /v1/me HTTP/1.1\r\nHost: fogport.test\r\n$headers\r\n");
         $request->connection = new FakeConnection($remoteIp);
 
         $this->assertSame($expected, RateLimitMiddleware::clientIp($request, $trustedProxies));

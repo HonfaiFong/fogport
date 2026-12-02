@@ -21,7 +21,7 @@ use Workerman\Http\Response;
  */
 final class WorkermanHttpTransport implements SocialHttpTransport
 {
-    private const ALLOW_REDIRECTS_NONE = ['max' => 0];
+    private const array ALLOW_REDIRECTS_NONE = ['max' => 0];
 
     public function __construct(private readonly int $connectTimeout, private readonly int $timeout)
     {

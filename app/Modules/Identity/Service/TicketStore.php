@@ -5,6 +5,7 @@ namespace app\Modules\Identity\Service;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use Illuminate\Redis\Connections\Connection;
+use JsonException;
 
 /**
  * Redis 一次性票据：第三方登录挑战（challenge）、注册票据、重新验证票据、注销票据。
@@ -16,26 +17,26 @@ use Illuminate\Redis\Connections\Connection;
  */
 final class TicketStore
 {
-    public const KIND_CHALLENGE = 'challenge';
-    public const KIND_REGISTER = 'register';
-    public const KIND_REAUTH = 'reauth';
-    public const KIND_DELETION = 'deletion';
+    public const string KIND_CHALLENGE = 'challenge';
+    public const string KIND_REGISTER = 'register';
+    public const string KIND_REAUTH = 'reauth';
+    public const string KIND_DELETION = 'deletion';
 
     /** 用途：匿名登录 / 登录后绑定新平台 / 重新验证已有绑定 / 被封禁账号的注销申请 */
-    public const PURPOSE_LOGIN = 'login';
-    public const PURPOSE_BIND = 'bind';
-    public const PURPOSE_REAUTH = 'reauth';
-    public const PURPOSE_DELETE = 'delete';
+    public const string PURPOSE_LOGIN = 'login';
+    public const string PURPOSE_BIND = 'bind';
+    public const string PURPOSE_REAUTH = 'reauth';
+    public const string PURPOSE_DELETE = 'delete';
 
     /** 重新验证票据只能用于签发时声明的这一个动作 */
-    public const ACTION_BIND = 'bind';
-    public const ACTION_DELETE = 'delete';
+    public const string ACTION_BIND = 'bind';
+    public const string ACTION_DELETE = 'delete';
 
-    private const NONCE_PATTERN = '/^[A-Za-z0-9_-]{43}$/';
+    private const string NONCE_PATTERN = '/^[A-Za-z0-9_-]{43}$/';
 
-    private const KEY_PREFIX = 'auth:ticket:';
+    private const string KEY_PREFIX = 'auth:ticket:';
 
-    private const CONSUME_LUA = <<<'LUA'
+    private const string CONSUME_LUA = <<<'LUA'
         local raw = redis.call('GET', KEYS[1])
         if not raw then
             return false
@@ -60,17 +61,20 @@ final class TicketStore
      *
      * @param string $kind KIND_* 常量，同时作为键空间隔离
      * @param array $payload 载荷，消费时用于逐项核对
+     * @throws JsonException
      */
     public function issue(string $kind, array $payload): string
     {
         $nonce = self::randomNonce();
-        $this->redis->setex($this->key($kind, $nonce), $this->ttl, json_encode($payload, JSON_THROW_ON_ERROR));
+        $this->redis->command('setex', [$this->key($kind, $nonce), $this->ttl, json_encode($payload, JSON_THROW_ON_ERROR)]);
 
         return $nonce;
     }
 
     /**
      * 消费一次性挑战：用途、平台必须与签发时一致；绑定 / 重新验证的挑战还必须属于当前用户与当前会话。
+     *
+     * @throws JsonException
      */
     public function consumeChallenge(
         string $challenge,
@@ -91,6 +95,7 @@ final class TicketStore
      * 原子消费票据并返回载荷。
      *
      * @param array $expected 必须与签发时完全一致的字段（用途 / 平台 / user_id / sid 等）
+     * @throws JsonException
      * @throws BusinessException 票据不存在、已过期、已被使用或字段不符（SOCIAL_CHALLENGE_INVALID / SOCIAL_TICKET_INVALID）
      */
     public function consume(string $kind, string $nonce, array $expected = []): array
@@ -108,6 +113,7 @@ final class TicketStore
             $arguments[] = (string) $value;
         }
 
+        /** @noinspection PhpPossiblePolymorphicInvocationInspection Webman 配置使用 PhpRedis，连接支持 eval。 */
         $raw = $this->redis->eval(self::CONSUME_LUA, 1, ...$arguments);
         if (!is_string($raw)) {
             throw self::invalid($kind);
@@ -127,6 +133,7 @@ final class TicketStore
 
     private static function randomNonce(): string
     {
+        /** @noinspection PhpUnhandledExceptionInspection 安全随机源失效应交给全局异常处理器。 */
         return rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
     }
 

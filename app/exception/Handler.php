@@ -9,6 +9,7 @@ use Throwable;
 use Webman\Http\Request;
 use Webman\Http\Response;
 use Webman\Exception\ExceptionHandler;
+use stdClass;
 
 /**
  * 全局异常处理器。
@@ -68,7 +69,7 @@ class Handler extends ExceptionHandler
             'code' => $code,
             'message' => $message,
             'trace_id' => $traceId,
-            'data' => new \stdClass(),
+            'data' => new stdClass(),
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
     }
 }

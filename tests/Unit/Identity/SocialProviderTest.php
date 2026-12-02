@@ -31,8 +31,8 @@ final class SocialProviderTest extends TestCase
 
     private function transport(): SocialHttpTransport
     {
-        return new class ($this) implements SocialHttpTransport {
-            public function __construct(private readonly SocialProviderTest $test)
+        return new readonly class ($this) implements SocialHttpTransport {
+            public function __construct(private SocialProviderTest $test)
             {
             }
 
@@ -70,7 +70,7 @@ final class SocialProviderTest extends TestCase
         // 日志只留错误码，不能带出 AppSecret、code、URL 或平台原始响应
         $logged = json_encode($this->logs->getRecords());
         foreach (['wx-app-secret', 'used', 'api.weixin.qq.com', 'errmsg'] as $secret) {
-            $this->assertStringNotContainsString($secret, $logged, "日志不得包含 {$secret}");
+            $this->assertStringNotContainsString($secret, $logged, "日志不得包含 $secret");
         }
         $this->assertStringContainsString('40029', $logged);
 

@@ -2,17 +2,21 @@
 
 namespace tests\Feature\Identity;
 
+use JsonException;
+use Random\RandomException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Service\TokenService;
 use Firebase\JWT\JWT;
 use Illuminate\Support\Facades\DB;
 use tests\Support\IdentityTestApp;
+use InvalidArgumentException;
 
 /**
  * 会话与双 Token：刷新轮换、退出 / 封禁后失效、Access Token 校验（真实 PostgreSQL + Redis）。
  */
 final class SessionTest extends IdentityTestCase
 {
+    /** @throws JsonException */
     public function testRefreshRotatesHashAndKeepsOriginalExpiry(): void
     {
         $session = $this->registerVia();
@@ -29,7 +33,7 @@ final class SessionTest extends IdentityTestCase
         $row = DB::table('user_refresh_tokens')->where('id', $sid)->first();
         $this->assertSame(hash('sha256', $refreshed->refreshToken), $row->token_hash);
         $this->assertSame($expiresBefore, $row->expires_at, '会话上限固定，轮换不顺延');
-        $this->assertSame(1, static::rowCount('user_refresh_tokens'));
+        $this->assertSame(1, self::rowCount('user_refresh_tokens'));
         // 旧 Refresh Token 立即失效，新的可以继续用
         $this->assertBusinessError(fn () => $this->tokens->refresh($session['refresh_token']), ErrorCode::TOKEN_REVOKED, 401);
         $again = $this->tokens->refresh($refreshed->refreshToken);
@@ -42,6 +46,7 @@ final class SessionTest extends IdentityTestCase
         $this->assertBusinessError(fn () => $this->tokens->refresh(self::randomToken()), ErrorCode::TOKEN_REVOKED, 401);
     }
 
+    /** @throws JsonException */
     public function testSessionStopsWorkingAfterLogout(): void
     {
         $session = $this->registerVia();
@@ -49,8 +54,9 @@ final class SessionTest extends IdentityTestCase
         $this->tokens->revoke($session['user']['id'], $this->sidOf($session));
 
         // 时间列必须带时区写入：应用时区（Asia/Shanghai）与数据库会话时区（UTC）不同，吊销时间与数据库当前时间相差应在分钟级
+        /** @noinspection SqlNoDataSourceInspection 由隔离的 PostgreSQL 集成测试执行。 */
         $drift = (float) DB::selectOne('SELECT EXTRACT(EPOCH FROM (now() - revoked_at)) AS diff FROM user_refresh_tokens')->diff;
-        $this->assertLessThan(120, abs($drift), "revoked_at 与数据库时间偏差 {$drift} 秒");
+        $this->assertLessThan(120, abs($drift), "revoked_at 与数据库时间偏差 $drift 秒");
 
         $this->assertBusinessError(
             fn () => $this->tokens->authenticate($session['access_token']),
@@ -59,6 +65,7 @@ final class SessionTest extends IdentityTestCase
         $this->assertBusinessError(fn () => $this->tokens->refresh($session['refresh_token']), ErrorCode::TOKEN_REVOKED, 401);
     }
 
+    /** @throws JsonException */
     public function testLogoutAllEndsEverySession(): void
     {
         $first = $this->registerVia();
@@ -71,9 +78,10 @@ final class SessionTest extends IdentityTestCase
             $this->assertBusinessError(fn () => $this->tokens->authenticate($session['access_token']), ErrorCode::TOKEN_REVOKED, 401);
             $this->assertBusinessError(fn () => $this->tokens->refresh($session['refresh_token']), ErrorCode::TOKEN_REVOKED, 401);
         }
-        $this->assertSame(0, (int) DB::table('user_refresh_tokens')->whereNull('revoked_at')->count());
+        $this->assertSame(0, DB::table('user_refresh_tokens')->whereNull('revoked_at')->count());
     }
 
+    /** @throws JsonException */
     public function testSessionStopsWorkingAfterBan(): void
     {
         $session = $this->registerVia();
@@ -85,6 +93,7 @@ final class SessionTest extends IdentityTestCase
         $this->assertBusinessError(fn () => $this->tokens->refresh($session['refresh_token']), ErrorCode::ACCOUNT_BANNED, 403);
     }
 
+    /** @throws JsonException */
     public function testAccessTokenValidation(): void
     {
         $session = $this->registerVia();
@@ -131,6 +140,7 @@ final class SessionTest extends IdentityTestCase
         }
     }
 
+    /** @throws JsonException */
     public function testBannedRefreshIsRejectedWithoutWritingAnything(): void
     {
         $session = $this->registerVia();
@@ -154,15 +164,16 @@ final class SessionTest extends IdentityTestCase
         try {
             TokenService::fromConfig(['secret' => ''] + $jwt);
             $this->fail('空密钥必须被拒绝');
-        } catch (\InvalidArgumentException $e) {
+        } catch (InvalidArgumentException $e) {
             $this->assertStringContainsString('未配置', $e->getMessage());
         }
 
-        $this->expectException(\InvalidArgumentException::class);
+        $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('32 字节');
         TokenService::fromConfig(['secret' => 'too-short-secret'] + $jwt);
     }
 
+    /** @throws RandomException */
     private static function randomToken(): string
     {
         return rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');

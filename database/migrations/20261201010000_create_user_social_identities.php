@@ -12,6 +12,8 @@ use Phinx\Migration\AbstractMigration;
  * - UNIQUE(user_id, provider)：每个账号在单一平台最多绑定一个身份
  *
  * 本迁移只建表，不触碰 users.phone_hash：存量库可以先回填绑定，再由后续迁移解除手机号登录。
+ *
+ * @noinspection PhpIllegalPsrClassPathInspection Phinx 根据迁移文件名查找全局类。
  */
 final class CreateUserSocialIdentities extends AbstractMigration
 {

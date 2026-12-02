@@ -4,7 +4,6 @@
 use Webman\Config;
 use Webman\Console\Command;
 use Webman\Console\Util;
-use support\Container;
 use Dotenv\Dotenv;
 
 if (!Phar::running()) {
@@ -39,7 +38,7 @@ if (!in_array($argv[1] ?? '', ['start', 'restart', 'stop', 'status', 'reload', '
     if (class_exists('Support\App')) {
         Support\App::loadAllConfig(['route']);
     } else {
-        Config::reload(config_path(), ['route', 'container']);
+        Config::load(config_path(), ['route', 'container']);
     }
 }
 
@@ -53,8 +52,8 @@ if (is_dir($command_path = Util::guessPath(app_path(), '/command', true))) {
 foreach (config('plugin', []) as $firm => $projects) {
     if (isset($projects['app'])) {
         foreach (['', '/app'] as $app) {
-            if ($command_str = Util::guessPath(base_path() . "/plugin/$firm{$app}", 'command')) {
-                $command_path = base_path() . "/plugin/$firm{$app}/$command_str";
+            if ($command_str = Util::guessPath(base_path() . "/plugin/$firm$app", 'command')) {
+                $command_path = base_path() . "/plugin/$firm$app/$command_str";
                 $cli->installCommands($command_path, "plugin\\$firm" . str_replace('/', '\\', $app) . "\\$command_str");
             }
         }
@@ -68,4 +67,5 @@ foreach (config('plugin', []) as $firm => $projects) {
     }
 }
 
+/** @noinspection PhpUnhandledExceptionInspection 命令启动异常由 PHP CLI 输出并返回失败。 */
 $cli->run();

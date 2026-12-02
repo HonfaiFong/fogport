@@ -13,9 +13,9 @@ use RuntimeException;
  * 只装配配置里已打开开关且凭据齐全的平台；平台 AppID 完全来自服务端配置。
  * 实例只持有不可变的配置与传输对象，不含任何请求态。
  */
-final class SocialVerifier
+final readonly class SocialVerifier
 {
-    public function __construct(private readonly array $providers)
+    public function __construct(private array $providers)
     {
     }
 
@@ -36,7 +36,7 @@ final class SocialVerifier
             $providers[$name] = match ($name) {
                 UserSocialIdentity::PROVIDER_WECHAT => new WechatProvider(
                     (string) $provider['app_id'],
-                    self::requireConfig($provider, 'secret', $name),
+                    self::requireSecret($provider, $name),
                     $transport,
                 ),
                 UserSocialIdentity::PROVIDER_QQ => new QqProvider((string) $provider['app_id'], $transport),
@@ -47,13 +47,13 @@ final class SocialVerifier
         return new self($providers);
     }
 
-    private static function requireConfig(array $provider, string $key, string $name): string
+    private static function requireSecret(array $provider, string $name): string
     {
-        if (empty($provider[$key])) {
-            throw new RuntimeException("identity.social.providers.$name.$key 未配置");
+        if (empty($provider['secret'])) {
+            throw new RuntimeException("identity.social.providers.$name.secret 未配置");
         }
 
-        return (string) $provider[$key];
+        return (string) $provider['secret'];
     }
 
     public function supports(string $provider): bool

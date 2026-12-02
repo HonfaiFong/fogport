@@ -25,6 +25,7 @@
   },
   "require": {
     "php": ">=8.3",
+    "ext-pdo": "*",
     "workerman/webman-framework": "^2.1",
     "monolog/monolog": "^2.0",
     "illuminate/database": "^11.0",
