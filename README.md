@@ -9,7 +9,9 @@
 cp .env.example .env      # 按需修改；.env 不提交
 # 启动前在 .env 设置至少 32 字节的随机 JWT_ACCESS_SECRET，可用 openssl rand -hex 32 生成。
 
-# 2. 启动（首次会自动构建 PHP 镜像，含 swoole 编译约 3-5 分钟）
+# 启用 WebSocket 时设置独立随机的 PUSH_APP_KEY 与 PUSH_APP_SECRET。
+
+# 2. 启动（首次会构建 PHP 镜像并编译扩展）
 docker compose up -d --build
 
 # 3. 执行数据库迁移
@@ -29,7 +31,7 @@ app/
 ├── bootstrap/        # 进程启动引导（Database 注册查询构造器与 Eloquent）
 ├── command/          # webman 命令行命令
 ├── model/            # Eloquent 模型基类
-├── process/          # 自定义进程：Websocket / Crontab
+├── process/          # 自定义进程：Http / Crontab / Monitor
 ├── queue/redis/      # 异步队列消费者（fast / slow 双进程池）
 └── support/          # 通用工具（UuidV7 等）
 
@@ -69,20 +71,23 @@ docker exec fogport-app php webman migrate:status               # 查看状态
 
 ## 进程模型
 
-`php start.php start` 拉起 5 类进程（队列消费拆为双进程池），事件循环按进程分派：
+`php start.php start` 拉起 5 类进程（队列消费拆为双进程池），统一使用 Event 事件循环：
 
 | 进程 | 事件循环 | 职责 |
 | --- | --- | --- |
 | `webman` | event (libevent) | 主 HTTP 服务，高频 CRUD |
-| `websocket` | event | WS 长连接（8788） |
+| `plugin.webman.push.server` | event | 单进程 WS 长连接（8788），内部 HTTP 推送接口仅绑定回环地址 |
 | `consumer_fast` | event | 消费 `push-high` 队列：离线推送，秒级送达 |
-| `consumer_slow` | **swoole** | 消费 `moderation-normal` / `cleanup-low` 队列：三方内容机审、RustFS 媒体清理 |
+| `consumer_slow` | event | 消费 `moderation-normal` / `cleanup-low` 队列：三方内容机审、RustFS 媒体清理 |
 | `crontab` | event | 定时修剪捞罐池、清理闪聊队列 |
 | `monitor` | event | 开发期文件热重载 |
 
 ## 技术要点
 
+- **运行框架**：Webman（Workerman，Event 常驻内存）；业务层统一 Laravel 风格，见 `PROJECT_SPEC.md` 3.3
 - **ORM**：`illuminate/database`（Laravel 风格），查询构造器 `DB::table()`、Eloquent、`DB::transaction()`，在 `app/bootstrap/Database.php` 启动
+- **请求校验**：`illuminate/validation` 声明式验证器，统一入口 `app/support/Http/Validator.php`（严格类型规则 + 字段白名单）
+- **依赖注入**：`Illuminate\Container\Container` 全站唯一容器（`config/container.php`），控制器构造函数自动注入；无状态单例 `singleton`，请求级 `bind`
 - **主键**：UUIDv7，应用层生成（`app/support/UuidV7.php`），防枚举泄漏
 - **对象存储**：RustFS（S3 兼容），由独立设备提供，连接参数见 `.env` 的 `RUSTFS_*`
 - **迁移**：Phinx；**ORM**：illuminate —— 两者独立，互不干扰

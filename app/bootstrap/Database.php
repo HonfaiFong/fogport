@@ -4,6 +4,7 @@ namespace app\bootstrap;
 
 use Illuminate\Container\Container;
 use Illuminate\Database\Capsule\Manager as Capsule;
+use Illuminate\Database\DatabaseTransactionsManager;
 use Illuminate\Events\Dispatcher;
 use Illuminate\Support\Facades\Facade;
 use Webman\Bootstrap;
@@ -59,6 +60,8 @@ class Database implements Bootstrap
         // 因此需手动绑定 db / db.schema，否则 Facade 报 "Target class [db] does not exist"。
         $container = Container::getInstance();
         $container->instance('db', $capsule->getDatabaseManager());
+        // 供 Capsule 连接在最外层事务提交后执行 afterCommit 回调。
+        $container->instance('db.transactions', new DatabaseTransactionsManager());
 
         // Schema Facade 通过容器解析 db.schema，须注册为单例工厂。
         // 单例保证同一进程内 Schema 操作复用同一连接，避免重复建连。

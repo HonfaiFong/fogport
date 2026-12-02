@@ -7,6 +7,7 @@ use app\exception\ErrorCode;
 use support\Log;
 use Throwable;
 use Workerman\Http\Client;
+use Workerman\Http\Request;
 use Workerman\Http\Response;
 
 /**
@@ -21,10 +22,18 @@ use Workerman\Http\Response;
  */
 final class WorkermanHttpTransport implements SocialHttpTransport
 {
+    public const int DEFAULT_MAX_CONN_PER_ADDR = 64;
+
     private const array ALLOW_REDIRECTS_NONE = ['max' => 0];
 
-    public function __construct(private readonly int $connectTimeout, private readonly int $timeout)
-    {
+    private static ?Client $sharedClient = null;
+    private static array $sharedClientOptions = [];
+
+    public function __construct(
+        private readonly int $connectTimeout,
+        private readonly int $timeout,
+        private readonly int $maxConnectionsPerAddress = self::DEFAULT_MAX_CONN_PER_ADDR,
+    ) {
     }
 
     /** 传给 Workerman\Http\Client 的连接池选项；独立成方法便于测试断言 TLS 校验没有被关闭 */
@@ -33,6 +42,8 @@ final class WorkermanHttpTransport implements SocialHttpTransport
         return [
             'connect_timeout' => $this->connectTimeout,
             'timeout' => $this->timeout,
+            'max_conn_per_addr' => $this->maxConnectionsPerAddress,
+            'keepalive_timeout' => 15,
             'context' => [
                 'ssl' => [
                     'verify_peer' => true,
@@ -43,10 +54,38 @@ final class WorkermanHttpTransport implements SocialHttpTransport
         ];
     }
 
+    /** 隔离同进程内重新加载配置的测试内核。 */
+    public static function resetClient(): void
+    {
+        self::$sharedClient = null;
+        self::$sharedClientOptions = [];
+    }
+
+    private function client(): Client
+    {
+        $options = $this->clientOptions();
+        if (self::$sharedClient === null || self::$sharedClientOptions !== $options) {
+            self::$sharedClient = new class ($options) extends Client {
+                public function recycleConnectionFromRequest(Request $request, ?Response $response = null): void
+                {
+                    // http-client 3.1.4 的 errorHandler 闭包捕获了整份请求（含 query）。
+                    // 必须在归还连接前清除，归还时可能立即把连接分配给下一个等待中的请求。
+                    if ($connection = $request->getConnection()) {
+                        $connection->errorHandler = null;
+                    }
+                    parent::recycleConnectionFromRequest($request, $response);
+                }
+            };
+            self::$sharedClientOptions = $options;
+        }
+
+        return self::$sharedClient;
+    }
+
     public function getJson(string $url, array $query): array
     {
         try {
-            $response = (new Client($this->clientOptions()))->request($url, [
+            $response = $this->client()->request($url, [
                 'query' => $query,
                 'allow_redirects' => self::ALLOW_REDIRECTS_NONE,
                 'headers' => ['Accept' => 'application/json'],

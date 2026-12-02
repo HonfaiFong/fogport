@@ -7,7 +7,7 @@ use Phinx\Migration\AbstractMigration;
  *
  * 设计要点：
  * - 一个用户可创建多个分身，is_ephemeral 区分常驻 / 一次性分身
- * - 软删除用 is_deleted，因历史内容通过 author_snapshot 保留展示，不能物理删除
+ * - 主动删除以 is_deleted 标记，保留分身资料供历史展示；账号注销时级联删除
  *
  * @noinspection PhpIllegalPsrClassPathInspection Phinx 根据迁移文件名查找全局类。
  */

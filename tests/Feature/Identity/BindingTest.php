@@ -5,7 +5,9 @@ namespace tests\Feature\Identity;
 use JsonException;
 use Random\RandomException;
 use app\exception\ErrorCode;
+use app\Modules\Identity\Service\AuthService;
 use app\Modules\Identity\Service\TicketStore;
+use Illuminate\Redis\Connections\PhpRedisConnection;
 use Illuminate\Support\Facades\DB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use tests\Support\IdentityTestApp;
@@ -38,6 +40,84 @@ final class BindingTest extends IdentityTestCase
         $result = $reauth('alice', TicketStore::ACTION_DELETE);
         $this->assertSame(['reauth_ticket', 'expires_in'], array_keys($result));
         $this->assertSame(300, $result['expires_in']);
+    }
+
+    public function testQqReauthIsEnabledByDefaultAndCanBeDisabledWithoutContactingUpstream(): void
+    {
+        $session = $this->registerVia('qq', 'alice-qq');
+        $this->assertNotSame('', $this->reauthTicket($session, 'qq', 'alice-qq'));
+
+        $config = IdentityTestApp::config();
+        $config['social']['providers']['qq']['allow_reauth'] = false;
+        $restricted = new AuthService($config, $this->tokens, $this->tickets, $this->verifier, $this->bannedIdentities);
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $challenge = $restricted->createChallenge('qq', TicketStore::PURPOSE_REAUTH, $userId, $sid)['challenge'];
+
+        $this->assertBusinessError(
+            fn () => $restricted->reauth('qq', $challenge, 'alice-qq', $userId, $sid, TicketStore::ACTION_DELETE),
+            ErrorCode::FORBIDDEN, 403,
+        );
+        $this->assertSame(['alice-qq', 'alice-qq'], $this->providers['qq']->verified);
+    }
+
+    public function testReauthAllowsMissingPolicyAndWritesTicketOnlyAfterCommit(): void
+    {
+        $session = $this->registerVia('qq', 'alice-qq');
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $challenge = $this->auth->createChallenge('qq', TicketStore::PURPOSE_REAUTH, $userId, $sid)['challenge'];
+        $config = IdentityTestApp::config();
+        unset($config['social']['providers']['qq']['allow_reauth']);
+
+        $redis = IdentityTestApp::redis();
+        $observed = $this->createMock(PhpRedisConnection::class);
+        $observed->expects($this->once())->method('eval')
+            ->willReturnCallback(static fn (...$args) => $redis->eval(...$args));
+        $observed->expects($this->once())->method('command')
+            ->willReturnCallback(function (string $method, array $arguments) use ($redis): mixed {
+                $this->assertSame(0, DB::connection()->transactionLevel(), '签发重验票据时 PostgreSQL 事务必须已提交');
+                $this->assertSame('setex', $method);
+                return $redis->command($method, $arguments);
+            });
+        $tickets = new TicketStore($observed, $config['ticket_ttl']);
+        $auth = new AuthService($config, $this->tokens, $tickets, $this->verifier, $this->bannedIdentities);
+        $result = $auth->reauth('qq', $challenge, 'alice-qq', $userId, $sid, TicketStore::ACTION_DELETE);
+
+        $this->assertSame([
+            'user_id' => $userId, 'sid' => $sid, 'action' => TicketStore::ACTION_DELETE,
+        ], $this->tickets->consume(TicketStore::KIND_REAUTH, $result['reauth_ticket']));
+    }
+
+    public static function invalidatedReauthSessions(): array
+    {
+        return [
+            '退出当前会话' => ['logout', ErrorCode::TOKEN_REVOKED, 401],
+            '全端退出' => ['logout-all', ErrorCode::TOKEN_REVOKED, 401],
+            '封禁账号' => ['ban', ErrorCode::ACCOUNT_BANNED, 403],
+        ];
+    }
+
+    #[DataProvider('invalidatedReauthSessions')]
+    public function testReauthIsRejectedWhenAccountOrSessionChangesWhileWaitingForUpstream(string $change, int $code, int $status): void
+    {
+        $session = $this->registerVia();
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $this->providers['wechat']->onVerify = function () use ($change, $userId, $sid): void {
+            $this->assertSame(0, DB::connection()->transactionLevel(), '上游等待必须在事务外');
+            match ($change) {
+                'logout' => $this->tokens->revoke($userId, $sid),
+                'logout-all' => $this->tokens->revokeAll($userId),
+                'ban' => $this->facade->banUser($userId, 'moderation'),
+            };
+        };
+
+        $this->assertBusinessError(
+            fn () => $this->reauthTicket($session),
+            $code, $status, '上游返回后失效的账号或会话不得拿到重验票据',
+        );
+        $this->assertSame(['alice', 'alice'], $this->providers['wechat']->verified);
     }
 
     /** @throws JsonException */

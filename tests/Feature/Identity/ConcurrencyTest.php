@@ -5,6 +5,8 @@ namespace tests\Feature\Identity;
 use JsonException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Service\TicketStore;
+use Illuminate\Support\Facades\DB;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * 多进程并发：同一个旧 Refresh Token、同一个第三方身份、同一个挑战，被多个真正并行的进程同时使用。
@@ -54,6 +56,70 @@ final class ConcurrencyTest extends IdentityTestCase
         $this->assertSame(2, self::rowCount('user_refresh_tokens'), '两次成功注册各有一个会话，落败的新建事务整体回滚');
     }
 
+    public static function attemptsToClaimDeletedIdentity(): array
+    {
+        return ['旧票据注册' => ['register', 0], '绑定到另一个账号' => ['bind', 1]];
+    }
+
+    #[DataProvider('attemptsToClaimDeletedIdentity')]
+    public function testClaimCannotBypassMarkerWhenBindingInsertWaitsForBannedDeletion(string $action, int $expectedUsers): void
+    {
+        $oldTicket = $this->loginVia()['registration_ticket'];
+        $bannedUserId = $this->registerVia()['user']['id'];
+        $this->ban($bannedUserId); // 模拟尚未登记封禁标记的存量账号。
+        $challenge = $this->auth->createChallenge('wechat', TicketStore::PURPOSE_DELETE, null, null)['challenge'];
+        $deletion = $this->auth->requestDeletion('wechat', $challenge, 'alice');
+
+        if ($action === 'register') {
+            $job = ['action' => 'register', 'ticket' => $oldTicket];
+        } else {
+            $other = $this->registerVia('qq', 'bob');
+            $otherId = $other['user']['id'];
+            $sid = $this->sidOf($other);
+            $job = [
+                'action' => 'bind',
+                'user_id' => $otherId,
+                'sid' => $sid,
+                'reauth' => $this->reauthTicket($other, 'qq', 'bob'),
+                'challenge' => $this->auth->createChallenge('wechat', TicketStore::PURPOSE_BIND, $otherId, $sid)['challenge'],
+            ];
+        }
+
+        DB::beginTransaction();
+        try {
+            $this->account->confirmDeletion($deletion['deletion_ticket']);
+            $results = $this->runInParallel([$job], function (): void {
+                // 子进程已通过第一次检查，只有命中原绑定的唯一索引才会被注销事务阻塞。
+                $deadline = microtime(true) + 8;
+                do {
+                    DB::select('SELECT pg_stat_clear_snapshot()');
+                    $blocked = DB::scalar("SELECT EXISTS (
+                        SELECT 1 FROM pg_stat_activity
+                        WHERE query LIKE 'insert into %user_social_identities%'
+                          AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                    )");
+                    if ($blocked) {
+                        break;
+                    }
+                    usleep(20000);
+                } while (microtime(true) < $deadline);
+
+                DB::commit();
+                $this->assertTrue($blocked, '子进程必须确实等在原绑定的唯一索引上');
+            });
+        } finally {
+            if (DB::connection()->transactionLevel() > 0) {
+                DB::rollBack();
+            }
+        }
+
+        $this->assertSame([['ok' => false, 'code' => ErrorCode::ACCOUNT_BANNED]], $results);
+        $this->assertSame($expectedUsers, self::rowCount('users'));
+        $this->assertSame($expectedUsers, self::rowCount('user_social_identities'));
+        $this->assertSame($expectedUsers, self::rowCount('user_refresh_tokens'));
+        $this->assertSame(1, self::rowCount('banned_identity_markers'));
+    }
+
     /** @throws JsonException */
     public function testConcurrentConsumptionOfOneChallengeSucceedsExactlyOnce(): void
     {
@@ -69,7 +135,7 @@ final class ConcurrencyTest extends IdentityTestCase
      *
      * @throws JsonException
      */
-    private function runInParallel(array $jobs): array
+    private function runInParallel(array $jobs, ?callable $afterStart = null): array
     {
         $worker = __DIR__ . '/fixtures/concurrency-worker.php';
         $environment = getenv();
@@ -79,6 +145,10 @@ final class ConcurrencyTest extends IdentityTestCase
         foreach ($jobs as $job) {
             $environment['IDENTITY_WORKER_INPUT'] = json_encode($job, JSON_THROW_ON_ERROR);
             $processes[] = [proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($worker), [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, dirname(__DIR__, 4), $environment), $pipes];
+        }
+
+        if ($afterStart !== null) {
+            $afterStart();
         }
 
         $results = [];

@@ -1,0 +1,59 @@
+<?php
+
+declare(strict_types=1);
+
+namespace app\support\Realtime;
+
+use Webman\Push\Server;
+
+/** 收窄 webman/push 1.1.1 的客户端入口，订阅、心跳与发布继续由插件处理。 */
+final class PushServer extends Server
+{
+    public function onMessage($connection, $data): void
+    {
+        $message = json_decode($data, true);
+        $event = $message['event'] ?? null;
+        if ($event === 'pusher:ping') {
+            parent::onMessage($connection, $data);
+            return;
+        }
+
+        $channel = $message['data']['channel'] ?? null;
+        if (!in_array($event, ['pusher:subscribe', 'pusher:unsubscribe'], true)
+            || !is_string($channel)
+            || !str_starts_with($channel, 'private-user-')
+        ) {
+            $connection->send($this->error(null, 'Unsupported event or channel'));
+            return;
+        }
+
+        parent::onMessage($connection, $data);
+    }
+
+    public function subscribePrivateChannel($connection, $channel): void
+    {
+        // 上游按消息累加计数，重复订阅只应确认现有订阅。
+        if (!isset($connection->channels[$channel])) {
+            parent::subscribePrivateChannel($connection, $channel);
+        }
+    }
+
+    public function unsubscribePrivateChannel($connection, $channel): void
+    {
+        if (isset($connection->channels[$channel])) {
+            parent::unsubscribePrivateChannel($connection, $channel);
+        }
+    }
+
+    protected function error($code, $message): string
+    {
+        // 上游错误会带出该连接可用的签名。
+        return parent::error($code, str_starts_with($message, 'Received invalid Auth') ? 'Received invalid Auth' : $message);
+    }
+
+    protected function createsocketID($connection): string
+    {
+        // 上游默认前缀固定，避免 Worker 重启后旧签名绑定到新连接。
+        return random_int(1, PHP_INT_MAX) . '.' . $connection->id;
+    }
+}

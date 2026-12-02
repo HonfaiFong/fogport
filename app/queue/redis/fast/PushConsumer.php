@@ -25,5 +25,6 @@ class PushConsumer implements Consumer
     {
         // TODO: 委托 app\Modules\Notification\Service\PushDispatchService::dispatch($data)
         // 需实现 PROJECT_SPEC.md 规则 6「锁屏脱敏推送」：严禁透出真实昵称与敏感原文
+        throw new \RuntimeException('Consumer not implemented: ' . static::class);
     }
 }

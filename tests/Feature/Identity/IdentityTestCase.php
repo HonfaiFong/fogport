@@ -4,8 +4,12 @@ namespace tests\Feature\Identity;
 
 use JsonException;
 use app\exception\BusinessException;
+use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Identity\Service\AccountService;
 use app\Modules\Identity\Service\AuthService;
+use app\Modules\Identity\Service\BannedIdentityService;
+use app\Modules\Identity\Service\PersonaService;
+use app\Modules\Identity\Service\PushDeviceService;
 use app\Modules\Identity\Service\TicketStore;
 use app\Modules\Identity\Service\TokenService;
 use app\Modules\Identity\Social\SocialVerifier;
@@ -34,6 +38,10 @@ abstract class IdentityTestCase extends TestCase
     protected array $providers;
     protected AuthService $auth;
     protected AccountService $account;
+    protected BannedIdentityService $bannedIdentities;
+    protected PersonaService $personas;
+    protected PushDeviceService $devices;
+    protected IdentityFacadeInterface $facade;
 
     public static function setUpBeforeClass(): void
     {
@@ -47,8 +55,8 @@ abstract class IdentityTestCase extends TestCase
         parent::setUp();
         IdentityTestApp::boot();
         static::migrate();
-        // users 是所有 Identity 表的级联根，清空它即可得到干净的库
-        DB::statement('TRUNCATE TABLE users CASCADE');
+        // 封禁标记故意不关联 users，必须独立清空。
+        DB::statement('TRUNCATE TABLE users, banned_identity_markers CASCADE');
 
         $services = IdentityTestApp::services();
         [
@@ -58,6 +66,10 @@ abstract class IdentityTestCase extends TestCase
             'providers' => $this->providers,
             'auth' => $this->auth,
             'account' => $this->account,
+            'bannedIdentities' => $this->bannedIdentities,
+            'personas' => $this->personas,
+            'devices' => $this->devices,
+            'facade' => $this->facade,
         ] = $services;
     }
 

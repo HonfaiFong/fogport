@@ -22,7 +22,7 @@ use JsonException;
  * 登录：挑战（一次性、绑定用途与平台）→ 平台凭据换已验证身份 → 已绑定则签发会话，
  * 未绑定只发 5 分钟注册票据；用户显式确认协议版本后才在同一事务内创建 用户 + 绑定 + 会话。
  *
- * 约定：上游调用永远发生在数据库事务之外；加锁顺序统一为 users → user_social_identities → user_refresh_tokens。
+ * 约定：上游调用永远发生在数据库事务之外；加锁顺序统一为 users → user_refresh_tokens → user_social_identities → banned_identity_markers。
  */
 final class AuthService
 {
@@ -38,6 +38,7 @@ final class AuthService
         private readonly TokenService $tokens,
         private readonly TicketStore $tickets,
         private readonly SocialVerifier $social,
+        private readonly BannedIdentityService $bannedIdentities,
     ) {
     }
 
@@ -105,6 +106,7 @@ final class AuthService
         try {
             /** @noinspection PhpUnhandledExceptionInspection 其他事务异常回滚后交给全局异常处理器。 */
             [$user, $tokens] = DB::transaction(function () use ($identity, $termsVersion, $privacyVersion): array {
+                $this->bannedIdentities->assertSocialNotBanned($identity['provider'], $identity['app_id'], $identity['openid']);
                 $user = User::query()->create([
                     'id' => UuidV7::generate(),
                     'nickname' => $this->config['default_nickname'],
@@ -113,15 +115,18 @@ final class AuthService
                     'privacy_version' => $privacyVersion,
                     'terms_accepted_at' => CarbonImmutable::now(),
                 ]);
-                UserSocialIdentity::query()->create([
+                $tokens = $this->tokens->issueSession($user->id);
+                $user->socialIdentities()->create([
                     'id' => UuidV7::generate(),
-                    'user_id' => $user->id,
                     'provider' => $identity['provider'],
                     'app_id' => $identity['app_id'],
                     'openid' => $identity['openid'],
                 ]);
 
-                return [$user, $this->tokens->issueSession($user->id)];
+                // 唯一索引可能等到原绑定随注销提交后才允许写入，此时必须看到一同提交的封禁标记。
+                $this->bannedIdentities->assertSocialNotBanned($identity['provider'], $identity['app_id'], $identity['openid']);
+
+                return [$user, $tokens];
             });
 
             return ['created' => true, 'data' => $this->sessionPayload($user, $tokens)];
@@ -129,7 +134,11 @@ final class AuthService
             // 并发注册撞上同一身份：事务已整体回滚。只有冲突的确实是这个身份时才转为复用已建立的账号，
             // 否则说明是别的约束问题，原样抛出
             $binding = $this->findBinding(new VerifiedIdentity($identity['provider'], $identity['app_id'], $identity['openid']));
-            $issued = $this->openSession($binding?->user_id) ?? throw $e;
+            $issued = $this->openSession($binding?->user_id);
+            if ($issued === null) {
+                $this->bannedIdentities->assertSocialNotBanned($identity['provider'], $identity['app_id'], $identity['openid']);
+                throw $e;
+            }
 
             return ['created' => false, 'data' => $this->sessionPayload(...$issued)];
         }
@@ -147,13 +156,25 @@ final class AuthService
             throw new BusinessException(ErrorCode::INVALID_PARAM, '不支持的操作', 400);
         }
 
+        $this->social->assertAvailable($provider);
+        if (!($this->config['social']['providers'][$provider]['allow_reauth'] ?? true)) {
+            throw new BusinessException(ErrorCode::FORBIDDEN, '该平台暂不支持重新验证', 403);
+        }
+
         $this->tickets->consumeChallenge($challenge, TicketStore::PURPOSE_REAUTH, $provider, $userId, $sessionId);
         $identity = $this->social->verify($provider, $credential);
 
-        $binding = UserSocialIdentity::query()->where('user_id', $userId)->where('provider', $provider)->first();
-        if ($binding === null || $binding->app_id !== $identity->appId || $binding->openid !== $identity->openid) {
-            throw new BusinessException(ErrorCode::FORBIDDEN, '该第三方账号与当前账号的绑定不一致', 403);
-        }
+        DB::transaction(function () use ($identity, $userId, $sessionId): void {
+            $user = User::query()->whereKey($userId)->lockForUpdate()->first()
+                ?? throw new BusinessException(ErrorCode::UNAUTHORIZED, '', 401);
+            $user->assertNotBanned();
+            $this->tokens->lockActiveSession($userId, $sessionId);
+
+            $binding = $user->socialIdentities()->where('provider', $identity->provider)->lockForUpdate()->first();
+            if ($binding === null || $binding->app_id !== $identity->appId || $binding->openid !== $identity->openid) {
+                throw new BusinessException(ErrorCode::FORBIDDEN, '该第三方账号与当前账号的绑定不一致', 403);
+            }
+        });
 
         return [
             'reauth_ticket' => $this->tickets->issue(TicketStore::KIND_REAUTH, [
@@ -190,11 +211,7 @@ final class AuthService
 
     private function findBinding(VerifiedIdentity $identity): ?UserSocialIdentity
     {
-        return UserSocialIdentity::query()
-            ->where('provider', $identity->provider)
-            ->where('app_id', $identity->appId)
-            ->where('openid', $identity->openid)
-            ->first();
+        return UserSocialIdentity::query()->forIdentity($identity->provider, $identity->appId, $identity->openid)->first();
     }
 
     /**
@@ -230,6 +247,8 @@ final class AuthService
     /** @throws JsonException */
     private function registrationPayload(VerifiedIdentity $identity): array
     {
+        $this->bannedIdentities->assertSocialNotBanned($identity->provider, $identity->appId, $identity->openid);
+
         return [
             'registration_ticket' => $this->tickets->issue(TicketStore::KIND_REGISTER, [
                 'provider' => $identity->provider,

@@ -24,7 +24,11 @@ final readonly class SocialVerifier
      */
     public static function fromConfig(array $config): self
     {
-        $transport = new WorkermanHttpTransport((int) $config['connect_timeout'], (int) $config['timeout']);
+        $transport = new WorkermanHttpTransport(
+            (int) $config['connect_timeout'],
+            (int) $config['timeout'],
+            (int) ($config['max_conn_per_addr'] ?? WorkermanHttpTransport::DEFAULT_MAX_CONN_PER_ADDR),
+        );
 
         $providers = [];
         foreach ($config['providers'] as $name => $provider) {

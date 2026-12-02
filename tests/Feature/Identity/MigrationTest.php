@@ -43,6 +43,62 @@ final class MigrationTest extends IdentityTestCase
         $this->assertSame('c', $cascade->type, '外键应为 ON DELETE CASCADE');
     }
 
+    public function testBannedMarkerTableHasExpectedTypesPartialIndexesAndNoForeignKey(): void
+    {
+        $columns = DB::table('information_schema.columns')->where('table_schema', 'public')
+            ->where('table_name', 'banned_identity_markers')->get()->keyBy('column_name');
+        $expected = [
+            'id' => ['uuid', 'NO', null],
+            'identity_type' => ['character varying', 'NO', 16],
+            'identity_hash' => ['character', 'NO', 64],
+            'source_user_id' => ['uuid', 'YES', null],
+            'reason' => ['character varying', 'NO', 255],
+            'expires_at' => ['timestamp with time zone', 'YES', null],
+            'lifted_at' => ['timestamp with time zone', 'YES', null],
+            'created_at' => ['timestamp with time zone', 'NO', null],
+        ];
+        $this->assertCount(count($expected), $columns);
+        foreach ($expected as $name => $definition) {
+            $column = $columns[$name];
+            $this->assertSame($definition, [$column->data_type, $column->is_nullable, $column->character_maximum_length]);
+        }
+        $constraints = DB::table('information_schema.table_constraints')->where('table_schema', 'public')
+            ->where('table_name', 'banned_identity_markers');
+        $this->assertSame(0, (clone $constraints)->where('constraint_type', 'FOREIGN KEY')->count());
+        $indexes = DB::table('pg_indexes')->where('schemaname', 'public')->where('tablename', 'banned_identity_markers')
+            ->pluck('indexdef', 'indexname');
+        $this->assertStringContainsString('UNIQUE INDEX', $indexes['banned_identity_markers_pkey']);
+        $this->assertStringContainsString('(id)', $indexes['banned_identity_markers_pkey']);
+        $this->assertStringContainsString('UNIQUE INDEX', $indexes['uk_banned_markers_active']);
+        $this->assertStringContainsString('(identity_type, identity_hash) WHERE (lifted_at IS NULL)', $indexes['uk_banned_markers_active']);
+        $this->assertStringContainsString('(source_user_id)', $indexes['idx_banned_markers_source_user']);
+        $this->assertStringContainsString('(expires_at) WHERE ((lifted_at IS NULL) AND (expires_at IS NOT NULL))', $indexes['idx_banned_markers_expires']);
+
+        self::rollbackTo(20261201010200);
+        $this->assertSame(0, self::columnCount('banned_identity_markers', 'id'));
+        foreach ($indexes->keys() as $index) {
+            $this->assertSame(0, self::indexCount($index));
+        }
+        $this->assertSame(1, self::socialIdentitiesTableCount());
+        self::migrate();
+        $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
+    }
+
+    public function testSessionCleanupIndexesAreCreatedAndRolledBack(): void
+    {
+        $indexes = DB::table('pg_indexes')->where('schemaname', 'public')->where('tablename', 'user_refresh_tokens')
+            ->pluck('indexdef', 'indexname');
+        $this->assertStringEndsWith('USING btree (expires_at)', $indexes['idx_refresh_tokens_expires_at']);
+        $this->assertStringEndsWith('USING btree (revoked_at) WHERE (revoked_at IS NOT NULL)', $indexes['idx_refresh_tokens_revoked_at']);
+
+        self::rollbackTo(20261202010000);
+        $this->assertSame(0, self::indexCount('idx_refresh_tokens_expires_at'));
+        $this->assertSame(0, self::indexCount('idx_refresh_tokens_revoked_at'));
+        $this->assertSame(1, self::indexCount('uk_refresh_tokens_hash'));
+        self::migrate();
+        $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
+    }
+
     public function testMigrationRefusesWhenLegacyUserHasNoBinding(): void
     {
         self::rollbackTo(IdentityTestApp::MIGRATION_LEGACY_HEAD);

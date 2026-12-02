@@ -2,124 +2,133 @@
 
 namespace app\Modules\Identity\Controller;
 
-use JsonException;
-use app\exception\BusinessException;
-use app\exception\ErrorCode;
+use app\Modules\Identity\Service\AccountService;
 use app\support\ApiResponse;
+use app\support\Http\JsonInput;
+use app\support\Http\Validator;
 use support\Request;
 use support\Response;
 
 /**
  * 真身自助：资料查看 / 修改、第三方绑定列表与绑定、注销。全部需要登录态。
+ *
+ * AccountService 为请求级绑定，由容器经构造函数注入。
  */
-final class MeController extends Controller
+final class MeController
 {
+    /** PATCH 语义：filled 挡显式 null 与空串，缺省字段保留原值 */
+    private const array NICKNAME = ['filled', 'string', 'no_ctrl', 'max:32'];
+
+    /** 显式 null 允许清空；多行文本允许换行（\x0A），拒绝其余控制字符 */
+    private const array BIO = ['nullable', 'string', 'no_ctrl_except_newline', 'max:255'];
+
+    /** 只接受 JSON 整数 0 / 1 / 2 或 null：true、"1"、1.0 都不算 */
+    private const array GENDER = ['nullable', 'strict_int', 'in:0,1,2'];
+
+    private const array REAUTH_TICKET = ['required', 'string', 'no_ctrl', 'max:64'];
+
+    private const array CHALLENGE = ['required', 'string', 'no_ctrl', 'max:64'];
+
+    private const array CREDENTIAL = ['required', 'string', 'no_ctrl', 'max:512'];
+
+    private const array PROFILE_MESSAGES = [
+        'nickname.filled' => '昵称需为 1-32 个可见字符',
+        'nickname.string' => '昵称需为 1-32 个可见字符',
+        'nickname.no_ctrl' => '昵称需为 1-32 个可见字符',
+        'nickname.max' => '昵称需为 1-32 个可见字符',
+        'bio.string' => '简介需为不超过 255 个字符的文本',
+        'bio.no_ctrl_except_newline' => '简介需为不超过 255 个字符的文本',
+        'bio.max' => '简介需为不超过 255 个字符的文本',
+        'gender.strict_int' => '性别取值无效',
+        'gender.in' => '性别取值无效',
+    ];
+
+    public function __construct(private readonly AccountService $account)
+    {
+    }
+
     /**
      * GET /v1/me
-     *
-     * @throws JsonException
      */
     public function show(Request $request): Response
     {
-        return ApiResponse::ok($request, $this->account->profile(self::identity($request)['user_id']));
+        return ApiResponse::ok($request, $this->account->profile($request->requireIdentity()['user_id']));
     }
 
     /**
      * PATCH /v1/me：只允许 nickname / bio / gender，缺省字段保留原值
-     *
-     * @throws JsonException
      */
     public function update(Request $request): Response
     {
-        $body = self::body($request);
-        self::rejectUnknownFields($body, ['nickname', 'bio', 'gender']);
+        $patch = Validator::validate(
+            self::normalizeProfileText(JsonInput::body($request)),
+            ['nickname' => self::NICKNAME, 'bio' => self::BIO, 'gender' => self::GENDER],
+            self::PROFILE_MESSAGES,
+        );
 
-        return ApiResponse::ok($request, $this->account->updateProfile(self::identity($request)['user_id'], self::profilePatch($body)));
+        return ApiResponse::ok($request, $this->account->updateProfile($request->requireIdentity()['user_id'], $patch));
     }
 
     /**
      * DELETE /v1/me：需要与本会话绑定的重新验证票据
-     *
-     * @throws JsonException
      */
     public function destroy(Request $request): Response
     {
-        $body = self::body($request);
-        self::rejectUnknownFields($body, ['reauth_ticket']);
+        $data = Validator::validateJson($request, ['reauth_ticket' => self::REAUTH_TICKET]);
 
-        $identity = self::identity($request);
-        $this->account->delete($identity['user_id'], $identity['sid'], self::requireString($body, 'reauth_ticket', 64));
+        $identity = $request->requireIdentity();
+        $this->account->delete($identity['user_id'], $identity['sid'], $data['reauth_ticket']);
 
         return ApiResponse::noContent($request);
     }
 
     /**
      * GET /v1/me/identities
-     *
-     * @throws JsonException
      */
     public function identities(Request $request): Response
     {
-        return ApiResponse::ok($request, $this->account->identities(self::identity($request)['user_id']));
+        return ApiResponse::ok($request, $this->account->identities($request->requireIdentity()['user_id']));
     }
 
     /**
      * POST /v1/me/identities/{provider}
-     *
-     * @throws JsonException
      */
     public function bind(Request $request, string $provider): Response
     {
-        $provider = self::providerName($provider);
-        $body = self::body($request);
-        self::rejectUnknownFields($body, ['reauth_ticket', 'challenge', self::credentialField($provider)]);
-        $identity = self::identity($request);
+        $provider = ProviderInput::name($provider);
+        $credentialField = ProviderInput::credentialField($provider);
+        $data = Validator::validateJson($request, [
+            'reauth_ticket' => self::REAUTH_TICKET,
+            'challenge' => self::CHALLENGE,
+            $credentialField => self::CREDENTIAL,
+        ]);
+        $identity = $request->requireIdentity();
 
         return ApiResponse::ok($request, $this->account->bind(
             $identity['user_id'],
             $identity['sid'],
             $provider,
-            self::requireString($body, 'reauth_ticket', 64),
-            self::requireString($body, 'challenge', 64),
-            self::credential($body, $provider),
+            $data['reauth_ticket'],
+            $data['challenge'],
+            $data[$credentialField],
         ));
     }
 
     /**
-     * PATCH 字段的类型与取值校验，产出只包含提交字段（含显式 null）的补丁。
-     *
-     * @return array<string, string|int|null>
+     * 文本字段先去首尾空白再校验：长度按修剪后的值检查；bio 修剪后为空按「清空」语义置 null。
+     * 非字符串原样保留，交给 string 规则拒绝。
      */
-    private static function profilePatch(array $body): array
+    private static function normalizeProfileText(array $body): array
     {
-        $patch = [];
-
-        if (array_key_exists('nickname', $body)) {
-            $nickname = is_string($body['nickname']) ? trim($body['nickname']) : '';
-            if ($nickname === '' || mb_strlen($nickname) > 32 || preg_match('/[\x00-\x1F\x7F]/', $nickname)) {
-                throw new BusinessException(ErrorCode::INVALID_PARAM, '昵称需为 1-32 个可见字符', 400);
-            }
-            $patch['nickname'] = $nickname;
+        if (isset($body['nickname']) && is_string($body['nickname'])) {
+            $body['nickname'] = trim($body['nickname']);
         }
-
-        if (array_key_exists('bio', $body)) {
-            $bio = $body['bio'] === null ? null : (is_string($body['bio']) ? trim($body['bio']) : false);
+        if (array_key_exists('bio', $body) && is_string($body['bio'])) {
+            $bio = trim($body['bio']);
             // 允许换行，拒绝其余控制字符
-            if ($bio === false || ($bio !== null && (mb_strlen($bio) > 255 || preg_match('/[\x00-\x09\x0B-\x1F\x7F]/', $bio)))) {
-                throw new BusinessException(ErrorCode::INVALID_PARAM, '简介需为不超过 255 个字符的文本', 400);
-            }
-            $patch['bio'] = $bio === '' ? null : $bio;
+            $body['bio'] = $bio === '' ? null : $bio;
         }
 
-        if (array_key_exists('gender', $body)) {
-            $gender = $body['gender'];
-            // 只接受 JSON 整数 0 / 1 / 2 或 null：true、"1"、1.0 都不算
-            if ($gender !== null && !in_array($gender, [0, 1, 2], true)) {
-                throw new BusinessException(ErrorCode::INVALID_PARAM, '性别取值无效', 400);
-            }
-            $patch['gender'] = $gender;
-        }
-
-        return $patch;
+        return $body;
     }
 }

@@ -52,7 +52,7 @@ final class ErrorCode
     public const int CONVERSATION_NOT_FOUND = 50001;
     public const int CONVERSATION_CLOSED = 50002;
     public const int SEQ_CONFLICT = 50003;
-    public const int WS_TICKET_INVALID = 50004;
+    // 50004 原为建连票据错误，编号保留。
     public const int FLASH_QUEUE_EMPTY = 50005;
 
     // ===== Notification 6xxxx =====

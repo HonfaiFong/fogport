@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use Ramsey\Uuid\Uuid;
 use UnexpectedValueException;
+use Webman\Event\Event;
 
 /**
  * 站内双 Token：Access Token（JWT，短效不入库）+ Refresh Token（随机 opaque，哈希入库）。
@@ -150,15 +151,59 @@ final class TokenService
             ->where('user_id', $userId)
             ->whereNull('revoked_at')
             ->update(['revoked_at' => self::dbTime(CarbonImmutable::now())]);
+
+        DB::afterCommit(static fn () => Event::emit('identity.session_revoked', [
+            'user_id' => $userId, 'sid' => $sessionId, 'reason' => 'session_revoked',
+        ]));
     }
 
     /** 吊销该用户的全部会话（全端退出） */
-    public function revokeAll(string $userId): void
+    public function revokeAll(string $userId, string $reason = 'sessions_revoked'): void
     {
         UserRefreshToken::query()
             ->where('user_id', $userId)
             ->whereNull('revoked_at')
             ->update(['revoked_at' => self::dbTime(CarbonImmutable::now())]);
+
+        DB::afterCommit(static fn () => Event::emit('identity.user_sessions_revoked', [
+            'user_id' => $userId, 'sid' => null, 'reason' => $reason,
+        ]));
+    }
+
+    /** 每批独立提交，避免在整轮清理期间持有行锁。 */
+    public static function pruneStaleSessions(
+        int $batchSize = 1000,
+        int $revokedRetentionDays = 7,
+        int $expiredRetentionDays = 1,
+        int $maxBatches = 50,
+    ): int {
+        if ($batchSize < 1 || $maxBatches < 1 || $revokedRetentionDays < 0 || $expiredRetentionDays < 0) {
+            throw new InvalidArgumentException('会话清理批量与批次数必须为正数，保留天数不得为负数');
+        }
+
+        $now = CarbonImmutable::now();
+        $bindings = [
+            self::dbTime($now->subDays($expiredRetentionDays)),
+            self::dbTime($now->subDays($revokedRetentionDays)),
+            $batchSize,
+        ];
+        $deleted = 0;
+        for ($batch = 0; $batch < $maxBatches; $batch++) {
+            $affected = DB::affectingStatement(<<<'SQL'
+                DELETE FROM user_refresh_tokens
+                WHERE ctid IN (
+                    SELECT ctid FROM user_refresh_tokens
+                    WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)
+                    LIMIT ?
+                )
+                SQL, $bindings);
+            $deleted += $affected;
+            if ($affected < $batchSize) {
+                break;
+            }
+        }
+
+        return $deleted;
     }
 
     /**
@@ -169,7 +214,14 @@ final class TokenService
     public function authenticate(string $accessToken): array
     {
         [$userId, $sessionId] = $this->parseAccessToken($accessToken);
+        self::assertActiveSession($userId, $sessionId);
 
+        return [$userId, $sessionId];
+    }
+
+    /** 校验可信来源提供的账号与会话标识，供 HTTP 鉴权及一次性 WS 票据使用。 */
+    public static function assertActiveSession(string $userId, string $sessionId): void
+    {
         $status = DB::table('user_refresh_tokens as t')
             ->join('users as u', 'u.id', '=', 't.user_id')
             ->where('t.id', $sessionId)
@@ -184,8 +236,6 @@ final class TokenService
         if ((int) $status === User::STATUS_BANNED) {
             throw new BusinessException(ErrorCode::ACCOUNT_BANNED, '', 403);
         }
-
-        return [$userId, $sessionId];
     }
 
     /**

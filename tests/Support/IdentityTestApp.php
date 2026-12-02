@@ -3,9 +3,13 @@
 namespace tests\Support;
 
 use app\bootstrap\Database;
+use app\Modules\Identity\Facade\IdentityFacade;
 use app\Modules\Identity\Model\UserSocialIdentity;
 use app\Modules\Identity\Service\AccountService;
 use app\Modules\Identity\Service\AuthService;
+use app\Modules\Identity\Service\BannedIdentityService;
+use app\Modules\Identity\Service\PersonaService;
+use app\Modules\Identity\Service\PushDeviceService;
 use app\Modules\Identity\Service\TicketStore;
 use app\Modules\Identity\Service\TokenService;
 use app\Modules\Identity\Social\SocialVerifier;
@@ -23,8 +27,8 @@ use PDO;
  */
 final class IdentityTestApp
 {
-    /** 当前最新迁移版本（ModifyUsersRemovePhoneHash） */
-    public const int MIGRATION_HEAD = 20261201010200;
+    /** 当前最新迁移版本（AddCleanupIndexesToUserRefreshTokens） */
+    public const int MIGRATION_HEAD = 20261202020000;
 
     /** 解除手机号登录之前的最后一个版本 */
     public const int MIGRATION_LEGACY_HEAD = 20261121010300;
@@ -84,6 +88,10 @@ final class IdentityTestApp
             'privacy_version' => '1.0',
             'default_nickname' => '雾港用户',
             'ticket_ttl' => 300,
+            'ban_marker_secret' => HttpKernel::BAN_MARKER_SECRET,
+            'persona_max_count' => 5,
+            // allow_reauth 已从配置移除；AuthService 读取不到时按开放处理，需要收紧的用例自行注入
+            'social' => ['providers' => ['wechat' => [], 'qq' => []]],
             'jwt' => [
                 // 与 HttpKernel 注入运行时配置的值一致，这样服务级签发的 Token 也能通过真实中间件
                 'secret' => HttpKernel::JWT_SECRET,
@@ -121,7 +129,7 @@ final class IdentityTestApp
         return self::$redis;
     }
 
-    /** @return array{tokens: TokenService, tickets: TicketStore, verifier: SocialVerifier, providers: array<string, StubSocialProvider>, auth: AuthService, account: AccountService} */
+    /** @return array{tokens: TokenService, tickets: TicketStore, verifier: SocialVerifier, providers: array<string, StubSocialProvider>, auth: AuthService, account: AccountService, bannedIdentities: BannedIdentityService, personas: PersonaService, devices: PushDeviceService, facade: IdentityFacade} */
     public static function services(): array
     {
         $config = self::config();
@@ -132,14 +140,21 @@ final class IdentityTestApp
             UserSocialIdentity::PROVIDER_QQ => new StubSocialProvider(UserSocialIdentity::PROVIDER_QQ),
         ];
         $verifier = new SocialVerifier($providers);
+        $bannedIdentities = new BannedIdentityService($config['ban_marker_secret']);
+        $personas = new PersonaService($config['persona_max_count']);
+        $devices = new PushDeviceService();
 
         return [
             'tokens' => $tokens,
             'tickets' => $tickets,
             'verifier' => $verifier,
             'providers' => $providers,
-            'auth' => new AuthService($config, $tokens, $tickets, $verifier),
-            'account' => new AccountService($tokens, $tickets, $verifier),
+            'auth' => new AuthService($config, $tokens, $tickets, $verifier, $bannedIdentities),
+            'account' => new AccountService($tokens, $tickets, $verifier, $bannedIdentities),
+            'bannedIdentities' => $bannedIdentities,
+            'personas' => $personas,
+            'devices' => $devices,
+            'facade' => new IdentityFacade($personas, $devices, $tokens, $bannedIdentities),
         ];
     }
 

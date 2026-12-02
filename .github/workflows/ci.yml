@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: fogport_test
+          POSTGRES_USER: fogport
+          POSTGRES_PASSWORD: fogport_test_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fogport -d fogport_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up PHP and Composer
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_pgsql, pgsql, redis, event, pcntl, sockets, bcmath
+          tools: composer:v2
+          coverage: none
+        env:
+          fail-fast: 'true'
+
+      - name: Locate Composer cache
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer downloads
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-php-8.3-composer-${{ hashFiles('composer.lock') }}
+          restore-keys: ${{ runner.os }}-php-8.3-composer-
+
+      - name: Validate Composer files
+        run: composer validate --strict
+
+      - name: Install dependencies
+        run: composer install --no-interaction --prefer-dist
+
+      - name: Lint PHP files
+        shell: bash
+        run: |
+          # The Webman Composer install hook regenerates these entry points.
+          git restore --worktree -- start.php windows.php
+          git ls-files -z -- '*.php' | xargs -0 -n 1 php -l
+
+      - name: Run unit tests
+        run: vendor/bin/phpunit --testsuite Unit
+
+      - name: Run feature tests
+        run: vendor/bin/phpunit --testsuite Feature
+        env:
+          IDENTITY_TEST_DB_HOST: 127.0.0.1
+          IDENTITY_TEST_DB_PORT: '5432'
+          IDENTITY_TEST_DB_DATABASE: fogport_test
+          IDENTITY_TEST_DB_USERNAME: fogport
+          IDENTITY_TEST_DB_PASSWORD: fogport_test_only
+          IDENTITY_TEST_REDIS_HOST: 127.0.0.1
+          IDENTITY_TEST_REDIS_PORT: '6379'
+          IDENTITY_TEST_REDIS_DB: '15'

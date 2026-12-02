@@ -5,10 +5,10 @@ namespace app\queue\redis\slow;
 use Webman\RedisQueue\Consumer;
 
 /**
- * 内容机审消费者（独立进程池，Swoole 驱动）。
+ * 内容机审消费者（独立进程池，Event 驱动）。
  *
  * 队列 `moderation-normal` 承载三方文本/图片内容安全审核。
- * 外部审核接口可能耗时数秒甚至超时，因此独立进程池 + Swoole 协程化，
+ * 外部审核接口可能耗时数秒甚至超时，因此由独立进程池处理，
  * 使其阻塞不影响推送与常规业务。
  */
 class ModerationConsumer implements Consumer
@@ -22,5 +22,6 @@ class ModerationConsumer implements Consumer
     {
         // TODO: 委托 app\Modules\Safety\Service\ModerationService::handle($data)
         // 达阈值需触发 Shadowban：移出捞罐池 + 状态置 SHADOW_HIDDEN
+        throw new \RuntimeException('Consumer not implemented: ' . static::class);
     }
 }

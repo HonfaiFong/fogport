@@ -31,6 +31,7 @@ try {
         $result = match ($input['action']) {
             'refresh' => $services['tokens']->refresh($input['refresh_token'])->toArray(),
             'register' => $services['auth']->register($input['ticket'], '1.0', '1.0'),
+            'bind' => $services['account']->bind($input['user_id'], $input['sid'], 'wechat', $input['reauth'], $input['challenge'], 'alice'),
             default => throw new InvalidArgumentException("未知动作 {$input['action']}"),
         };
     }

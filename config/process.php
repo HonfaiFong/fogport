@@ -1,25 +1,14 @@
 <?php
 /**
- * 进程声明：HTTP + WebSocket + 双优先级队列消费池 + Crontab + Monitor
- *
- * 事件循环分派策略（核心）：
- * - 全局默认使用 Event 驱动（libevent，C 扩展，无协程开销），承载日常高频 CRUD 的 HTTP/WS 服务，稳健高效。
- * - 慢 I/O 进程单独设为 Swoole 驱动，利用 SWOOLE_HOOK_ALL 把阻塞式 curl/PDO/文件 IO 自动协程化。
- *
- * 队列隔离策略（防队头阻塞）：
- * - consumer_fast：push-high，离线推送，要求秒级送达，Event 驱动
- * - consumer_slow：moderation-normal / cleanup-low，外部慢 I/O，Swoole 驱动 + 独立进程池
- *   两层隔离（队列名 + 进程池）确保机审超时不会拖垮推送。
- *
- * 注意：Worker 的 eventLoop 是进程级属性，webman 的 worker_start() 会透传本文件的 eventLoop 字段，
- * 因此同一套代码库内可以按进程混用两种事件循环。
+ * HTTP、双优先级队列消费池、Crontab 与 Monitor 统一使用 Event 驱动。
+ * 单机 WebSocket 由 webman/push 插件启动。
+ * 慢 I/O 与高时效推送各用独立队列和进程池。
  */
 
 use support\Log;
 use support\Request;
 use app\process\Http;
 use Workerman\Events\Event;
-use Workerman\Events\Swoole;
 
 global $argv;
 
@@ -42,20 +31,11 @@ return [
         ]
     ],
 
-    // WebSocket 长连接：高并发连接管理，用 Event 驱动（libevent 支持大 fd 集）
-    'websocket' => [
-        'handler' => app\process\Websocket::class,
-        'listen' => 'websocket://0.0.0.0:8788',
-        'count' => 1,
-        'eventLoop' => Event::class,
-        // 本地开发明文直连；生产由反向代理终结 TLS，因此无需 ssl 上下文
-        'context' => [],
-    ],
-
     // 高时效性推送队列：离线 Push 要求秒级送达，独立进程池 + Event 驱动。
     // 推送本身是无阻塞的 HTTP 调用且量级可控，不需要协程化，用 Event 更轻。
     'consumer_fast' => [
         'handler' => Webman\RedisQueue\Process\Consumer::class,
+        'enable' => filter_var(env('QUEUE_FAST_ENABLED', false), FILTER_VALIDATE_BOOL),
         'count' => 4,
         'eventLoop' => Event::class,
         'constructor' => [
@@ -63,18 +43,18 @@ return [
         ]
     ],
 
-    // 慢 I/O 队列：三方内容机审、RustFS 媒体清理，独立进程池 + Swoole 驱动，
-    // 利用 SWOOLE_HOOK_ALL 协程化阻塞调用，超时也不影响上面的推送池。
+    // 慢 I/O 队列：三方内容机审、RustFS 媒体清理，通过独立进程池隔离外部调用超时。
     'consumer_slow' => [
         'handler' => Webman\RedisQueue\Process\Consumer::class,
-        'count' => 2,
-        'eventLoop' => Swoole::class,
+        'enable' => filter_var(env('QUEUE_SLOW_ENABLED', false), FILTER_VALIDATE_BOOL),
+        'count' => 4,
+        'eventLoop' => Event::class,
         'constructor' => [
             'consumer_dir' => base_path() . '/app/queue/redis/slow'
         ]
     ],
 
-    // 定时任务：修剪捞罐池 ZSET、清理超时闪聊节点
+    // 定时任务：清理失效会话，预留捞罐池与闪聊队列清理
     'crontab' => [
         'handler' => app\process\Crontab::class,
         'count' => 1,

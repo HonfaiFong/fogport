@@ -2,8 +2,10 @@
 
 namespace app\Modules\Identity\Model;
 
-use Illuminate\Support\Carbon;
 use app\model\Model;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Carbon;
 
 /**
  * 第三方登录身份绑定（user_social_identities 表）。
@@ -16,6 +18,8 @@ use app\model\Model;
  * @property string $app_id
  * @property string $openid
  * @property Carbon $created_at
+ *
+ * @mixin Builder
  */
 class UserSocialIdentity extends Model
 {
@@ -34,5 +38,16 @@ class UserSocialIdentity extends Model
         return [
             'created_at' => 'datetime',
         ];
+    }
+
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    /** 按平台三元组（provider + app_id + openid）定位唯一绑定 */
+    public function scopeForIdentity(Builder $query, string $provider, string $appId, string $openid): Builder
+    {
+        return $query->where('provider', $provider)->where('app_id', $appId)->where('openid', $openid);
     }
 }

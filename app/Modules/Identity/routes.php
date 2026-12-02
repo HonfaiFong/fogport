@@ -3,7 +3,9 @@
 use app\middleware\AuthMiddleware;
 use app\middleware\RateLimitMiddleware;
 use app\Modules\Identity\Controller\AuthController;
+use app\Modules\Identity\Controller\DeviceController;
 use app\Modules\Identity\Controller\MeController;
+use app\Modules\Identity\Controller\PersonaController;
 use Webman\Route;
 
 /**
@@ -40,4 +42,13 @@ Route::group('/v1', static function () use ($rateLimit): void {
         Route::get('/identities', [MeController::class, 'identities']);
         Route::post('/identities/{provider}', [MeController::class, 'bind'])->middleware([$rateLimit('exchange', 'user')]);
     })->middleware([new AuthMiddleware()]);
+
+    Route::group('/personas', static function (): void {
+        Route::get('', [PersonaController::class, 'index']);
+        Route::post('', [PersonaController::class, 'store']);
+        Route::patch('/{personaId}', [PersonaController::class, 'update']);
+        Route::delete('/{personaId}', [PersonaController::class, 'destroy']);
+    })->middleware([new AuthMiddleware()]);
+
+    Route::put('/devices/push-token', [DeviceController::class, 'upsert'])->middleware([new AuthMiddleware()]);
 });

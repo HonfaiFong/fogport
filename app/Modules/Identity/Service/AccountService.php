@@ -5,6 +5,7 @@ namespace app\Modules\Identity\Service;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Model\User;
+use app\Modules\Identity\Model\UserRefreshToken;
 use app\Modules\Identity\Model\UserSocialIdentity;
 use app\Modules\Identity\Presenter\ProfilePresenter;
 use app\Modules\Identity\Social\SocialVerifier;
@@ -12,12 +13,13 @@ use app\support\UuidV7;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use JsonException;
+use Webman\Event\Event;
 
 /**
  * 账号自助：真身资料、第三方绑定（不含解绑）与注销。
  *
  * 绑定与注销都必须先通过重新验证：reauth 票据绑定 user / sid 与动作，5 分钟单用途。
- * 写入在同一把 users 行锁下串行，加锁顺序与登录 / 刷新一致：users → user_refresh_tokens → user_social_identities。
+ * 写入在同一把 users 行锁下串行，加锁顺序与登录 / 刷新一致：users → user_refresh_tokens → user_social_identities → banned_identity_markers。
  */
 final readonly class AccountService
 {
@@ -25,6 +27,7 @@ final readonly class AccountService
         private TokenService $tokens,
         private TicketStore $tickets,
         private SocialVerifier $social,
+        private BannedIdentityService $bannedIdentities,
     ) {
     }
 
@@ -47,10 +50,7 @@ final readonly class AccountService
     /** 只输出平台与绑定时间，不输出 openid / AppID */
     public function identities(string $userId): array
     {
-        $identities = UserSocialIdentity::query()
-            ->where('user_id', $userId)
-            ->orderBy('provider')
-            ->get()
+        $identities = $this->user($userId)->socialIdentities()->orderBy('provider')->get()
             ->map(fn (UserSocialIdentity $identity): array => [
                 'provider' => $identity->provider,
                 'linked_at' => $identity->created_at?->utc()->toIso8601String(),
@@ -94,7 +94,7 @@ final readonly class AccountService
                 $user->assertNotBanned();
                 $this->tokens->lockActiveSession($userId, $sessionId);
 
-                $existing = UserSocialIdentity::query()->where('user_id', $userId)->where('provider', $identity->provider)->first();
+                $existing = $user->socialIdentities()->where('provider', $identity->provider)->lockForUpdate()->first();
                 if ($existing !== null) {
                     if ($existing->app_id === $identity->appId && $existing->openid === $identity->openid) {
                         return;
@@ -102,6 +102,7 @@ final readonly class AccountService
                     throw new BusinessException(ErrorCode::SOCIAL_IDENTITY_CONFLICT, '', 409);
                 }
 
+                $this->bannedIdentities->assertSocialNotBanned($identity->provider, $identity->appId, $identity->openid);
                 UserSocialIdentity::query()->create([
                     'id' => UuidV7::generate(),
                     'user_id' => $userId,
@@ -109,8 +110,11 @@ final readonly class AccountService
                     'app_id' => $identity->appId,
                     'openid' => $identity->openid,
                 ]);
+                // 原绑定可能在唯一索引等待期间随注销被删除。
+                $this->bannedIdentities->assertSocialNotBanned($identity->provider, $identity->appId, $identity->openid);
             });
         } catch (UniqueConstraintViolationException) {
+            $this->bannedIdentities->assertSocialNotBanned($identity->provider, $identity->appId, $identity->openid);
             throw new BusinessException(ErrorCode::SOCIAL_IDENTITY_CONFLICT, '', 409);
         }
 
@@ -144,10 +148,23 @@ final readonly class AccountService
     private function destroyUser(string $userId): void
     {
         /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
-        DB::transaction(static function () use ($userId): void {
-            // 分身、第三方绑定、设备推送关联、会话 Token 都由外键级联随用户行在同一事务内删除；
-            // Can / Chat 等模块有实际数据后再在此事务内追加清理
-            User::query()->whereKey($userId)->delete();
+        DB::transaction(function () use ($userId): void {
+            $user = User::query()->whereKey($userId)->lockForUpdate()->first();
+            if ($user === null) {
+                return;
+            }
+            if ($user->status === User::STATUS_BANNED) {
+                // 级联删除也会锁会话行，先取得这些锁，再登记身份标记。
+                UserRefreshToken::query()->where('user_id', $userId)->lockForUpdate()->get(['id']);
+                $this->bannedIdentities->markUserSocialIdentities($userId, 'banned_account_deleted', preserveExistingActive: true);
+            }
+
+            // 分身、第三方绑定、设备推送关联与会话由外键随用户行在同一事务内删除。
+            $user->delete();
+
+            DB::afterCommit(static fn () => Event::emit('identity.user_sessions_revoked', [
+                'user_id' => $userId, 'sid' => null, 'reason' => 'account_deleted',
+            ]));
         });
     }
 

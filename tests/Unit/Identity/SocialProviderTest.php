@@ -10,12 +10,25 @@ use app\Modules\Identity\Social\SocialVerifier;
 use app\Modules\Identity\Social\WechatProvider;
 use app\Modules\Identity\Social\WorkermanHttpTransport;
 use Monolog\Handler\TestHandler;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
+use ReflectionProperty;
 use RuntimeException;
 use tests\Support\InterceptLogs;
+use Throwable;
+use Workerman\Connection\TcpConnection;
+use Workerman\Coroutine;
+use Workerman\Events\Select;
+use Workerman\Http\Client;
+use Workerman\Http\ConnectionPool;
+use Workerman\Protocols\Http\Request;
+use Workerman\Protocols\Http\Response;
+use Workerman\Timer;
+use Workerman\Worker;
 
 /**
- * 微信 / QQ 上游网关：固定地址、参数组装、响应解析与错误映射。不联网，传输层用记录桩。
+ * 微信 / QQ 网关使用记录桩，HTTP 连接池使用本地回环服务。
  */
 final class SocialProviderTest extends TestCase
 {
@@ -27,6 +40,11 @@ final class SocialProviderTest extends TestCase
     protected function setUp(): void
     {
         $this->logs = InterceptLogs::default();
+    }
+
+    protected function tearDown(): void
+    {
+        WorkermanHttpTransport::resetClient();
     }
 
     private function transport(): SocialHttpTransport
@@ -144,10 +162,85 @@ final class SocialProviderTest extends TestCase
 
         $this->assertSame(3, $options['connect_timeout']);
         $this->assertSame(5, $options['timeout']);
+        $this->assertSame(64, $options['max_conn_per_addr']);
+        $this->assertSame(15, $options['keepalive_timeout']);
         // 官方客户端默认关闭证书校验，这里必须显式覆盖
         $this->assertTrue($options['context']['ssl']['verify_peer']);
         $this->assertTrue($options['context']['ssl']['verify_peer_name']);
         $this->assertFalse($options['context']['ssl']['allow_self_signed']);
+    }
+
+    public function testTransportRecreatesClientWhenPoolOptionsChangeOrAreReset(): void
+    {
+        $client = new ReflectionMethod(WorkermanHttpTransport::class, 'client');
+        $initial = new WorkermanHttpTransport(3, 5);
+        $configured = new WorkermanHttpTransport(3, 5, 32);
+
+        $first = $client->invoke($initial);
+        $this->assertInstanceOf(Client::class, $first);
+        $this->assertSame($first, $client->invoke(new WorkermanHttpTransport(3, 5)));
+        $reconfigured = $client->invoke($configured);
+        $this->assertNotSame($first, $reconfigured);
+        $this->assertSame(32, $configured->clientOptions()['max_conn_per_addr']);
+
+        WorkermanHttpTransport::resetClient();
+        $this->assertNotSame($reconfigured, $client->invoke($configured));
+    }
+
+    #[RunInSeparateProcess]
+    public function testTransportReusesConnectionAcrossRequestsWithoutFollowingRedirects(): void
+    {
+        $loop = Worker::$globalEvent = new Select();
+        Timer::init($loop);
+        $upstream = new Worker('http://127.0.0.1:0');
+        $requests = [];
+        $upstream->onMessage = static function (TcpConnection $connection, Request $request) use (&$requests): void {
+            $requests[] = [$connection->id, $request->path(), $request->get('credential'), $request->header('accept')];
+            $connection->send($request->path() === '/redirect'
+                ? new Response(302, ['Location' => '/unexpected'], '')
+                : new Response(200, ['Content-Type' => 'application/json'], '{"ok":true}'));
+        };
+        $upstream->listen();
+        $url = 'http://' . stream_socket_get_name($upstream->getMainSocket(), false);
+
+        $result = new RuntimeException('Loopback HTTP requests timed out');
+        $loop->delay(3, $loop->stop(...));
+        $loop->delay(0.001, function () use ($url, $loop, &$result): void {
+            Coroutine::create(function () use ($url, $loop, &$result): void {
+                try {
+                    $first = new WorkermanHttpTransport(1, 2);
+                    $this->assertSame(['ok' => true], $first->getJson($url . '/first', ['credential' => 'first']));
+
+                    $second = new WorkermanHttpTransport(1, 2);
+                    $this->assertError(
+                        fn () => $second->getJson($url . '/redirect', ['credential' => 'second']),
+                        ErrorCode::SOCIAL_UPSTREAM_ERROR,
+                        502,
+                    );
+                    $client = (new ReflectionMethod(WorkermanHttpTransport::class, 'client'))->invoke($second);
+                    $pool = (new ReflectionProperty(Client::class, '_connectionPool'))->getValue($client);
+                    $idle = (new ReflectionProperty(ConnectionPool::class, 'idle'))->getValue($pool);
+                    $connections = array_merge(...array_values($idle));
+                    $this->assertCount(1, $connections);
+                    $this->assertNull($connections[0]->errorHandler, '空闲连接不得保留捕获上一请求的闭包');
+                    $result = null;
+                } catch (Throwable $e) {
+                    $result = $e;
+                } finally {
+                    $loop->stop();
+                }
+            });
+        });
+        $loop->run();
+        $upstream->unlisten();
+        if ($result !== null) {
+            throw $result;
+        }
+
+        $this->assertCount(2, $requests);
+        $this->assertSame($requests[0][0], $requests[1][0], '两个请求应共用同一条 TCP 连接');
+        $this->assertSame(['/first', 'first', 'application/json'], array_slice($requests[0], 1));
+        $this->assertSame(['/redirect', 'second', 'application/json'], array_slice($requests[1], 1));
     }
 
     private function assertError(callable $callback, int $code, int $httpStatus, string $message = ''): void
