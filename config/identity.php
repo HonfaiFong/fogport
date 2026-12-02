@@ -27,6 +27,9 @@ return [
     // 独立的封禁标记 HMAC 密钥，至少 32 字节。必须长期稳定保存。
     'ban_marker_secret' => env('IDENTITY_BAN_MARKER_SECRET', ''),
 
+    // 单帖身份 scoped_token 的独立 HMAC 密钥（HmacSigner::scopedToken 用），至少 32 字节。必须长期稳定保存。
+    'scoped_token_secret' => env('SCOPED_TOKEN_SECRET', ''),
+
     'jwt' => [
         // HS256 签名密钥；为空时拒绝签发（启动后鉴权接口直接 500，避免用空密钥上线）
         'secret' => env('JWT_ACCESS_SECRET', ''),

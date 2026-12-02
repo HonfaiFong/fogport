@@ -12,6 +12,12 @@ interface IdentityFacadeInterface
     public function assertAuthorAllowed(string $userId, string $mode, ?string $personaId): void;
 
     /**
+     * 发言类写路径（发罐头 / 评论等）的统一前置：在调用方事务内先锁用户行
+     * （行锁顺序 users → personas），复核封禁、禁言与分身归属（REAL 或 PERSONA）。
+     */
+    public function assertAuthorAllowedForWrite(string $userId, string $mode, ?string $personaId): void;
+
+    /**
      * @param array<array-key, array{mode: 'REAL', user_id: string, show_guardian?: bool}
      *     |array{mode: 'PERSONA', persona_id: string, scoped_token: string, is_op?: bool}> $specs
      * @return array<array-key, array> 保留输入的键与顺序。

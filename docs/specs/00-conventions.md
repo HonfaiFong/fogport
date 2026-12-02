@@ -26,8 +26,16 @@ Safety 模块的并发约定：
 
 | 表 | 约定 |
 | --- | --- |
-| `user_blocks` | 写入不加行锁，靠复合主键唯一约束兜底：Eloquent `create()` 捕获 `UniqueConstraintViolationException` 映射为 409（已拉黑幂等）。提交后失效双端 Redis 缓存 |
-| `reports` | 举报与异步机审在 `DB::transaction()` 事务体开头调用 `app\support\DbLock::advisoryXactLock("{target_type}:{target_id}")`（PostgreSQL 事务级咨询锁，事务提交或回滚时自动释放），串行同一目标的举报写入、阈值判定与异步机审（`ModerationService` 共用同一锁键），多进程并发下自动处置精确触发一次；重复举报靠 `(reporter_id, target_type, target_id)` 唯一约束兜底为 409 |
+| `user_blocks` | 写入不加行锁，靠复合主键唯一约束兜底：Eloquent `create()` 捕获 `UniqueConstraintViolationException` 映射为 409（已拉黑幂等）。双向拉黑判定直查 PostgreSQL（无缓存层）；提交后广播 `safety.user_blocked` / `safety.user_unblocked` 事件 |
+| `reports` | 举报与异步机审在 `DB::transaction()` 事务体开头调用 `app\support\DbLock::advisoryXactLock("{target_type}:{target_id}")`（PostgreSQL 事务级咨询锁，事务提交或回滚时自动释放；`target_id` 经 HTTP / 队列入口验证并小写归一化，锁键不因大小写分裂），串行同一目标的举报写入、阈值判定与异步机审（`ModerationService` 共用同一锁键），多进程并发下自动处置精确触发一次；重复举报靠 `(reporter_id, target_type, target_id)` 唯一约束兜底为 409 |
+
+Can 模块的并发约定（发言写路径锁顺序 `users` → `personas` → `cans` → `can_participants` / `comments` / `can_likes`）：
+
+| 表 | 约定 |
+| --- | --- |
+| `cans` | 发布在单事务内经 `IdentityFacadeInterface::assertAuthorAllowedForWrite()` 锁用户行校验后创建罐头与楼主 participant；删除 / 评论 / 共鸣先锁父罐行（`lockForUpdate`）复核可见性再写入，计数增减与实际变化同事务原子更新 |
+| `can_participants` | 首次发言写入一次，PK (can_id, user_id) 兜底；楼主由 `cans.author_user_id` 匹配推导，不持久化标记 |
+| 列表读 | 可见性与双向拉黑全部库侧过滤（对端集合一次批量读后 `whereNotIn`），keyset 游标绑定查询域，不存在分页后过滤的空缺页 |
 
 ## 提交后事件
 

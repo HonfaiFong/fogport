@@ -41,6 +41,8 @@ final class HttpKernel
 
     public const string FINGERPRINT_SECRET = 'safety-fingerprint-test-secret-not-for-production';
 
+    public const string SCOPED_TOKEN_SECRET = 'can-scoped-token-test-secret-not-for-production';
+
     private static ?self $instance = null;
 
     /** @var array<string, Request> 与 baseRead 一致的请求模板缓存，键为原始报文 */
@@ -73,6 +75,7 @@ final class HttpKernel
             'JWT_ACCESS_SECRET' => self::JWT_SECRET,
             'IDENTITY_BAN_MARKER_SECRET' => self::BAN_MARKER_SECRET,
             'SAFETY_FINGERPRINT_SECRET' => self::FINGERPRINT_SECRET,
+            'SCOPED_TOKEN_SECRET' => self::SCOPED_TOKEN_SECRET,
             // 平台只打开开关、不发起上游调用：挑战签发与路由校验都走真实配置
             'IDENTITY_WECHAT_ENABLED' => 'true',
             'WECHAT_APP_ID' => 'wx-http-test-appid',

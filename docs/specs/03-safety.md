@@ -8,7 +8,7 @@
 **已实现**
 
 - 穿透马甲拉黑：客户端只传载体（`CAN` / `COMMENT` / `CONVERSATION`）与载体 ID，后端经解析器反查真实用户写入 `user_blocks`
-- 拉黑列表（游标分页，脱敏标签）与解除拉黑；双向拉黑判定走 Redis 缓存（`block:rel:{user_id}`，空集哨兵防穿透，UUID 入参统一小写归一化）
+- 拉黑列表（游标分页，脱敏标签）与解除拉黑；双向拉黑判定直查 PostgreSQL（单目标双向 exists / 批量一次 `involving` 并集读，无缓存层，UUID 入参统一小写归一化）
 - 举报：`POST /v1/reports`，权重取举报者 `trust_score`（保底 1）；同一目标累计权重达阈值时，在同一事务内自动处置并结案
 - 自动处置：`CAN` → `SHADOW_HIDDEN`（暗隐藏）、`COMMENT` → `FOLDED`（折叠）、`CONVERSATION` → 不自动处置（仅人工复核）
 - `DbLock::advisoryXactLock` 载体级 PG 事务咨询锁在事务体内串行同一目标的举报写入与阈值判定，多进程并发下精确触发一次
@@ -77,14 +77,14 @@
 
 部分索引：`uk_banned_fingerprints_active ON banned_fingerprints (type, value_hash) WHERE lifted_at IS NULL`；`idx_banned_fingerprints_expires (expires_at) WHERE lifted_at IS NULL AND expires_at IS NOT NULL`；`idx_banned_fingerprints_source_user (source_user_id)`。
 
-## 3. 双向拉黑与 Redis 缓存
+## 3. 双向拉黑判定（直查 PostgreSQL）
 
 - 拉黑是**单向写入、双向生效**：A 拉黑 B 后，A 与 B 在海列表、捞罐头、评论区、闪聊、私聊、公开主页中互相不可见（各消费方经 `SafetyFacadeInterface::isMutuallyBlocked()` / `filterAllowedUserIds()` 判定）。
-- 缓存键 `fogport:block:rel:{user_id}`（Set），成员是与该用户存在任意方向拉黑关系的对端 UUID（双向并集）；TTL 取 `safety.block_cache_ttl`（默认 3600 秒）。
-- **UUID 归一化**：PostgreSQL 的 UUID 比较不区分大小写，Redis 键与集合成员比较区分——缓存键、集合成员与判定入参一律 `strtolower`，大写形式访问不会分裂缓存键、不会绕过拉黑判定。
-- **空集哨兵协议**：用户没有任何拉黑关系时，写入哨兵成员 `__EMPTY__`，避免「查无数据 → 不建缓存 → 每次回源」的穿透。读取时过滤哨兵；热路径只发一次 `SMEMBERS`（哨兵非空直接返回），返回空数组才回源 PG 并回填（回源结果直接返回，不再二次读 Redis）。
-- **失效协议**：写入（拉黑）、解除、注销清理都在 `DB::afterCommit()` 中同时失效双端（所有受影响用户）的缓存键。缓存只做加速，一致性由失效保证；读取路径（回源回填）允许并发下的重复回源。
-- 判定语义：`isMutuallyBlocked(a, b)` = `b ∈ rel(a)`（rel 本身是双向并集，查单侧即可；`a === b` 恒 false）；`getMutuallyBlockedUserIds(userId)` 返回全量关联对端；`filterAllowedUserIds(viewer, candidates)` 过滤与 viewer 双向拉黑的候选（比较不区分大小写，输出保留原候选值与顺序）。
+- **无缓存层**：判定与过滤一律直查 PostgreSQL（经 `UserBlock` Eloquent 表达），读写同源、提交即可见，不存在缓存一致性窗口；历史版本遗留的 `fogport:block:rel:{user_id}` Redis 键不再被读写，无需迁移或清理。
+- **读路径**：`isMutuallyBlocked(a, b)` 走 `between` scope 单目标 exists——`a→b` 命中复合主键 `(blocker_user_id, blocked_user_id)`、`b→a` 命中反向联合索引 `idx_user_blocks_blocked_blocker`；`getMutuallyBlockedUserIds(userId)` 与 `filterAllowedUserIds(viewer, candidates)` 共用一次 `involving` 双向并集读，得到对端集合后内存过滤，输出保留候选原值与原序。
+- **UUID 归一化**：PostgreSQL 的 UUID 比较不区分大小写，但 PHP 侧比较与锁键字节区分——判定入参、关联输出一律 `strtolower`，大写形式访问与全小写等价（`a === b` 按小写比较后恒 false）。
+- **一致性**：写入（拉黑）、解除、注销清理不再有缓存失效动作；拉黑 / 解除提交后广播 `safety.user_blocked` / `safety.user_unblocked` 事件供跨模块联动。
+- 判定语义：`isMutuallyBlocked(a, b)` = 存在任一方向的 `user_blocks` 行；`getMutuallyBlockedUserIds(userId)` 返回全量关联对端（小写）；`filterAllowedUserIds(viewer, candidates)` 过滤与 viewer 双向拉黑的候选（比较不区分大小写，输出保留原候选值与顺序）。
 
 ## 4. 举报与众包自动处置（罐头英雄）
 
@@ -157,12 +157,11 @@
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `fingerprint_secret` | `env('SAFETY_FINGERPRINT_SECRET', '')` | 设备指纹 HMAC 密钥，≥ 32 字节；留空时设备封禁流程在调用阶段抛异常 |
-| `block_cache_ttl` | `3600` | `block:rel:{user_id}` 缓存秒数 |
 | `auto_moderation_threshold` | `100` | 触发自动处置的有效举报权重阈值 |
 | `sensitive_words` | 内置基础词表 | 敏感词全量列表，配置整体覆盖 |
 | `rate_limit.block` / `rate_limit.report` | 30/60 与 20/60 | 限流阈值 |
 
-容器装配铁律：`BlockCache`（持 `Redis::connection()`）与依赖它的 `BlockService` / `ReportService` / `SafetyFacadeInterface` / `UserBlockCheckerInterface`（Identity 契约的 Safety 实现）一律 `bind`；`TargetRegistry` / `SensitiveWordFilter` / `DeviceFingerprintService` / `NullModerationProvider` / `ModerationService`（不持连接，无状态单例，事务锁已收口到 `app\support\DbLock`）`singleton`。
+容器装配铁律：Safety 全部服务（`TargetRegistry` / `SensitiveWordFilter` / `DeviceFingerprintService` / `BlockService` / `ReportService` / `NullModerationProvider` / `ModerationService` / `SafetyFacadeInterface` / `UserBlockCheckerInterface`——Identity 契约的 Safety 实现）都是无状态单例 `singleton`：拉黑判定直查 PostgreSQL，模块内不持任何连接，事务锁已收口到 `app\support\DbLock`。
 
 **跨模块 Facade**（`SafetyFacadeInterface`，其他模块一律经它调用，禁止直接 `use` Safety 的 Service）：`isMutuallyBlocked()` / `getMutuallyBlockedUserIds()` / `filterAllowedUserIds()`（双向拉黑）、`assertTextSafe()`（敏感词初筛）、`isDeviceBanned()` / `banDevice()` / `liftDeviceBan()`（设备指纹封禁，供 Admin 等后续模块使用）。
 
@@ -180,9 +179,9 @@
 
 | 事件 | 处理 |
 | --- | --- |
-| `identity.user_deleted` | `CleanupBlocksOnUserDeleted` → `BlockService::cleanupForDeletedUser()` 删除双向拉黑并失效受影响缓存 |
+| `identity.user_deleted` | `CleanupBlocksOnUserDeleted` → `BlockService::cleanupForDeletedUser()` 删除双向拉黑关系 |
 
 ## 12. 测试
 
 - 单元（不联网）：敏感词归一化与 DFA（`tests/Unit/Safety/SensitiveWordFilterTest`）、`BlockPresenter` 白名单、设备指纹哈希、`RateLimitMiddleware` 泛化与向下兼容、组合根装配契约（`ContainerTest`）。
-- 集成（真实 PostgreSQL + Redis，遵循 `IDENTITY_TEST_*` 门控，库名必须含 `test`）：`tests/Feature/Safety/` 覆盖三张表的迁移与回滚、拉黑全流程（缓存哨兵、双端失效、防越权、事件联动注销清理）、举报阈值与载体级事务咨询锁的并发精确触发、设备指纹封禁、公开主页的双向拉黑 404 与恢复、真实路由边界（严格 JSON、拒绝 `USER`、限流 429、未登录 401）。
+- 集成（真实 PostgreSQL + Redis，遵循 `IDENTITY_TEST_*` 门控，库名必须含 `test`）：`tests/Feature/Safety/` 覆盖三张表的迁移与回滚、拉黑全流程（双方向拉黑 / 解除后读取、UUID 大小写归一化、遗留 Redis 缓存干扰回归、防越权、事件联动注销清理）、举报阈值与载体级事务咨询锁的并发精确触发（含大小写混用多进程）、队列 / HTTP 入口的 UUID 归一化与非法消息边界、设备指纹封禁、公开主页的双向拉黑 404 与恢复、真实路由边界（严格 JSON、拒绝 `USER`、限流 429、未登录 401）。

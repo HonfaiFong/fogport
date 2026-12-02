@@ -4,6 +4,14 @@ declare(strict_types=1);
 
 namespace tests\Unit;
 
+use app\Modules\Can\Controller\CanController;
+use app\Modules\Can\Controller\CommentController;
+use app\Modules\Can\Controller\LikeController;
+use app\Modules\Can\Controller\SeaController;
+use app\Modules\Can\Service\CanPool;
+use app\Modules\Can\Service\CanService;
+use app\Modules\Can\Service\CommentService;
+use app\Modules\Can\Service\LikeService;
 use app\Modules\Chat\Controller\PushAuthController;
 use app\Modules\Identity\Contract\UserBlockCheckerInterface;
 use app\Modules\Identity\Controller\AuthController;
@@ -27,7 +35,6 @@ use app\Modules\Safety\Controller\ReportController;
 use app\Modules\Safety\Facade\SafetyFacade;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\Modules\Safety\Facade\UserBlockChecker;
-use app\Modules\Safety\Service\BlockCache;
 use app\Modules\Safety\Service\BlockService;
 use app\Modules\Safety\Service\DeviceFingerprintService;
 use app\Modules\Safety\Service\ModerationService;
@@ -50,10 +57,10 @@ use Webman\Config;
  * 组合根装配契约（PROJECT_SPEC.md 3.3「常驻内存容器」铁律）。
  *
  * - 无状态服务 singleton：进程内 get() 复用同一实例；
- * - 请求级服务 bind：isShared=false，每次解析构建新实例（TicketStore / BlockCache 按请求取 Redis 连接）；
+ * - 请求级服务 bind：isShared=false，每次解析构建新实例（TicketStore 按请求取 Redis 连接）；
  * - 控制器在 controller_reuse=false 下每请求经 make() 重建，构造函数依赖由容器自动装配。
  *
- * 不触碰真实 Redis / PostgreSQL：涉及 Redis 连接的解析（TicketStore / BlockCache）用反射构造的
+ * 不触碰真实 Redis / PostgreSQL：涉及 Redis 连接的解析（TicketStore）用反射构造的
  * 无状态实例替换，涉及 Identity 契约的 UserBlockCheckerInterface 用恒 false 桩替换；
  * tearDown 恢复 config/container.php 的原始绑定，不影响同进程内的其他测试。
  */
@@ -71,8 +78,16 @@ final class ContainerTest extends TestCase
         TargetRegistry::class,
         SensitiveWordFilter::class,
         DeviceFingerprintService::class,
+        BlockService::class,
+        ReportService::class,
         ModerationProviderInterface::class,
         ModerationService::class,
+        SafetyFacadeInterface::class,
+        UserBlockCheckerInterface::class,
+        CanPool::class,
+        CanService::class,
+        CommentService::class,
+        LikeService::class,
     ];
 
     /** @var list<string> config/container.php 中声明的请求级绑定 */
@@ -80,11 +95,6 @@ final class ContainerTest extends TestCase
         TicketStore::class,
         AuthService::class,
         AccountService::class,
-        BlockCache::class,
-        BlockService::class,
-        ReportService::class,
-        SafetyFacadeInterface::class,
-        UserBlockCheckerInterface::class,
     ];
 
     private Container $container;
@@ -131,7 +141,7 @@ final class ContainerTest extends TestCase
 
     public function testSingletonResolutionReusesTheSameInstance(): void
     {
-        foreach ([PersonaService::class, PushDeviceService::class, RealtimePusher::class, BannedIdentityService::class, TargetRegistry::class, SensitiveWordFilter::class, DeviceFingerprintService::class, ModerationService::class] as $abstract) {
+        foreach ([PersonaService::class, PushDeviceService::class, RealtimePusher::class, BannedIdentityService::class, TargetRegistry::class, SensitiveWordFilter::class, DeviceFingerprintService::class, BlockService::class, ReportService::class, ModerationService::class, CanPool::class, CanService::class, CommentService::class, LikeService::class] as $abstract) {
             self::assertSame($this->container->get($abstract), $this->container->get($abstract), "$abstract 必须复用同一实例");
         }
 
@@ -160,11 +170,9 @@ final class ContainerTest extends TestCase
 
     public function testRequestScopedBindingsBuildFreshInstancesPerResolution(): void
     {
-        // TicketStore / BlockCache 构造需要 Redis 连接；单测环境用反射构造的占位实例验证装配路径
+        // TicketStore 构造需要 Redis 连接；单测环境用反射构造的占位实例验证装配路径
         $stubStore = (new ReflectionClass(TicketStore::class))->newInstanceWithoutConstructor();
         $this->container->bind(TicketStore::class, static fn (): TicketStore => $stubStore);
-        $stubCache = (new ReflectionClass(BlockCache::class))->newInstanceWithoutConstructor();
-        $this->container->bind(BlockCache::class, static fn (): BlockCache => $stubCache);
 
         $first = $this->container->get(AuthService::class);
         $second = $this->container->get(AuthService::class);
@@ -181,49 +189,33 @@ final class ContainerTest extends TestCase
         self::assertSame($this->container->get(SocialVerifier::class), self::property($first, 'social'));
         self::assertSame($this->container->get(BannedIdentityService::class), self::property($first, 'bannedIdentities'));
 
-        // Safety 请求级绑定：BlockService / ReportService 每次解析新实例，注入来自容器的依赖
-        $blockFirst = $this->container->get(BlockService::class);
-        $blockSecond = $this->container->get(BlockService::class);
-        self::assertNotSame($blockFirst, $blockSecond, 'BlockService 每次解析必须是新实例');
-        self::assertSame($stubCache, self::property($blockFirst, 'cache'));
-        self::assertSame($this->container->get(TargetRegistry::class), self::property($blockFirst, 'registry'));
-
-        $reportFirst = $this->container->get(ReportService::class);
-        $reportSecond = $this->container->get(ReportService::class);
-        self::assertNotSame($reportFirst, $reportSecond, 'ReportService 每次解析必须是新实例');
-        self::assertSame($this->container->get(TargetRegistry::class), self::property($reportFirst, 'registry'));
-        self::assertSame($this->container->get(IdentityFacadeInterface::class), self::property($reportFirst, 'identity'));
+        // Safety 的 BlockService / ReportService 已是无状态单例：依赖全部来自容器
+        self::assertSame($this->container->get(TargetRegistry::class), self::property($this->container->get(BlockService::class), 'registry'));
+        self::assertSame($this->container->get(TargetRegistry::class), self::property($this->container->get(ReportService::class), 'registry'));
+        self::assertSame($this->container->get(IdentityFacadeInterface::class), self::property($this->container->get(ReportService::class), 'identity'));
     }
 
-    public function testUserBlockCheckerInterfaceIsRequestScopedAndBridgesToBlockService(): void
+    public function testUserBlockCheckerInterfaceIsStatelessSingletonBridgingToBlockService(): void
     {
-        $stubCache = (new ReflectionClass(BlockCache::class))->newInstanceWithoutConstructor();
-        $this->container->bind(BlockCache::class, static fn (): BlockCache => $stubCache);
-
-        self::assertFalse($this->container->isShared(UserBlockCheckerInterface::class), 'UserBlockCheckerInterface 是 Identity 契约的请求级 bind');
+        self::assertTrue($this->container->isShared(UserBlockCheckerInterface::class), 'UserBlockCheckerInterface 是 Identity 契约的无状态单例');
         $first = $this->container->get(UserBlockCheckerInterface::class);
-        $second = $this->container->get(UserBlockCheckerInterface::class);
-        self::assertNotSame($first, $second, 'UserBlockChecker 每次解析必须是新实例');
+        self::assertSame($first, $this->container->get(UserBlockCheckerInterface::class), 'UserBlockChecker 必须复用同一实例');
         self::assertInstanceOf(UserBlockChecker::class, $first);
         self::assertInstanceOf(BlockService::class, self::property($first, 'blocks'));
-        self::assertSame($stubCache, self::property(self::property($first, 'blocks'), 'cache'));
+        self::assertSame($this->container->get(BlockService::class), self::property($first, 'blocks'));
     }
 
     public function testSafetyFacadeResolvesWithContainerDependencies(): void
     {
-        $stubCache = (new ReflectionClass(BlockCache::class))->newInstanceWithoutConstructor();
-        $this->container->bind(BlockCache::class, static fn (): BlockCache => $stubCache);
-
-        self::assertFalse($this->container->isShared(SafetyFacadeInterface::class), 'SafetyFacadeInterface 必须是请求级 bind');
-        $first = $this->container->get(SafetyFacadeInterface::class);
-        $second = $this->container->get(SafetyFacadeInterface::class);
-        self::assertNotSame($first, $second, 'SafetyFacade 每次解析必须是新实例');
-        self::assertInstanceOf(SafetyFacade::class, $first);
-        self::assertInstanceOf(BlockService::class, self::property($first, 'blocks'));
-        self::assertSame($this->container->get(SensitiveWordFilter::class), self::property($first, 'sensitiveWords'));
+        self::assertTrue($this->container->isShared(SafetyFacadeInterface::class), 'SafetyFacadeInterface 必须是无状态单例');
+        $facade = $this->container->get(SafetyFacadeInterface::class);
+        self::assertSame($facade, $this->container->get(SafetyFacadeInterface::class), 'SafetyFacade 必须复用同一实例');
+        self::assertInstanceOf(SafetyFacade::class, $facade);
+        self::assertInstanceOf(BlockService::class, self::property($facade, 'blocks'));
+        self::assertSame($this->container->get(SensitiveWordFilter::class), self::property($facade, 'sensitiveWords'));
         self::assertSame(
             $this->container->get(DeviceFingerprintService::class),
-            self::property($first, 'fingerprints'),
+            self::property($facade, 'fingerprints'),
             '设备指纹封禁经门面委托给无状态单例',
         );
     }
@@ -239,11 +231,9 @@ final class ContainerTest extends TestCase
     {
         $stubStore = (new ReflectionClass(TicketStore::class))->newInstanceWithoutConstructor();
         $this->container->bind(TicketStore::class, static fn (): TicketStore => $stubStore);
-        $stubCache = (new ReflectionClass(BlockCache::class))->newInstanceWithoutConstructor();
-        $this->container->bind(BlockCache::class, static fn (): BlockCache => $stubCache);
         $this->container->bind(UserBlockCheckerInterface::class, static fn (): StubBlockChecker => new StubBlockChecker());
 
-        foreach ([AuthController::class, MeController::class, PersonaController::class, DeviceController::class, PushAuthController::class, UserController::class, BlockController::class, ReportController::class] as $controller) {
+        foreach ([AuthController::class, MeController::class, PersonaController::class, DeviceController::class, PushAuthController::class, UserController::class, BlockController::class, ReportController::class, SeaController::class, CanController::class, CommentController::class, LikeController::class] as $controller) {
             // controller_reuse=false：每次 make 都是新控制器实例，不存在进程级复用
             self::assertNotSame(
                 $this->container->make($controller),

@@ -1,0 +1,229 @@
+# 04 · Can 模块设计：情绪之海、文字罐头、评论共鸣、帖内匿名身份与随机捞罐
+
+> 状态：已实现情绪海列表、文字罐头（发布 / 海列表 / 详情 / 作者删除）、帖内单身份、
+> 评论与共鸣、随机捞罐与 Redis 候选池，并向 Safety 注册 CAN / COMMENT 载体的真实解析与自动处置。
+> 媒体直传见「待实现」清单，规范随对应里程碑落地。
+
+## 1. 范围
+
+**已实现**
+
+- `GET /v1/seas`：情绪海列表（元数据 + 雷区预警文案）
+- `POST /v1/cans`：发布文字罐头（真身 / 分身双轨、可见性、敏感词初筛、发布限流）
+- `GET /v1/cans?sea_id=&limit=&cursor=`：按海从新到旧的 keyset 分页（可见性与双向拉黑库侧过滤）
+- `GET /v1/cans/{canId}` / `DELETE /v1/cans/{canId}`：详情（可见性裁决）与作者软删除
+- 帖内单身份：`can_participants`（PK (can_id, user_id)），`scoped_token` 同帖稳定、跨帖不同
+- `POST/GET /v1/cans/{canId}/comments`：评论（首条身份锁定全帖、引用规则、折叠占位）
+- `POST/DELETE /v1/cans/{canId}/like`：共鸣（幂等 204、计数原子增减、`liked_by_me` 批查）
+- `POST /v1/cans/pick`：随机捞罐（Redis 候选池 + PG 权限复核 + Lua 认领去重）
+- Safety CAN / COMMENT 载体：真实解析器（复用可见性、固定脱敏标签）与处置器（暗隐藏 / 折叠）
+
+**待实现（后续里程碑，勿虚报）**
+
+| 事项 | 现状 |
+| --- | --- |
+| 媒体直传（`media_items`、`POST /media/presign`） | 待媒体里程碑（届时再迁移列） |
+
+## 2. 数据模型
+
+迁移：
+
+| 版本 | 类 | 作用 |
+| --- | --- | --- |
+| `20261204010000` | `CreateSeas` | 新建 `seas` |
+| `20261204020000` | `CreateCans` | 新建 `cans` |
+| `20261204030000` | `CreateCanParticipants` | 新建 `can_participants` |
+| `20261205010000` | `CreateComments` | 新建 `comments` |
+| `20261205020000` | `CreateCanLikes` | 新建 `can_likes` |
+
+板块集合与文案是产品决策数据：**迁移不播种正式海**，由部署时按产品配置写入；集成测试使用隔离 fixture 自建。
+
+`seas`：
+
+| 列 | 说明 |
+| --- | --- |
+| `id` | SMALLINT 正整数（`ck_seas_positive_id`），业务固定枚举主键，应用从不生成 |
+| `slug` | 唯一（`uk_seas_slug`），路由 / 调试定位 |
+| `name` / `warning_banner` | 板块名与顶部雷区预警文案（可空） |
+| `allow_real_only` | true 时仅允许真身发言（对写入生效） |
+| `sort_order` | 列表顺序（升序，同序按 id） |
+
+`cans`：
+
+| 列 | 说明 |
+| --- | --- |
+| `id` | 应用层 UUIDv7 |
+| `sea_id` | SMALLINT；**同模块外键** `fk_cans_sea_id` → `seas`（RESTRICT） |
+| `author_user_id` | 指向 Identity `users` 的跨模块逻辑标识，**零外键**；账号生命周期由 `identity.user_deleted` 事件驱动 |
+| `content` | 正文（TEXT，1~2000 可见字符，保留换行，拒绝控制字符） |
+| `visibility` | `PUBLIC` / `PRIVATE` / `SHADOW_HIDDEN` / `DELETED`（CHECK 约束）；DELETED 是作者软删除的状态迁移，行保留 |
+| `allow_comment` | 默认 true |
+| `show_guardian` | 默认 false，仅 REAL 身份可开启 |
+| `reply_count` / `like_count` | 非负 CHECK（`ck_cans_counts_non_negative`），与实际增减同事务原子变更 |
+| `created_at` / `updated_at` | timestamptz；`updated_at` 供捞罐池「近期变更」增量修复 |
+
+索引：`idx_cans_sea_created (sea_id, created_at DESC, id DESC)`（海列表 keyset 翻页）。
+
+`can_participants`（帖内身份唯一来源）：
+
+| 列 | 说明 |
+| --- | --- |
+| PK `(can_id, user_id)` | 同一用户在同一罐头下只有一条身份记录，首次发言写入 |
+| `scoped_token` | `substr(hmac_sha256(SCOPED_TOKEN_SECRET, can_id:user_id), 0, 16)`，同帖稳定、跨帖不同；`(can_id, scoped_token)` 唯一（`uk_can_participants_scoped_token`）兜底哈希截断碰撞 |
+| `identity_mode` | `REAL` / `PERSONA`（CHECK） |
+| `persona_id` | 跨模块逻辑标识（零外键）；CHECK 互斥：REAL 必为 NULL，PERSONA 必填 |
+
+**楼主不落列**：由 `(cans.author_user_id, can_participants.user_id)` 匹配推导，不存在可漂移的冗余标记。
+`can_id` 同模块外键指向 `cans`（RESTRICT）。
+
+`comments`：
+
+| 列 | 说明 |
+| --- | --- |
+| `id` | 应用层 UUIDv7 |
+| `can_id` + `author_user_id` | **复合外键** → `can_participants(can_id, user_id)`（同模块）：只允许本罐参加者发言，评论身份与帖同源，不在评论表冗余身份列 |
+| `reply_to_id` | 可空；复合外键自引用 `comments(can_id, id)` 保证同罐，「同罐且当前用户可见 NORMAL」由应用层裁决 |
+| `content` | 正文（1~500 可见字符，保留换行，拒绝控制字符，敏感词初筛） |
+| `status` | `1` 正常 / `2` 折叠（众包处置）/ `3` 删除（CHECK 约束）；折叠与删除是状态迁移，行保留 |
+| `created_at` | timestamptz |
+
+索引：`idx_comments_can_created (can_id, created_at, id)`（旧→新 keyset 翻页）；
+`reply_count` 语义 = 该罐 `status = NORMAL` 的评论数，评论 +1、折叠 -1 均与实际变化同事务原子维护。
+
+`can_likes`：PK `(can_id, user_id)`（天然防重），`created_at`；`can_id` 同模块外键指向 `cans`。
+点赞不建帖内身份（不写 `can_participants`）；`like_count` 只在实际插入 / 删除行时原子增减。
+
+## 3. 身份与可见性
+
+- **双轨身份**：`identity_mode REAL` 直接以真身发言；`PERSONA` 必须携带本人有效（未删除）分身，
+  经 `IdentityFacadeInterface::assertAuthorAllowedForWrite()` 在事务内锁用户行后校验封禁 / 禁言 / 分身归属
+  （行锁顺序 users → personas → cans → can_participants）。
+- **出海白名单**：罐头视图字段固定 `id, sea_id, content, visibility, allow_comment, reply_count, like_count, created_at, author`。
+  `author` 经 `IdentityFacadeInterface::renderAuthorsBatch()` 批量白名单渲染：REAL 出 `mode/user_id/display_name/avatar_url/is_guardian`；
+  PERSONA 出六字段 `mode/scoped_token/display_name/avatar_code/mood_tag/is_op`，**绝不携带真实 user_id 或 persona_id**。
+  参加者身份记录缺失或模式非法时 **fail closed**（渲染直接抛异常），绝不降级为 REAL 把真实作者泄露到匿名位。
+- **可见性**（`CanService::resolveVisibleCan()` 是唯一实现，详情与 Safety CAN 解析共用）：
+  - `DELETED` 对所有人不存在；`PRIVATE` / `SHADOW_HIDDEN` 仅作者本人；`PUBLIC` 按双向拉黑过滤；
+  - `SHADOW_HIDDEN` 对出站一律映射为 `PUBLIC`，不向任何人（含作者）泄露众包暗隐藏状态；
+  - 不可见（含非法 UUID 形状）统一 404 `CAN_NOT_FOUND`，不区分原因（防枚举）。
+- **列表过滤**：对端拉黑集合一次批量读（`SafetyFacadeInterface::getMutuallyBlockedUserIds()`）后
+  在库侧 `whereNotIn(author_user_id, …)` 排除，再 keyset 分页取 `limit+1`——不存在「分页后过滤」的空缺页，
+  游标行永远来自可见集合。
+- **删除**：仅作者可删（幂等 204，重复删除静默成功）；置 `visibility = DELETED`，非作者一律 404。
+- **帖内身份锁定（评论）**：首条评论写入 `can_participants` 锁定全帖身份；再次发言的模式 / 分身与首条不一致
+  → 409 `CAN_IDENTITY_LOCKED`。罐头出站视图与评论出站的作者视图共用同一参加者身份（`scoped_token` 稳定）。
+- **评论出站**：字段固定 `id, reply_to_id, content, status, created_at, author`。`FOLDED` 占位出站
+  （`content` / `author` 为 null，行保留）；`DELETED` 从列表排除；引用目标不可见（已折叠 / 已删除 /
+  作者被拉黑）时 `reply_to_id` 出站归 null。楼主评论的 `author.is_op` 由 `(cans.author_user_id)` 推导。
+- **共鸣**：幂等 204；可见才可赞（楼主可赞自己的罐头）；`liked_by_me` 在罐头视图批量批查。
+
+## 3.1 评论与共鸣的并发约定
+
+- 发评单事务：Identity 锁用户校验 → 锁父罐行复核可见性 / 拉黑 / `allow_comment` / `allow_real_only` →
+  校验引用与身份锁 → 写评论 → `reply_count +1`；敏感词初筛在事务前。
+- 共鸣单事务：锁父罐行校验访问 → 实际插入 / 删除行时原子增减 `like_count`（重复点赞 / 取消幂等零计数）。
+- Safety 处置事务内行锁顺序：父罐 → 评论（与发言写路径同序）。
+
+## 4. 接口
+
+前缀 `/v1`，统一[响应格式](../PROJECT_SPEC.md#71-统一响应格式)与[JSON 入参约定](00-conventions.md#http-json-入参)。全部需要登录态。
+
+| 方法与路径 | 请求体 / 参数 | 成功 |
+| --- | --- | --- |
+| `GET /seas` | 无 | **200**：`[{id, slug, name, warning_banner, allow_real_only, sort_order}]`（`sort_order` 升序） |
+| `POST /cans` | `{sea_id, content, identity_mode, persona_id?, visibility?, allow_comment?, show_guardian?}` | **201**：罐头白名单视图 |
+| `GET /cans` | `?sea_id=`（必填）、`?limit=`（默认 20，最大 50）、`?cursor=` | **200**：`{items: [罐头视图], next_cursor}` |
+| `GET /cans/{canId}` | 无 | **200**：罐头白名单视图（含 `liked_by_me`） |
+| `DELETE /cans/{canId}` | 无 | **204** |
+| `POST /cans/{canId}/comments` | `{content, identity_mode, persona_id?, reply_to_id?}` | **201**：评论白名单视图 |
+| `GET /cans/{canId}/comments` | `?limit=`（默认 20，最大 50）、`?cursor=` | **200**：`{items: [评论视图], next_cursor}`（旧→新） |
+| `POST /cans/{canId}/like` | 无 | **204**（幂等） |
+| `DELETE /cans/{canId}/like` | 无 | **204**（幂等） |
+| `POST /cans/pick` | `{sea_id}` | **200**：`{item: 罐头视图\|null}`（候选耗尽 / 全被过滤时为 null） |
+
+- 发布入参：`sea_id` 严格整数且在 SMALLINT 范围（1~32767）；`content` 1~2000 可见字符（保留换行、拒绝控制字符、
+  敏感词初筛 400 `CONTENT_BLOCKED`）；`identity_mode` `REAL|PERSONA`；`persona_id` PERSONA 时条件必填
+  （本人有效分身，404 `PERSONA_NOT_FOUND`）；`visibility` 只接受 `PUBLIC`（默认）/`PRIVATE`；
+  `allow_comment` 默认 true；`show_guardian` 默认 false、仅 REAL 可开启；`allow_real_only` 海发分身 400。
+- 评论入参：`content` 1~500 可见字符；`reply_to_id` 必须同罐且当前用户可见 NORMAL，否则 404 `COMMENT_NOT_FOUND`；
+  已关评论（`allow_comment = false`）对所有人 403 `COMMENT_NOT_ALLOWED`；身份锁冲突 409 `CAN_IDENTITY_LOCKED`。
+- 错误口径：非法 / 越界参数 400 `INVALID_PARAM`；不存在的海 404；罐头不可见统一 404 `CAN_NOT_FOUND`；
+  禁言 403（账号已被禁言）、封禁 403 `ACCOUNT_BANNED`；发布 / 评论 / 共鸣限流 429。
+- 游标：`base64url(JSON{t, id, s?})`，`t` 为游标行 `created_at`（解码后统一换算 UTC 微秒传 SQL）、
+  `s` 为可选查询域绑定。两种合约：Can 列表 / 评论严格域绑定（海列表绑海 ID、评论绑 `can:{canId}`，
+  缺域 / 跨域复用一律 400）；Safety `/blocks` 维持既有 t/id 游标合约（历史游标兼容，不引入域绑定）。
+  形状 / 真实日历日期（2 月 31 日这类被 PHP 归一化的假日期） / ISO 偏移合法性
+  （|偏移| ≤ 14:00，PHP 接受 ±23:59 而 PG 拒绝） / 换算后 UTC 年份 ≥ 1
+  （PHP 接受 year 0 而 PG 报 out of range；0001-01-01 带正偏移逆推也会落回 UTC 年 0）校验，错误输入一律 400。
+
+## 5. Safety 联动（CAN / COMMENT 载体）
+
+- `TargetRegistry` 的 CAN / COMMENT 解析器与处置器在组合根 `config/container.php` 注册；
+  解析器经闭包惰性取 `CanService` / `SafetyFacadeInterface`，装配期不实例化，避免 Safety ↔ Can 构造环。
+- 解析复用 `resolveVisibleCan()` 与评论可见性口径：举报 / 穿透拉黑不可见目标（PRIVATE、已删除、折叠、
+  拉黑作者）统一 404，与详情 / 列表完全同口径；`display_label` 固定「一条罐头」/「一条评论」（脱敏）。
+- 处置器在原举报事务内以带前置条件的原子更新执行状态迁移：CAN `PUBLIC → SHADOW_HIDDEN`、
+  COMMENT `NORMAL → FOLDED`（先锁父罐再动评论，折叠时同事务原子递减 `reply_count`）；
+  目标状态不符时返回 null，举报保留有效状态等待人工复核。
+- `CONVERSATION` 载体仍由 Chat 里程碑注册（当前按「目标不存在」404）。
+
+## 6. 配置与限流（`config/can.php`）
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `rate_limit.can` | 10 / 60 秒 | 发布罐头，按用户计数（键 `fogport:rl:can:can:user:{userId}`） |
+| `rate_limit.comment` | 30 / 60 秒 | 发表评论，按用户计数 |
+| `rate_limit.like` | 60 / 60 秒 | 点赞 / 取消共鸣，按用户计数 |
+| `rate_limit.pick` | 30 / 60 秒 | 随机捞罐，按用户计数 |
+| `pool.candidate_batch` | 200 | 每次捞取从池中取出的最高分候选上限 |
+| `pool.keep_top` | 5000 | Crontab 每海修剪保留的最高分数量 |
+| `pool.seen_ttl_seconds` | 604800 | 已捞集合 TTL（7 天），只有实际认领新罐时续期 |
+| `pool.restore_window_minutes` | 120 | 每小时修剪后按 `updated_at` 恢复近期变更投影的窗口 |
+| `pool.rebuild_chunk` | 500 | 按海重建命令的分批大小 |
+
+`SCOPED_TOKEN_SECRET`（`.env`，≥ 32 字节）供 `HmacSigner::scopedToken()` 使用，更换会使既有单帖标识失去稳定匹配。
+
+## 6.1 随机捞罐与 Redis 候选池
+
+**键空间**：`fogport:sea:pool:{sea_id}`（ZSET，Member = can_id，Score = 动态权重）；`fogport:user:seen:{user_id}`（Set，TTL 7 天，只在实际认领新罐时续期）。
+
+**评分（反马太）**：`score = created Unix 秒 + (reply_count = 0 ? 14400 : -min(1800 × reply_count, 21600))`——零回复罐头享 4 小时红利；收到回复后每条回复衰减 30 分钟，最多衰减 6 小时，主动把曝光让给新罐头。
+
+**投影（写路径，所有者：HTTP Worker 事务 / 处置监听器）**：每海只收公开罐头。发布 / 作者删除 / 评论计数变化在 `DB::afterCommit()` 之后按 PG 当前状态重投影（公开 → ZADD 当前分，其余 → ZREM）；`safety.content_auto_moderated` 提交后监听器处理 CAN 暗隐藏（出池）与 COMMENT 折叠（重算父罐投影）。投影失败只记 warning（可观测），绝不把 PG 事务误报为失败；池内成员可能短暂滞后，由捞取时的 PG 复核兜底。
+
+**捞取（读路径，所有者：HTTP Worker）**：ZSET 头部最高 `candidate_batch`（200）条 → 乱序取样 → **PG 批量复核**（海 / 公开 / 非本人 / 双向拉黑——候选从 Redis 出，权限一律 PG）→ 单次 Lua 脚本顺序 `SADD` 首个未捞 ID 并续期 7 天（Redis 脚本原子执行：并发下同一候选最多被一个请求认领，劣质候选不会写进 seen）→ 返回罐头白名单视图。只有实际认领新项才续期 seen。
+
+**故障语义**：候选耗尽 / 全被 PG 过滤 → `200 {item: null}`（不是错误）；Redis 系统错误在捞取读路径直接向上抛，由全局异常处理器输出统一信封（500 `INTERNAL_ERROR`），不伪造空结果。
+
+**维护（所有者：Crontab 进程 / 运维命令）**：
+- Crontab 每小时 `pruneAndRestore()`：**先恢复后修剪**——先按 `updated_at` 恢复窗口（120 分钟）内变更罐头的投影（公开 → ZADD 当前分，非公开 → 清残留），再每海按分数修剪只保留最高 `keep_top`（5000）。顺序保证恢复不会把池顶回容量上限之上。故障只记异常类别（不落连接异常原文），下个周期自愈。
+- 按海分批重建入口（幂等可重跑）：`php webman can:rebuild-pool [--sea=ID] [--chunk=500]`（`chunk` 校验 1~5000、`sea` 必须存在）。流程：分批累积到独立临时键（`sea:pool:{id}:rebuild:{rand}`，写入即续 1 小时 TTL，**批间修剪**使构建期峰值受 `keep_top + 批大小` 约束）→ 临时键修剪容量上限 → **单次 Lua 原子 RENAME+PERSIST 换入**（RENAME 会把临时键 TTL 带到 live 键，不同一原子 PERSIST 则整池一小时后无故丢失；真实 Redis 断言 live TTL = -1）→ 换入后按重建起点 resync 近期变更收敛并发写 → 收敛后再修剪（恢复不突破容量上限）。空海清掉 live 不残留旧池，重建期间的并发发布同样走 resync 补回。
+- 两段式异常语义：**换入之前失败**（扫描 / 累积 / 换入本身）旧池保留原样，命令报错退出可重跑（临时键 finally 清理 + TTL 双保险）；**换入之后修复失败**（resync / 收敛后修剪，含空海 resync）池已切换，只记 warning 由每小时定时恢复收敛，不回报「旧池保留」，重建本身可重跑。重建排序为快照近似最新，最终一致由换入后的 resync 收敛。用于池键丢失 / 大面积漂移 / 首次部署的故障恢复。
+- 所有权边界：池键只由「HTTP 事务提交后投影 / 处置事件监听器 / Crontab 维护 / 重建命令」四类路径写入，其他模块只读 Safety 事件不直接触碰池键。
+
+## 7. 并发约定（行锁顺序）
+
+| 顺序 | 表 | 约定 |
+| --- | --- | --- |
+| 1 | `users` | 发言写路径先经 Identity Facade 锁用户行，校验禁言 / 封禁 / 分身归属 |
+| 2 | `personas` | 分身归属校验在用户行锁之后 |
+| 3 | `cans` | 删除 / 评论 / 共鸣写路径锁父罐行（`lockForUpdate`）复核可见性；Safety 处置事务同样先锁父罐 |
+| 4 | `can_participants` / `comments` / `can_likes` | 身份与内容写入在父罐行锁之后 |
+
+事务内禁止 Redis / HTTP I/O；跨模块联动（捞罐池投影等）一律提交后执行。
+
+## 8. 测试
+
+- 集成（真实 PostgreSQL + Redis，`IDENTITY_TEST_*` 门控）：`tests/Feature/Can/`
+  - `CanMigrationTest`：五表迁移 / 约束 / 索引 / 回滚重放（迁移不播种正式海）
+  - `CanApiTest`：真实 HTTP 覆盖海列表、发布身份规则、敏感词、内容边界、SMALLINT 越界、
+    禁言 / 封禁、限流 429、分页与游标（跨海复用 400、假日期 400）、可见性矩阵、拉黑过滤、删除幂等、UUID 归一化
+  - `CommentApiTest`：评论身份锁定 409、引用规则（同罐可见 NORMAL，否则 404）、折叠占位与 reply_to 归 null、
+    拉黑库侧过滤、计数、分页游标域绑定、限流、内容边界
+  - `LikeApiTest`：点赞 / 取消幂等与原子计数、`liked_by_me` 批查、可见性 404、限流、多进程并发重复点赞恰好计数一次
+  - `CanPoolTest`：评分公式（红利 / 衰减 / 封顶）、按 PG 状态投影（发布 / 删除 / 评论计数 / 恢复 PUBLIC）、
+    候选过滤（私有 / 本人 / 拉黑 / 漂移成员）、seen 去重与 TTL 续期、多进程并发捞取不重复投递、
+    修剪保留最高分与窗口恢复、按海重建幂等、暗隐藏经事件移出池、pick HTTP 边界（鉴权 / 严格入参 / 404 / 空池 / 限流）
+  - `CanReportTest` / `CommentReportTest`：CAN / COMMENT 载体接生产 TargetRegistry——可见性解析、固定标签、
+    拉黑 / 隐藏不可报、达阈值自动处置（暗隐藏 / 折叠 + reply_count 同步）、处置器对状态不符目标返回 null
+- 容器装配契约（`tests/Unit/ContainerTest.php`）：Can 系服务单例、控制器构造注入与每请求重建。

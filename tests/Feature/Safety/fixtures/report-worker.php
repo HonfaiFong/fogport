@@ -31,8 +31,9 @@ while (microtime(true) < $startAt) {
     usleep(1000);
 }
 
-// 进程内的 CAN 桩：只解析当前测试目标（targetId → 底层真实用户）
-$targets = [$input['target_id'] => $input['target_user_id']];
+// 进程内的 CAN 桩：只解析当前测试目标（targetId → 底层真实用户）。
+// 键按小写登记：模拟 PostgreSQL 对 UUID 不区分大小写的匹配（ReportService 已把入参归一化为小写）
+$targets = [strtolower($input['target_id']) => $input['target_user_id']];
 $registry = new TargetRegistry();
 $registry->registerResolver('CAN', new class($targets) implements TargetResolverInterface {
     public function __construct(private readonly array $targets)

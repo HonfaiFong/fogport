@@ -1,0 +1,321 @@
+<?php
+
+declare(strict_types=1);
+
+namespace app\Modules\Can\Service;
+
+use app\exception\BusinessException;
+use app\exception\ErrorCode;
+use app\Modules\Can\Model\Can;
+use app\Modules\Can\Model\Sea;
+use app\Modules\Can\Presenter\CanPresenter;
+use app\Modules\Identity\Facade\IdentityFacadeInterface;
+use app\Modules\Safety\Facade\SafetyFacadeInterface;
+use Carbon\CarbonImmutable;
+use support\Log;
+use support\Redis;
+use Throwable;
+
+
+/**
+ * 随机捞罐候选池（Redis ZSET `fogport:sea:pool:{sea_id}`）的投影、捞取与维护。
+ *
+ * 一致性边界（候选从 Redis 出、权限归 PG）：
+ * - 投影：只收公开罐头。分数 = created Unix 秒 + 零回复红利 14400，否则 -min(1800 × reply_count, 21600)。
+ *   发帖 / 删除 / 评论计数变化在 DB::afterCommit() 后按 PG 当前状态重投影；
+ *   投影失败只记日志（可观测），绝不把 PG 事务误报为失败。Redis 系统错误在捞取（读路径）直接向上抛，
+ *   由全局异常处理器输出统一信封。
+ * - 捞取：ZSET 头部最高分取 candidate_batch 条 → 乱序取样 → PG 批量复核（海 / 公开 / 非本人 / 双向拉黑）
+ *   → 单次 Lua 顺序 SADD 首个未捞 ID 到 fogport:user:seen:{user_id} 并续期 7 天；
+ *   只有实际认领新项才续期。Redis 脚本原子执行：同一候选并发下最多被一个请求认领。
+ * - 维护：Crontab 每小时修剪每海低分保留最高 keep_top，并按 updated_at 恢复近期变更；
+ *   可重跑的按海分批重建入口 rebuildSea()（命令 can:rebuild-pool）。
+ *
+ * 本服务无状态：Redis 连接按操作现取（严禁缓存进属性），容器装配 singleton。
+ * 允许继承（非 final）：仅为了故障注入测试覆写 writeTempMember 模拟重建中途失败。
+ */
+readonly class CanPool
+{
+    /** 反马太红利：零回复罐头的加分（秒） */
+    public const int FRESH_BONUS = 14400;
+
+    /** 每条回复的分数衰减（秒），封顶 6 小时 */
+    public const int REPLY_DECAY = 1800;
+
+    public const int REPLY_DECAY_CAP = 21600;
+
+    public function __construct(
+        private IdentityFacadeInterface $identity,
+        private SafetyFacadeInterface $safety,
+        private int $candidateBatch,
+        private int $seenTtlSeconds,
+        private int $keepTop,
+        private int $restoreWindowMinutes,
+    ) {
+    }
+
+    /** 捞罐池键（fogport: 前缀由连接配置补齐） */
+    public static function poolKey(int $seaId): string
+    {
+        return "sea:pool:$seaId";
+    }
+
+    /** 已捞集合键 */
+    public static function seenKey(string $userId): string
+    {
+        return "user:seen:$userId";
+    }
+
+    /** 池内权重：created Unix 秒 + 零回复红利 14400，否则减去 min(1800 × reply_count, 21600) */
+    public static function score(Can $can): float
+    {
+        $created = (float) $can->created_at?->timestamp;
+
+        return $can->reply_count === 0
+            ? $created + self::FRESH_BONUS
+            : $created - (float) min(self::REPLY_DECAY * $can->reply_count, self::REPLY_DECAY_CAP);
+    }
+
+    /**
+     * 按罐头 ID 从 PG 重读当前状态并投影（afterCommit 后调用，PG 是唯一权威）：
+     * 公开 → ZADD 当前分数；其他状态 → ZREM。
+     * 任何 Redis 故障只记 warning，不向上传播（PG 主流程已完成）。
+     */
+    public function projectById(string $canId): void
+    {
+        try {
+            $can = Can::query()->whereKey($canId)->first();
+            if ($can === null) {
+                return;
+            }
+            self::project($can);
+        } catch (Throwable $e) {
+            $this->logProjectionFailure($canId, $e);
+        }
+    }
+
+    /** 投影一个已加载的罐头（公开入池，其余移除）；异常向上传播给调用方的统一兜底 */
+    public static function project(Can $can): void
+    {
+        $redis = Redis::connection();
+        $key = self::poolKey($can->sea_id);
+        if ($can->visibility !== Can::VISIBILITY_PUBLIC) {
+            $redis->command('zRem', [$key, $can->id]);
+
+            return;
+        }
+        $redis->command('zAdd', [$key, self::score($can), $can->id]);
+    }
+
+    /**
+     * 随机捞罐：返回一罐公开、非本人、未拉黑、未捞过的罐头视图；候选耗尽返回 null。
+     *
+     * @return array|null CanPresenter 白名单视图
+     * @throws BusinessException 海不存在 404；Redis 系统错误向上抛（全局异常处理器统一信封）
+     */
+    public function pick(string $viewerId, int $seaId): ?array
+    {
+        if (!Sea::query()->whereKey($seaId)->exists()) {
+            throw new BusinessException(ErrorCode::NOT_FOUND, '情绪海不存在', 404);
+        }
+
+        $redis = Redis::connection();
+        // 最高分头部候选 → 乱序取样：反马太池只决定候选范围，最终命中靠随机
+        $ids = $redis->command('zRevRange', [self::poolKey($seaId), 0, $this->candidateBatch - 1]);
+        $ids = is_array($ids) ? array_values($ids) : [];
+        shuffle($ids);
+        if ($ids === []) {
+            return null;
+        }
+
+        // PG 批量复核：候选从 Redis 出，权限一律 PG（海 / 公开 / 非本人 / 双向拉黑）
+        $blockedPeers = $this->safety->getMutuallyBlockedUserIds($viewerId);
+        $query = Can::query()->inSea($seaId)
+            ->whereIn('id', array_map('strval', $ids))
+            ->where('visibility', Can::VISIBILITY_PUBLIC)
+            ->where('author_user_id', '!=', $viewerId);
+        if ($blockedPeers !== []) {
+            $query->whereNotIn('author_user_id', $blockedPeers);
+        }
+        $allowed = $query->get(['id'])->keyBy('id');
+
+        $candidates = array_values(array_filter(
+            $ids,
+            static fn (string $id): bool => $allowed->has($id),
+        ));
+        if ($candidates === []) {
+            return null;
+        }
+
+        // 单次 Lua 顺序 SADD 首个未捞 ID：Redis 脚本原子执行，并发下同一候选最多被一个请求认领；
+        // 只有实际认领新项才续期 seen Set
+        $claimed = $redis->command('eval', [
+            "local ttl = tonumber(table.remove(ARGV, 1))\n"
+            . "for _, id in ipairs(ARGV) do\n"
+            . "  if redis.call('SADD', KEYS[1], id) == 1 then\n"
+            . "    redis.call('EXPIRE', KEYS[1], ttl)\n"
+            . "    return id\n"
+            . "  end\n"
+            . "end\n"
+            . "return false",
+            [self::seenKey($viewerId), $this->seenTtlSeconds, ...$candidates],
+            1,
+        ]);
+        if ($claimed === false || $claimed === null) {
+            return null;
+        }
+
+        $can = Can::query()->whereKey((string) $claimed)->first();
+        if ($can === null || $can->visibility !== Can::VISIBILITY_PUBLIC) {
+            // 候选过期（Redis 投影滞后）：按耗尽处理，下一捞由 afterCommit 投影修正
+            return null;
+        }
+
+        return CanPresenter::renderMany([$can], $this->identity, $viewerId)[0];
+    }
+
+    /**
+     * Crontab 小时维护：先按 updated_at 恢复近期变更投影（公开 → ZADD 当前分，非公开 → ZREM 清残留），
+     * 再每海修剪低分保留最高 keep_top——顺序必须是「恢复后修剪」，否则恢复会把池顶回容量上限之上。
+     * 任何失败只记日志（异常类别，不落连接异常原文；下个周期自愈），不向上传播打断 Crontab 进程。
+     *
+     * @return int 本次恢复投影的罐头数
+     */
+    public function pruneAndRestore(): int
+    {
+        $restored = 0;
+        try {
+            $redis = Redis::connection();
+            $since = CarbonImmutable::now('UTC')->subMinutes($this->restoreWindowMinutes);
+            $seaIds = Sea::query()->orderBy('id')->pluck('id');
+
+            foreach ($seaIds as $seaId) {
+                $restored += $this->resyncRecent((int) $seaId, $since);
+            }
+
+            // 恢复之后统一修剪：按分数升序移除头部，保留最高 keep_top 条
+            foreach ($seaIds as $seaId) {
+                $redis->command('zRemRangeByRank', [self::poolKey((int) $seaId), 0, -($this->keepTop + 1)]);
+            }
+        } catch (Throwable $e) {
+            Log::warning('can pool prune/restore failed', ['exception' => $e::class]);
+        }
+
+        return $restored;
+    }
+
+    /**
+     * 可重跑的按海分批重建（幂等）：分批累积到独立临时键（批间修剪，构建期即受容量约束，
+     * 不全量历史驻留）→ 临时键修剪容量上限 → **单次 Lua 原子 RENAME+PERSIST 换入** live 键
+     * → 空海同样按重建起点 resync 收敛 → 换入后 resync 近期变更收敛并发写 → 收敛后再修剪。
+     *
+     * 异常语义（两段式，CLI / PHPDoc 一致）：
+     * - **换入之前失败**（扫描、临时键写入、修剪、换入本身）：live 键全程未被触碰，旧池保留原样，
+     *   异常向上抛（CLI 报「旧池保留，可重跑」）；临时键由 finally 清理 + 1 小时 TTL 双保险。
+     * - **换入之后修复失败**（resync / 收敛后修剪）：池已切换为新池，异常只记 warning
+     *   （不回报「旧池保留」），由每小时定时恢复（pruneAndRestore）收敛，且重建本身可重跑。
+     *
+     * TTL 语义：Redis RENAME 会把临时键的 1 小时 TTL 带到 live 键——换入必须与 PERSIST 同一 Lua
+     * 原子完成，否则整池一小时后无故丢失。空海清掉 live 不残留旧池，重建期间的并发发布由 resync 补回。
+     * 排序为重建时刻快照（近似最新），最终一致由换入后 resync 收敛。
+     * 供 `php webman can:rebuild-pool` 与故障恢复使用。
+     *
+     * @param int $chunk 每批罐头数（1~5000）
+     * @return int 累积进临时键的公开罐头数（换入后受 keep_top 容量约束，池内可能更少）
+     */
+    public function rebuildSea(int $seaId, int $chunk = 500): int
+    {
+        $chunk = max(1, min($chunk, 5000));
+        $redis = Redis::connection();
+        $live = self::poolKey($seaId);
+        $startedAt = CarbonImmutable::now('UTC');
+        $temp = $live . ':rebuild:' . bin2hex(random_bytes(6));
+        $count = 0;
+
+        try {
+            Can::query()->inSea($seaId)->where('visibility', Can::VISIBILITY_PUBLIC)
+                ->orderBy('id')->chunkById($chunk, function ($cans) use ($redis, $temp, &$count): void {
+                    foreach ($cans as $can) {
+                        $this->writeTempMember($temp, $can);
+                        $count++;
+                    }
+                    // 构建期按批修剪：临时池不全量历史驻留，峰值受 keep_top + 批大小约束
+                    $redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]);
+                });
+
+            if ($count === 0) {
+                // 空海：清掉 live 不残留旧池；重建期间的并发发布同样按窗口 resync 补回。
+                // del 已发生，resync 失败属于「换入后修复失败」语义：只记 warning（定时恢复收敛），不向上抛
+                $redis->command('del', [$live]);
+                try {
+                    $this->resyncRecent($seaId, $startedAt);
+                } catch (Throwable $e) {
+                    Log::warning('can pool rebuild resync failed', ['sea_id' => $seaId, 'exception' => $e::class]);
+                }
+
+                return 0;
+            }
+
+            // 临时键容量上限（批间已增量修剪，这里兜底收尾）
+            $redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]);
+            // 原子换入 + PERSIST：RENAME 会把临时键的 1 小时 TTL 带到 live 键，
+            // 不在同一 Lua 里 PERSIST 则整池一小时后无故丢失（事务级两步不可接受，须原子）
+            $redis->command('eval', [
+                "redis.call('RENAME', KEYS[1], KEYS[2])\nredis.call('PERSIST', KEYS[2])\nreturn 1",
+                [$temp, $live],
+                2,
+            ]);
+        } finally {
+            // 换入前失败 / 中断路径清理临时键（成功时 rename 已移走临时键，del 为无害空操作）
+            try {
+                $redis->command('del', [$temp]);
+            } catch (Throwable) {
+                // 临时键另有 1 小时 TTL 兜底
+            }
+        }
+
+        // ---- 换入已完成：以下为「换入后修复段」，失败只记 warning（已切换，可重跑 / 定时恢复收敛） ----
+        try {
+            $this->resyncRecent($seaId, $startedAt);
+            // resync 可能再超 cap：收敛后再次修剪（与 pruneAndRestore 的「恢复后修剪」同序）
+            $redis->command('zRemRangeByRank', [$live, 0, -($this->keepTop + 1)]);
+        } catch (Throwable $e) {
+            Log::warning('can pool rebuild resync failed', ['sea_id' => $seaId, 'exception' => $e::class]);
+        }
+
+        return $count;
+    }
+
+    /** 临时键写入（protected 供故障注入测试覆写）：写入即续 TTL，异常中断的临时键 1 小时内自动消亡 */
+    protected function writeTempMember(string $temp, Can $can): void
+    {
+        $redis = Redis::connection();
+        $redis->command('zAdd', [$temp, self::score($can), $can->id]);
+        $redis->command('expire', [$temp, 3600]);
+    }
+
+    /** 按窗口 resync 单海近期变更投影（公开 → ZADD 当前分，非公开 → ZREM 清残留），返回投影条数（protected 供空海收敛测试覆写） */
+    protected function resyncRecent(int $seaId, CarbonImmutable $since): int
+    {
+        $restored = 0;
+        Can::query()->inSea($seaId)->where('updated_at', '>=', $since->format('Y-m-d H:i:sP'))
+            ->orderBy('id')->chunkById(500, function ($cans) use (&$restored): void {
+                foreach ($cans as $can) {
+                    self::project($can);
+                    $restored++;
+                }
+            });
+
+        return $restored;
+    }
+
+    private function logProjectionFailure(string $canId, Throwable $e): void
+    {
+        try {
+            // 只记异常类别与目标 ID：不落连接异常原文（可能含 DSN / 主机等敏感环境信息）
+            Log::warning('can pool projection failed', ['can_id' => $canId, 'exception' => $e::class]);
+        } catch (Throwable) {
+            error_log('can pool projection failed');
+        }
+    }
+}

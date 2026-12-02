@@ -1,18 +1,15 @@
 <?php
 
 /**
- * Safety 模块配置：设备指纹封禁、双向拉黑缓存、众包举报阈值、敏感词与限流。
+ * Safety 模块配置：设备指纹封禁、众包举报阈值、敏感词与限流。
  *
- * 只有设备指纹密钥走 .env（部署环境差异）；缓存 TTL、举报阈值、限流阈值与敏感词
+ * 只有设备指纹密钥走 .env（部署环境差异）；举报阈值、限流阈值与敏感词
  * 都是产品决策，调整直接改这里。详见 docs/specs/03-safety.md。
  */
 
 return [
     // 设备指纹专用 HMAC 密钥，至少 32 字节。必须长期稳定保存；更换会使旧哈希失去匹配能力。
     'fingerprint_secret' => env('SAFETY_FINGERPRINT_SECRET', ''),
-
-    // 双向拉黑关系缓存 fogport:block:rel:{user_id} 的 TTL，秒
-    'block_cache_ttl' => 3600,
 
     // 同一目标的有效举报（status=1）权重累计达到该值时，在同一事务内触发自动处置
     'auto_moderation_threshold' => 100,

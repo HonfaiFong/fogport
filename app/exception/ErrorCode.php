@@ -47,6 +47,10 @@ final class ErrorCode
     public const int COMMENT_NOT_ALLOWED = 40003;
     public const int MEDIA_TYPE_INVALID = 40004;
     public const int MEDIA_SIZE_EXCEEDED = 40005;
+    /** 同罐已有发言身份，再次发言的模式 / 分身与首条不一致（409） */
+    public const int CAN_IDENTITY_LOCKED = 40006;
+    /** 引用目标（同罐评论）不存在或对当前用户不可见（404） */
+    public const int COMMENT_NOT_FOUND = 40007;
 
     // ===== Chat 5xxxx =====
     public const int CONVERSATION_NOT_FOUND = 50001;

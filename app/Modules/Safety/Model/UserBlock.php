@@ -49,11 +49,20 @@ final class UserBlock extends Model
         return $query->where('blocker_user_id', $userId);
     }
 
-    /** 与指定用户存在任意方向拉黑关系（查「谁拉黑了我」与缓存回源共用）。OR 必须包在闭包里，防止未来链式 where 被优先级拆散 */
+    /** 与指定用户存在任意方向拉黑关系（查「谁拉黑了我」与批量过滤共用）。OR 必须包在闭包里，防止未来链式 where 被优先级拆散 */
     public function scopeInvolving(Builder $query, string $userId): Builder
     {
         return $query->where(static fn (Builder $q): Builder => $q
             ->where('blocker_user_id', $userId)
             ->orWhere('blocked_user_id', $userId));
+    }
+
+    /** 两个用户之间的双向关系判定：a→b 命中复合主键，b→a 命中反向联合索引，单目标 exists 一次查询 */
+    public function scopeBetween(Builder $query, string $userA, string $userB): Builder
+    {
+        return $query->where(static fn (Builder $q): Builder => $q
+            ->where(['blocker_user_id' => $userA, 'blocked_user_id' => $userB])
+            ->orWhere(static fn (Builder $inner): Builder => $inner
+                ->where(['blocker_user_id' => $userB, 'blocked_user_id' => $userA])));
     }
 }

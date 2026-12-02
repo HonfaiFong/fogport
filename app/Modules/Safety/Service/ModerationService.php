@@ -10,6 +10,7 @@ use app\Modules\Safety\Model\Report;
 use app\support\DbLock;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
+use Ramsey\Uuid\Uuid;
 use Webman\Event\Event;
 
 /**
@@ -34,9 +35,12 @@ final readonly class ModerationService
     {
         $targetType = $data['target_type'] ?? null;
         $targetId = $data['target_id'] ?? null;
-        if (!is_string($targetType) || !is_string($targetId) || $targetId === '') {
+        // 队列入参自行验证载体 UUID（非法消息静默丢弃）并归一化为小写：
+        // 与 HTTP 提交端共用同一载体级咨询锁键（hashtextextended 按字节比较），串行不分裂
+        if (!is_string($targetType) || !is_string($targetId) || strlen($targetId) !== 36 || !Uuid::isValid($targetId)) {
             return;
         }
+        $targetId = strtolower($targetId);
 
         $handler = $this->registry->handler($targetType);
         if ($handler === null || !$handler->supportsAutoModeration()) {

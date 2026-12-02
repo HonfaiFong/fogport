@@ -6,7 +6,6 @@ namespace tests\Feature\Safety;
 
 use Illuminate\Support\Facades\DB;
 use tests\Support\HttpKernel;
-use tests\Support\IdentityTestApp;
 
 /**
  * 公开真身主页 GET /v1/users/{userId}（真实路由）：
@@ -59,8 +58,8 @@ final class PublicProfileTest extends SafetyTestCase
         }
     }
 
-    /** 大写 UUID 访问：PG 比较不区分大小写，但拉黑判定与缓存键必须走小写归一化 */
-    public function testUppercaseUuidStillHiddenByBlockAndDoesNotSplitCacheKeys(): void
+    /** 大写 UUID 访问：PG 比较不区分大小写，但拉黑判定入参必须走小写归一化，语义与全小写等价 */
+    public function testUppercaseUuidStillHiddenByBlock(): void
     {
         $kernel = HttpKernel::boot();
         $alice = $this->registerVia('wechat', 'upper-alice');
@@ -68,9 +67,6 @@ final class PublicProfileTest extends SafetyTestCase
         $aliceId = $alice['user']['id'];
         $bobId = $bob['user']['id'];
 
-        // 清掉同库其他用例残留的缓存键，保证「全小写键」断言只看到本用例写入的键
-        $stale = IdentityTestApp::redis()->command('keys', ['block:rel:*']);
-        $this->flushRedisKeys(is_array($stale) ? $stale : []);
         $this->blocks->blockUsersInternal($aliceId, $bobId, 'CAN', '一条罐头');
 
         // 大写访问同样触发双向拉黑 404；看自己（大写）仍 200
@@ -81,13 +77,6 @@ final class PublicProfileTest extends SafetyTestCase
         }
         $self = $kernel->request('GET', '/v1/users/' . strtoupper($aliceId), ['token' => $alice['access_token']]);
         $this->assertSame(200, $self->status(), '大写形式看自己放行');
-
-        // 大写访问只读小写缓存键：Redis 中不存在任何含大写的 block:rel 键
-        $keys = IdentityTestApp::redis()->command('keys', ['block:rel:*']);
-        $this->assertNotEmpty($keys);
-        foreach ($keys as $key) {
-            $this->assertSame(strtolower($key), $key, "缓存键被大写访问分裂：$key");
-        }
     }
 
     public function testBannedOrDeletedAccountsAndInvalidUuidsAreUniformNotFound(): void

@@ -96,6 +96,11 @@ final class SafetyHttpBoundaryTest extends SafetyTestCase
         $this->assertSame(['id', 'source_type', 'display_label', 'created_at'], array_keys($created->json()['data']));
         $this->assertStringNotContainsString($target, $created->rawBody(), '响应不得暴露对方 user_id');
 
+        // 大写 target_id 与小写等价：HTTP 入口归一化后命中同一拉黑关系，按重复 409 处理
+        $upper = $post(['json' => ['target_type' => 'CAN', 'target_id' => strtoupper($canId)]]);
+        $this->assertSame(409, $upper->status(), '大写形式必须归一化为同一目标');
+        $this->assertSame(ErrorCode::ALREADY_BLOCKED, $upper->json()['code']);
+
         // 列表与解除
         $list = $kernel->request('GET', '/v1/blocks', ['token' => $token]);
         $this->assertSame(200, $list->status());
@@ -135,7 +140,13 @@ final class SafetyHttpBoundaryTest extends SafetyTestCase
         $data = $created->json()['data'];
         $this->assertSame(['id', 'target_type', 'target_id', 'status'], array_keys($data));
         $this->assertSame(1, $data['status']);
+        $this->assertSame($canId, $data['target_id']);
         $this->assertArrayNotHasKey('weight', $data, '响应不暴露累计权重');
+
+        // 大写 target_id：HTTP 入口归一化为小写，重复举报按同一目标 409
+        $uppercase = $kernel->request('POST', '/v1/reports', ['token' => $token, 'remoteIp' => $this->nextIp(), 'json' => ['target_type' => 'CAN', 'target_id' => strtoupper($canId), 'reason' => 'YP']]);
+        $this->assertSame(409, $uppercase->status());
+        $this->assertSame(ErrorCode::REPORT_DUPLICATED, $uppercase->json()['code']);
 
         $duplicate = $kernel->request('POST', '/v1/reports', ['token' => $token, 'remoteIp' => $this->nextIp(), 'json' => ['target_type' => 'CAN', 'target_id' => $canId, 'reason' => 'AD']]);
         $this->assertSame(409, $duplicate->status());

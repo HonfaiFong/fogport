@@ -45,7 +45,7 @@
 1. **HTTP Worker**：处理全部 REST API、本地 PG 事务、签发 RustFS 预签名链接与私有频道订阅签名。
 2. **WebSocket Worker**：由 `webman/push` 单机进程校验订阅签名、维护在线连接，并通过回环 HTTP API 提供频道状态查询与事件发布。[实时通信规范](docs/specs/02-realtime.md)
 3. **队列消费进程池**（双池隔离，详见 2.4）：`consumer_fast` 消费 `push-high` 做离线 Push；`consumer_slow` 消费 `moderation-normal` / `cleanup-low` 做三方内容机审与废弃媒体清理。
-4. **Crontab 定时进程**：定期清理失效会话，预留捞罐池修剪和闪聊超时清理。
+4. **Crontab 定时进程**：定期清理失效会话；每小时修剪捞罐池（每海保留最高 5000 分）并恢复近期变更投影；闪聊超时清理待 Chat 里程碑。
 5. **Monitor 文件监控进程**：开发期检测代码变更并热重载，生产环境不启用文件监控。
 
 ### 2.3 统一 Event 事件循环
@@ -260,10 +260,10 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | **Identity** | `user_refresh_tokens` | 站内会话与 Refresh Token 轮换、吊销 |
 | **Identity** | `user_push_devices` | 用户与推送设备的关联 |
 | **Can** | `seas` | `id (SMALLINT)`, `slug (UNIQUE)`, `name`, `warning_banner`, `allow_real_only`, `sort_order` |
-| **Can** | `cans` | `id`, `sea_id`, `author_user_id`, `identity_mode`, `persona_id`, `content`, `media_items (JSONB)`, `visibility (PUBLIC/PRIVATE/SHADOW_HIDDEN/DELETED)`, `allow_comment`, `show_guardian`, `like_count`, `reply_count`, `created_at` |
-| **Can** | `can_participants` | `PK(can_id, user_id)`, `scoped_token (CHAR 16)`, `identity_mode`, `persona_id`, `is_op` |
-| **Can** | `comments` | `id`, `can_id`, `author_user_id`, `reply_to_id`, `identity_mode`, `scoped_token`, `persona_id`, `content`, `status (1正常/2折叠/3删除)`, `created_at` |
-| **Can** | `can_likes` | `PK(can_id, user_id)`, `created_at` |
+| **Can** | `cans` | `id`, `sea_id`, `author_user_id`（跨模块逻辑标识，身份唯一来源见 can_participants）, `content`, `visibility (PUBLIC/PRIVATE/SHADOW_HIDDEN/DELETED)`, `allow_comment`, `show_guardian`, `reply_count`, `like_count`, `created_at`, `updated_at`；媒体直传接入时再迁移 `media_items` |
+| **Can** | `can_participants` | `PK(can_id, user_id)`, `scoped_token (CHAR 16)`, `identity_mode`, `persona_id`；楼主由 `cans.author_user_id` 匹配推导，不落冗余标记 |
+| **Can** | `comments` | `id`, `can_id`, `author_user_id`（复合外键 → can_participants，身份与帖同源）, `reply_to_id`（同罐自引用外键）, `content`, `status (1正常/2折叠/3删除)`, `created_at` |
+| **Can** | `can_likes` | `PK(can_id, user_id)`, `created_at`；`can_id` 同模块外键指向 `cans` |
 | **Chat** | `conversations` | `id`, `source_type (CAN/COMMENT/FLASH_MATCH/PROFILE)`, `source_id`, `pair_key (UNIQUE)`, `last_seq (BIGINT)`, `last_msg_preview`, `last_msg_at`, `status (ACTIVE/CLOSED_BY_BLOCK)` |
 | **Chat** | `conversation_members` | `PK(conversation_id, user_id)`, `initial_mode`, `persona_id`, `identity_revealed (bool)`, `revealed_at`, `last_read_seq (BIGINT)` |
 | **Chat** | `messages` | `id`, `conversation_id`, `seq (BIGINT)`, `sender_user_id`, `msg_type (TEXT/IMAGE/VOICE/SYSTEM_REVEAL)`, `body (JSONB)`, `client_msg_id`, `created_at`；`UNIQUE(conversation_id, seq)`，`UNIQUE(conversation_id, sender_user_id, client_msg_id)` |
@@ -283,10 +283,9 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | `fogport:auth:ticket:{kind}:{nonce}` | String (JSON) | [Identity 票据](docs/specs/01-identity.md#4-一次性票据redis) | 第三方登录、注册、重新验证与注销的一次性票据 |
 | `fogport:rl:{scene}:{key}` | String / ZSET | 按窗口 | 第三方登录、发帖、举报、闪聊分级限流 |
 | `fogport:cron:lock:prune_sessions` | String | 10 min | 会话清理任务互斥 |
-| `fogport:sea:pool:{sea_id}` | ZSET | 定时修剪 | 情绪之海捞罐头权重池（Member=`can_id`，Score=动态权重） |
-| `fogport:user:seen:{user_id}` | Set | 7 days | 记录用户最近已捞过的 `can_id`，用于去重 |
+| `fogport:sea:pool:{sea_id}` | ZSET | 定时修剪 | 情绪之海捞罐池（Member=`can_id`，Score=`created Unix 秒 + 零回复红利 14400` 或 `-min(1800×reply_count, 21600)`，只收公开罐头） |
+| `fogport:user:seen:{user_id}` | Set | 7 days | 记录用户已捞过的 `can_id` 去重；只有实际认领新罐时续期 |
 | `fogport:flash:queue:{tag}` | ZSET | 实时清理 | 闪聊即时匹配等待池（Member=`user_id:persona_id`，Score=入队时间戳） |
-| `fogport:block:rel:{user_id}` | Set | 1 hour | 双向关联黑名单缓存（拉黑/取消拉黑时主动失效） |
 
 ---
 

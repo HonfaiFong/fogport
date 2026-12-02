@@ -6,5 +6,6 @@
 - [01-identity.md](01-identity.md) · 第三方登录、会话、绑定与注销、封禁标记、分身、设备与部署。
 - [02-realtime.md](02-realtime.md) · WebSocket 认证、心跳、跨 Worker 定向路由、会话撤销及容量验收。
 - [03-safety.md](03-safety.md) · 穿透拉黑、举报众包自动处置、敏感词初筛、设备指纹封禁与异步机审入口。
+- [04-can.md](04-can.md) · 情绪之海、文字罐头与帖内匿名身份（评论 / 共鸣、捞罐池待后续里程碑）。
 
-Can、Chat、Notification 和 Admin 的规划见总纲，详细规范待补。
+Chat、Notification 和 Admin 的规划见总纲，详细规范待补。

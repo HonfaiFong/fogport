@@ -12,8 +12,8 @@ use Throwable;
 /**
  * 账号注销后清理双向拉黑关系（监听 identity.user_deleted，提交后发布）。
  *
- * 监听器实例在进程内复用，严禁把带连接的服务缓存进属性：
- * 每次事件现场经容器解析（BlockService 是请求级 bind，按次取连接）。
+ * 监听器实例在进程内复用，严禁把请求态缓存进属性：
+ * 每次事件现场经容器解析 BlockService（无状态单例）。
  * 清理失败只记 warning，不影响注销事务结果（事件在提交后执行）。
  */
 final class CleanupBlocksOnUserDeleted

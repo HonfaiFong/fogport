@@ -43,6 +43,33 @@ final class IdentityFacadeTest extends IdentityTestCase
         );
     }
 
+    /** 旧公开契约兼容：assertAuthorAllowed 不拒绝禁言用户；禁言只拦截写路径口径（ForWrite / assertCanSpeak） */
+    public function testMuteContractIsWritePathOnly(): void
+    {
+        $userId = $this->registerVia()['user']['id'];
+        $personaId = $this->personas->create($userId, '无名氏', null, null)['id'];
+        DB::table('users')->where('id', $userId)->update(['status' => 2]);
+
+        // 旧契约：禁言用户仍通过 assertAuthorAllowed（存在 + 未封禁 + 分身归属）
+        $this->facade->assertAuthorAllowed($userId, 'REAL', null);
+        $this->facade->assertAuthorAllowed($userId, 'PERSONA', $personaId);
+
+        // 写路径口径：禁言被拒（FORBIDDEN 账号已被禁言）
+        $this->assertBusinessError(
+            fn () => $this->facade->assertCanSpeak($userId),
+            ErrorCode::FORBIDDEN, 403,
+        );
+        $this->assertBusinessError(
+            fn () => $this->facade->assertAuthorAllowedForWrite($userId, 'REAL', null),
+            ErrorCode::FORBIDDEN, 403,
+        );
+
+        // 解除禁言后写路径恢复
+        DB::table('users')->where('id', $userId)->update(['status' => 1]);
+        $this->facade->assertCanSpeak($userId);
+        $this->facade->assertAuthorAllowedForWrite($userId, 'PERSONA', $personaId);
+    }
+
     public function testBatchPreservesKeysAndQueriesEachRequestedTableOnce(): void
     {
         $userId = $this->registerVia()['user']['id'];

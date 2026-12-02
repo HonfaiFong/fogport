@@ -48,6 +48,9 @@ final readonly class ReportService
         if (!in_array($reason, self::REASONS, true)) {
             throw new BusinessException(ErrorCode::INVALID_PARAM, '举报原因无效', 400);
         }
+        // 目标 UUID 一律小写归一化：解析、载体级咨询锁、落库与提交后事件全程同一小写串，
+        // 大小写混用不会分裂 DbLock 锁键（hashtextextended 按字节比较，大小写敏感）
+        $targetId = strtolower($targetId);
         // 反查目标（未注册 / 不存在 404）；禁自举报
         $resolved = $this->registry->resolve($targetType, $targetId, $reporterId);
         if ($resolved->targetUserId === $reporterId) {

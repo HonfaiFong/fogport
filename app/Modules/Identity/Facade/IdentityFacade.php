@@ -30,9 +30,33 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
 
     public function assertAuthorAllowed(string $userId, string $mode, ?string $personaId): void
     {
+        // 旧公开契约（01-identity）：存在 + 未封禁 + 分身归属；禁言不禁阅读资格与既有用法，
+        // 禁言的写路径拦截由 assertAuthorAllowedForWrite / assertCanSpeak 负责
         $user = User::query()->find($userId) ?? self::userNotFound();
         $user->assertNotBanned();
+        self::assertModeAndPersona($userId, $mode, $personaId);
+    }
 
+    public function assertAuthorAllowedForWrite(string $userId, string $mode, ?string $personaId): void
+    {
+        // 发言类写路径的统一前置：先锁用户行（行锁顺序 users → personas），复核封禁 + 禁言 + 分身归属
+        $user = User::query()->whereKey($userId)->lockForUpdate()->first() ?? self::userNotFound();
+        self::assertSpeakingUser($user);
+        self::assertModeAndPersona($userId, $mode, $personaId);
+    }
+
+    /** 账号资格：封禁与禁言都不能发言（写路径口径，复用同一规则避免双份实现漂移） */
+    private static function assertSpeakingUser(User $user): void
+    {
+        $user->assertNotBanned();
+        if ($user->status === User::STATUS_MUTED) {
+            throw new BusinessException(ErrorCode::FORBIDDEN, '账号已被禁言', 403);
+        }
+    }
+
+    /** 身份模式与分身归属（REAL 直接放行；PERSONA 必须是本人有效分身） */
+    private function assertModeAndPersona(string $userId, string $mode, ?string $personaId): void
+    {
         if ($mode === 'REAL') {
             return;
         }
@@ -83,10 +107,7 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
     public function assertCanSpeak(string $userId): void
     {
         $user = User::query()->find($userId) ?? self::userNotFound();
-        $user->assertNotBanned();
-        if ($user->status === User::STATUS_MUTED) {
-            throw new BusinessException(ErrorCode::FORBIDDEN, '账号已被禁言', 403);
-        }
+        self::assertSpeakingUser($user);
     }
 
     public function isUserActive(string $userId): bool

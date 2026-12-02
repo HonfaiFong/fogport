@@ -11,7 +11,7 @@ use Carbon\CarbonImmutable;
 
 /**
  * SafetyFacade：组装拉黑、敏感词初筛与设备指纹封禁的对外门面。
- * 依赖 BlockService（Redis 连接），容器装配必须用 bind。
+ * 依赖的全是容器单例，自身无状态，容器装配 singleton。
  */
 final readonly class SafetyFacade implements SafetyFacadeInterface
 {

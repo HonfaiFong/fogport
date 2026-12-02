@@ -27,8 +27,8 @@ use PDO;
  */
 final class IdentityTestApp
 {
-    /** 当前最新迁移版本（CreateBannedFingerprints） */
-    public const int MIGRATION_HEAD = 20261203030000;
+    /** 当前最新迁移版本（CreateCanLikes） */
+    public const int MIGRATION_HEAD = 20261205020000;
 
     /** 解除手机号登录之前的最后一个版本 */
     public const int MIGRATION_LEGACY_HEAD = 20261121010300;
@@ -89,6 +89,7 @@ final class IdentityTestApp
             'default_nickname' => '雾港用户',
             'ticket_ttl' => 300,
             'ban_marker_secret' => HttpKernel::BAN_MARKER_SECRET,
+            'scoped_token_secret' => HttpKernel::SCOPED_TOKEN_SECRET,
             'persona_max_count' => 5,
             // allow_reauth 已从配置移除；AuthService 读取不到时按开放处理，需要收紧的用例自行注入
             'social' => ['providers' => ['wechat' => [], 'qq' => []]],

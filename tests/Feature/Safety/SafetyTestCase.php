@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace tests\Feature\Safety;
 
 use app\Modules\Safety\Model\Report;
-use app\Modules\Safety\Service\BlockCache;
 use app\Modules\Safety\Service\BlockService;
 use app\Modules\Safety\Service\DeviceFingerprintService;
 use app\Modules\Safety\Service\ReportService;
@@ -29,7 +28,6 @@ abstract class SafetyTestCase extends IdentityTestCase
     protected TargetRegistry $registry;
     protected BlockService $blocks;
     protected ReportService $reports;
-    protected BlockCache $cache;
     protected DeviceFingerprintService $fingerprints;
 
     protected StubTargetResolver $canResolver;
@@ -51,9 +49,8 @@ abstract class SafetyTestCase extends IdentityTestCase
         // 加载真实 config（含 safety）并注册生产事件监听（如 identity.user_deleted 的清理监听器）
         HttpKernel::boot();
 
-        $this->cache = new BlockCache(IdentityTestApp::redis(), (int) config('safety.block_cache_ttl'));
         $this->registry = new TargetRegistry();
-        $this->blocks = new BlockService($this->registry, $this->cache);
+        $this->blocks = new BlockService($this->registry);
         $this->reports = new ReportService($this->registry, $this->facade, (int) config('safety.auto_moderation_threshold'));
         $this->fingerprints = new DeviceFingerprintService(HttpKernel::FINGERPRINT_SECRET);
 
@@ -111,7 +108,7 @@ abstract class SafetyTestCase extends IdentityTestCase
         return $session;
     }
 
-    /** 清空 Redis 中的限流桶与拉黑缓存键 */
+    /** 清空 Redis 中的限流桶等键 */
     protected function flushRedisKeys(array $keys): void
     {
         if ($keys !== []) {

@@ -9,7 +9,6 @@ use app\exception\ErrorCode;
 use app\Modules\Identity\Service\TicketStore;
 use app\Modules\Safety\Service\BlockService;
 use app\Modules\Safety\Service\TargetRegistry;
-use app\Modules\Safety\Service\BlockCache;
 use app\support\UuidV7;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
@@ -18,7 +17,8 @@ use tests\Support\StubTargetResolver;
 
 /**
  * 穿透马甲拉黑：载体白名单、解析失败、自拉黑、重复拉黑、双向判定、
- * Redis 缓存与空集哨兵、双端失效、防越权解除、事件与注销清理。
+ * 拉黑 / 解除后双方向读取、UUID 大小写归一化、遗留 Redis 缓存干扰回归、
+ * 防越权解除、事件与注销清理。
  */
 final class BlockTest extends SafetyTestCase
 {
@@ -52,7 +52,7 @@ final class BlockTest extends SafetyTestCase
         // 没注册解析器的载体：404，与「目标不存在」不区分
         $registry = new TargetRegistry();
         $registry->registerResolver('CAN', $this->canResolver);
-        $blocks = new BlockService($registry, $this->cache);
+        $blocks = new BlockService($registry);
         $this->assertBusinessError(
             fn () => $blocks->blockByTarget($alice, 'CONVERSATION', UuidV7::generate()),
             ErrorCode::NOT_FOUND, 404,
@@ -152,31 +152,44 @@ final class BlockTest extends SafetyTestCase
         $this->assertSame([], $this->blocks->filterAllowedUserIds($alice, [$bob, $carol]));
     }
 
-    public function testEmptySetSentinelPreventsCachePenetration(): void
+    /** 拉黑与解除后立即读取：判定、关联对端与候选过滤在两个方向都与数据库一致（无缓存延迟） */
+    public function testReadsAfterBlockAndUnblockInBothDirections(): void
     {
-        $alice = $this->makeUser()['user']['id'];
-        $key = "block:rel:$alice";
-        $this->flushRedisKeys([$key]);
+        [$alice, $bob] = $this->twoUsers();
 
+        // alice 拉黑 bob：双方向立即读到关系
+        $view = $this->blocks->blockUsersInternal($alice, $bob, 'CAN', '测试载体');
+        $this->assertTrue($this->blocks->isMutuallyBlocked($alice, $bob));
+        $this->assertTrue($this->blocks->isMutuallyBlocked($bob, $alice));
+        $this->assertSame([$bob], $this->blocks->getMutuallyBlockedUserIds($alice));
+        $this->assertSame([$alice], $this->blocks->getMutuallyBlockedUserIds($bob));
+        $this->assertSame([], $this->blocks->filterAllowedUserIds($alice, [$bob]));
+        $this->assertSame([], $this->blocks->filterAllowedUserIds($bob, [$alice]));
+
+        // 反方向再拉黑一行（carol→alice 之外的独立关系）：解除按发起者记录逐条生效
+        $this->blocks->blockUsersInternal($bob, $alice, 'COMMENT', '测试载体');
+        $this->assertSame(2, self::rowCount('user_blocks'));
+        $this->assertTrue($this->blocks->isMutuallyBlocked($alice, $bob), '双向各有独立行时关系仍然成立');
+
+        // alice 解除自己发起的那条：另一方向的 bob→alice 行仍在，关系保持
+        $this->blocks->unblock($alice, $view['id']);
+        $this->assertTrue($this->blocks->isMutuallyBlocked($alice, $bob), '只解除单方向行时关系不消失');
+        $this->assertSame([$alice], $this->blocks->getMutuallyBlockedUserIds($bob));
+
+        // bob 也解除后：两个方向的读取全部恢复为空
+        $this->blocks->unblock($bob, DB::table('user_blocks')->where('blocker_user_id', $bob)->value('id'));
+        $this->assertSame(0, self::rowCount('user_blocks'));
+        $this->assertFalse($this->blocks->isMutuallyBlocked($alice, $bob));
+        $this->assertFalse($this->blocks->isMutuallyBlocked($bob, $alice));
         $this->assertSame([], $this->blocks->getMutuallyBlockedUserIds($alice));
-        // 空关系也建缓存，写入哨兵成员
-        $this->assertSame(1, (int) IdentityTestApp::redis()->command('exists', [$key]));
-        $this->assertContains(BlockCache::EMPTY_SENTINEL, IdentityTestApp::redis()->command('sMembers', [$key]));
-        // 读取过滤哨兵
-        $this->assertSame([], $this->cache->getBlockedIds($alice));
-
-        $ttl = (int) IdentityTestApp::redis()->command('ttl', [$key]);
-        $this->assertGreaterThan(0, $ttl);
-        $this->assertLessThanOrEqual((int) config('safety.block_cache_ttl'), $ttl);
+        $this->assertSame([], $this->blocks->getMutuallyBlockedUserIds($bob));
+        $this->assertSame([$bob], $this->blocks->filterAllowedUserIds($alice, [$bob]));
+        $this->assertSame([$alice], $this->blocks->filterAllowedUserIds($bob, [$alice]));
     }
 
-    /** 大写形式访问不得分裂缓存键或绕过判定：键、集合成员与判定全部按小写归一化 */
-    public function testUuidCaseIsNormalizedAcrossCacheKeysQueriesAndFilters(): void
+    /** 大写形式访问与全小写等价：判定、关联查询与过滤的入参输出全部按小写归一化 */
+    public function testUuidCaseIsNormalizedAcrossQueriesAndFilters(): void
     {
-        // 清掉同库其他用例残留的缓存键，保证「全小写键」断言只看到本用例写入的键
-        $stale = IdentityTestApp::redis()->command('keys', ['block:rel:*']);
-        $this->flushRedisKeys(is_array($stale) ? $stale : []);
-
         [$alice, $bob, $carol] = $this->threeUsers();
         $this->blocks->blockUsersInternal($alice, $bob, 'CAN', '测试载体');
 
@@ -184,20 +197,47 @@ final class BlockTest extends SafetyTestCase
         $this->assertTrue($this->blocks->isMutuallyBlocked(strtoupper($alice), strtoupper($bob)));
         $this->assertTrue($this->blocks->isMutuallyBlocked(strtoupper($bob), $alice));
         $this->assertFalse($this->blocks->isMutuallyBlocked(strtoupper($alice), strtoupper($carol)));
-        $this->assertSame([$bob], $this->cache->getBlockedIds(strtoupper($alice)));
+        $this->assertSame([$bob], $this->blocks->getMutuallyBlockedUserIds(strtoupper($alice)), '关联输出归一化为小写');
         $this->assertSame([strtoupper($carol)], $this->blocks->filterAllowedUserIds(strtoupper($alice), [strtoupper($bob), strtoupper($carol)]), '过滤保留原候选值与顺序');
 
         // 自比较（含大写）恒为 false
         $this->assertFalse($this->blocks->isMutuallyBlocked($alice, $alice));
         $this->assertFalse($this->blocks->isMutuallyBlocked(strtoupper($bob), strtoupper($bob)));
+    }
 
-        // Redis 中只存在小写键：大写访问命中同一键，没有大小写分裂
-        $keys = IdentityTestApp::redis()->command('keys', ['block:rel:*']);
-        $this->assertNotEmpty($keys);
-        foreach ($keys as $key) {
-            $this->assertSame(strtolower($key), $key, "缓存键必须全小写：$key");
-        }
-        $this->assertContains($bob, IdentityTestApp::redis()->command('sMembers', ["block:rel:$alice"]));
+    /**
+     * 遗留 Redis 缓存干扰回归：历史版本的 block:rel:{user_id} 缓存键（含空集哨兵与错误成员）
+     * 残留在 Redis 里时，读取仍然完全以 PostgreSQL 为准，互不干扰；写入路径也不再触碰缓存键。
+     */
+    public function testStaleRedisCacheKeysDoNotInterfereWithReads(): void
+    {
+        [$alice, $bob, $carol] = $this->threeUsers();
+        $redis = IdentityTestApp::redis();
+
+        // 预埋历史遗留缓存：alice 的键声称「空关系（哨兵）+ 误拉黑 carol」，还带大写变体键
+        $legacyKey = "block:rel:$alice";
+        $redis->command('sAdd', [$legacyKey, '__EMPTY__', $carol]);
+        $redis->command('expire', [$legacyKey, 3600]);
+        $redis->command('sAdd', ['block:rel:' . strtoupper($alice), $bob]);
+
+        // alice→bob 有真实行：即便遗留缓存写着哨兵（声称无关系）也必须判定为已拉黑
+        $this->blocks->blockUsersInternal($alice, $bob, 'CAN', '测试载体');
+        $this->assertTrue($this->blocks->isMutuallyBlocked($alice, $bob), '遗留哨兵不得把真实拉黑误判为无关系');
+        $this->assertFalse($this->blocks->isMutuallyBlocked($alice, $carol), '遗留成员不得把无关用户误判为已拉黑');
+        $this->assertSame([$bob], $this->blocks->getMutuallyBlockedUserIds($alice), '关联只来自 PostgreSQL');
+        $this->assertSame([$carol], $this->blocks->filterAllowedUserIds($alice, [$bob, $carol]));
+
+        // 遗留键原样保留（读写路径不再触碰它），不会因为读取被重建或误删
+        $this->assertContains('__EMPTY__', $redis->command('sMembers', [$legacyKey]));
+
+        // 解除后读取立即恢复：遗留缓存内容不产生反向干扰
+        $this->blocks->unblock($alice, DB::table('user_blocks')->where('blocker_user_id', $alice)->value('id'));
+        $this->assertFalse($this->blocks->isMutuallyBlocked($alice, $bob));
+        $this->assertSame([], $this->blocks->getMutuallyBlockedUserIds($alice));
+        $this->assertSame([$bob, $carol], $this->blocks->filterAllowedUserIds($alice, [$bob, $carol]), '无拉黑时过滤原样保留全部候选');
+
+        // 清理本用例预埋的遗留键，不影响同库其他用例
+        $this->flushRedisKeys([$legacyKey, 'block:rel:' . strtoupper($alice)]);
     }
 
     /** 游标解码的形状与时间校验：JSON 标量、相对时间、非法日期一律 400，绝不 500 */
@@ -219,6 +259,9 @@ final class BlockTest extends SafetyTestCase
             'relative day' => base64_encode(json_encode(['t' => '+1 day', 'id' => UuidV7::generate()])),
             'date only' => base64_encode(json_encode(['t' => '2026-12-02', 'id' => UuidV7::generate()])),
             'impossible date' => base64_encode(json_encode(['t' => '2026-13-99T99:99:99Z', 'id' => UuidV7::generate()])),
+            'fake calendar date' => base64_encode(json_encode(['t' => '2026-02-31T00:00:00Z', 'id' => UuidV7::generate()])),
+            // PHP 接受 ±23:59 偏移而 PG 拒绝：超过 ±14:00 的 ISO 偏移必须 400
+            'offset beyond 14h' => base64_encode(json_encode(['t' => '2026-12-02T00:00:00+16:00', 'id' => UuidV7::generate()])),
             'no offset' => base64_encode(json_encode(['t' => '2026-12-02T00:00:00', 'id' => UuidV7::generate()])),
             'bad id' => base64_encode(json_encode(['t' => '2026-12-02T00:00:00Z', 'id' => 'not-a-uuid'])),
             'missing fields' => base64_encode(json_encode(['t' => '2026-12-02T00:00:00Z'])),
@@ -230,7 +273,7 @@ final class BlockTest extends SafetyTestCase
             );
         }
 
-        // 合法形状（Z 与 +00:00 偏移、带 / 不带微秒）不被误伤
+        // 合法形状（Z 与 +08:00 偏移、带 / 不带微秒）不被误伤；/blocks 维持既有无域绑定游标合约
         $valid = base64_encode(json_encode(['t' => '2026-12-02T00:00:00.000000Z', 'id' => UuidV7::generate()]));
         $this->assertSame(['items' => [], 'next_cursor' => null], $this->blocks->listForUser($alice, 20, $valid));
         $validOffset = base64_encode(json_encode(['t' => '2026-12-02T08:00:00+08:00', 'id' => UuidV7::generate()]));
@@ -244,25 +287,7 @@ final class BlockTest extends SafetyTestCase
         $this->assertNull($rest['next_cursor'], '翻完即无下一页游标');
     }
 
-    public function testCacheIsInvalidatedOnBothSidesAfterBlock(): void
-    {
-        [$alice, $bob] = $this->twoUsers();
-        // 预热双端缓存（空哨兵）
-        $this->blocks->getMutuallyBlockedUserIds($alice);
-        $this->blocks->getMutuallyBlockedUserIds($bob);
-        $redis = IdentityTestApp::redis();
-        $this->assertContains(BlockCache::EMPTY_SENTINEL, $redis->command('sMembers', ["block:rel:$alice"]));
-        $this->assertContains(BlockCache::EMPTY_SENTINEL, $redis->command('sMembers', ["block:rel:$bob"]));
-
-        $this->blocks->blockUsersInternal($alice, $bob, 'CAN', '测试载体');
-
-        // 双端键已失效重建：各自读到对端
-        $this->assertSame([$bob], $this->cache->getBlockedIds($alice));
-        $this->assertSame([$alice], $this->cache->getBlockedIds($bob));
-        $this->assertNotContains(BlockCache::EMPTY_SENTINEL, $redis->command('sMembers', ["block:rel:$alice"]));
-    }
-
-    public function testUnblockRequiresOwnerValidatesUuidAndInvalidatesBothCaches(): void
+    public function testUnblockRequiresOwnerValidatesUuidAndReadsRevertImmediately(): void
     {
         [$alice, $bob] = $this->twoUsers();
         $view = $this->blocks->blockUsersInternal($alice, $bob, 'CAN', '测试载体');
@@ -277,8 +302,8 @@ final class BlockTest extends SafetyTestCase
 
         $this->assertSame(0, self::rowCount('user_blocks'));
         $this->assertFalse($this->blocks->isMutuallyBlocked($alice, $bob));
-        $this->assertSame([], $this->cache->getBlockedIds($alice));
-        $this->assertSame([], $this->cache->getBlockedIds($bob), '解除后双端缓存都已失效');
+        $this->assertSame([], $this->blocks->getMutuallyBlockedUserIds($alice));
+        $this->assertSame([], $this->blocks->getMutuallyBlockedUserIds($bob), '解除后双方向读取立即恢复');
         $this->assertCount(1, $this->events['safety.user_unblocked'] ?? []);
         $this->assertSame(
             ['blocker_user_id' => $alice, 'blocked_user_id' => $bob, 'block_id' => $view['id']],
@@ -324,25 +349,20 @@ final class BlockTest extends SafetyTestCase
         $this->assertBusinessError(fn () => $this->blocks->listForUser($alice, 20, base64_encode('{"t":"nope","id":"x"}')), ErrorCode::INVALID_PARAM, 400);
     }
 
-    public function testCleanupForDeletedUserRemovesBothDirectionsAndInvalidatesPeers(): void
+    public function testCleanupForDeletedUserRemovesBothDirections(): void
     {
         [$alice, $bob, $carol] = $this->threeUsers();
         $this->blocks->blockUsersInternal($alice, $bob, 'CAN', '测试载体');
         $this->blocks->blockUsersInternal($carol, $alice, 'COMMENT', '测试载体');
         $this->blocks->blockUsersInternal($bob, $carol, 'CONVERSATION', '测试载体');
 
-        // 预热缓存，验证清理后对端缓存被失效重建
-        foreach ([$alice, $bob, $carol] as $userId) {
-            $this->cache->getBlockedIds($userId);
-        }
-
         $deleted = $this->blocks->cleanupForDeletedUser($alice);
 
         $this->assertSame(2, $deleted, 'alice 参与的两条关系（发起与被拉黑）都被删除');
         $this->assertSame(1, self::rowCount('user_blocks'), 'bob→carol 的关系不受影响');
-        // bob / carol 的缓存失效重建后不再包含 alice，仍保留彼此的关系
-        $bobPeers = $this->cache->getBlockedIds($bob);
-        $carolPeers = $this->cache->getBlockedIds($carol);
+        // 清理后读取：bob / carol 的关联不再包含 alice，仍保留彼此的关系
+        $bobPeers = $this->blocks->getMutuallyBlockedUserIds($bob);
+        $carolPeers = $this->blocks->getMutuallyBlockedUserIds($carol);
         $this->assertNotContains($alice, $bobPeers);
         $this->assertContains($carol, $bobPeers);
         $this->assertNotContains($alice, $carolPeers);
@@ -371,8 +391,8 @@ final class BlockTest extends SafetyTestCase
         $this->account->delete($deleterId, $sid, $ticket);
 
         $this->assertSame(1, self::rowCount('user_blocks'), '注销提交后监听器清理了该用户的全部拉黑关系');
-        // bob 的缓存失效重建：注销用户从关联里消失，与 alice 的既有关系不受影响
-        $bobPeers = $this->cache->getBlockedIds($bob);
+        // bob 的关联读取：注销用户从关联里消失，与 alice 的既有关系不受影响
+        $bobPeers = $this->blocks->getMutuallyBlockedUserIds($bob);
         $this->assertNotContains($deleterId, $bobPeers);
         $this->assertContains($alice, $bobPeers);
         $this->assertTrue(DB::table('users')->where('id', $deleterId)->doesntExist());

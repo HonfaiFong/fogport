@@ -10,6 +10,14 @@
  * 控制器在 app.controller_reuse=false 下每请求经 make() 重建，构造函数依赖由本容器自动装配。
  */
 
+use app\Modules\Can\Service\CanModerationHandler;
+use app\Modules\Can\Service\CanPool;
+use app\Modules\Can\Service\CanService;
+use app\Modules\Can\Service\CanTargetResolver;
+use app\Modules\Can\Service\CommentModerationHandler;
+use app\Modules\Can\Service\CommentService;
+use app\Modules\Can\Service\CommentTargetResolver;
+use app\Modules\Can\Service\LikeService;
 use app\Modules\Identity\Contract\UserBlockCheckerInterface;
 use app\Modules\Identity\Facade\IdentityFacade;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
@@ -25,7 +33,6 @@ use app\Modules\Safety\Contract\ModerationProviderInterface;
 use app\Modules\Safety\Facade\SafetyFacade;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\Modules\Safety\Facade\UserBlockChecker;
-use app\Modules\Safety\Service\BlockCache;
 use app\Modules\Safety\Service\BlockService;
 use app\Modules\Safety\Service\DeviceFingerprintService;
 use app\Modules\Safety\Service\ModerationService;
@@ -47,12 +54,77 @@ $container->singleton(PersonaService::class, static fn (): PersonaService => new
 $container->singleton(PushDeviceService::class);
 $container->singleton(RealtimePusher::class);
 $container->singleton(IdentityFacadeInterface::class, IdentityFacade::class);
-// Safety 无状态只读服务：注册表、敏感词 DFA、设备指纹（只持密钥）、机审委托与异步机审服务（不持连接）
-$container->singleton(TargetRegistry::class);
+// Safety 无状态服务（拉黑判定直查 PostgreSQL，不持任何连接）：注册表、敏感词 DFA、
+// 设备指纹（只持密钥）、拉黑读写、举报、机审委托、异步机审服务与两处 Facade / 契约桥接
+$container->singleton(TargetRegistry::class, static function (Container $container): TargetRegistry {
+    $registry = new TargetRegistry();
+    // CAN / COMMENT 载体由 Can 模块提供真实解析与处置：闭包惰性解析服务，装配期不实例化，
+    // 避免 Safety ↔ Can 构造环；未注册的 CONVERSATION 载体仍按「目标不存在」404。
+    $registry->registerResolver('CAN', new CanTargetResolver(
+        static fn (): CanService => $container->get(CanService::class),
+    ));
+    $registry->registerHandler('CAN', new CanModerationHandler());
+    $registry->registerResolver('COMMENT', new CommentTargetResolver(
+        static fn (): CanService => $container->get(CanService::class),
+        static fn (): SafetyFacadeInterface => $container->get(SafetyFacadeInterface::class),
+    ));
+    $registry->registerHandler('COMMENT', new CommentModerationHandler());
+
+    return $registry;
+});
 $container->singleton(SensitiveWordFilter::class, static fn (): SensitiveWordFilter => SensitiveWordFilter::fromConfig(config('safety.sensitive_words')));
 $container->singleton(DeviceFingerprintService::class, static fn (): DeviceFingerprintService => new DeviceFingerprintService((string) config('safety.fingerprint_secret')));
+$container->singleton(BlockService::class);
+$container->singleton(ReportService::class, static function (Container $container): ReportService {
+    return new ReportService(
+        $container[TargetRegistry::class],
+        $container[IdentityFacadeInterface::class],
+        (int) config('safety.auto_moderation_threshold'),
+    );
+});
 $container->singleton(ModerationProviderInterface::class, NullModerationProvider::class);
 $container->singleton(ModerationService::class);
+$container->singleton(SafetyFacadeInterface::class, static function (Container $container): SafetyFacade {
+    return new SafetyFacade(
+        $container[BlockService::class],
+        $container[SensitiveWordFilter::class],
+        $container[DeviceFingerprintService::class],
+    );
+});
+$container->singleton(UserBlockCheckerInterface::class, static function (Container $container): UserBlockChecker {
+    return new UserBlockChecker($container[BlockService::class]);
+});
+// Can 无状态服务：罐头读写、评论、共鸣、捞罐池（依赖 Identity / Safety 门面单例与密钥配置）
+$container->singleton(CanPool::class, static function (Container $container): CanPool {
+    $pool = (array) config('can.pool');
+    return new CanPool(
+        $container[IdentityFacadeInterface::class],
+        $container[SafetyFacadeInterface::class],
+        (int) ($pool['candidate_batch'] ?? 200),
+        (int) ($pool['seen_ttl_seconds'] ?? 604800),
+        (int) ($pool['keep_top'] ?? 5000),
+        (int) ($pool['restore_window_minutes'] ?? 120),
+    );
+});
+$container->singleton(CanService::class, static function (Container $container): CanService {
+    return new CanService(
+        $container[IdentityFacadeInterface::class],
+        $container[SafetyFacadeInterface::class],
+        $container[CanPool::class],
+        (string) config('identity.scoped_token_secret'),
+    );
+});
+$container->singleton(CommentService::class, static function (Container $container): CommentService {
+    return new CommentService(
+        $container[IdentityFacadeInterface::class],
+        $container[SafetyFacadeInterface::class],
+        $container[CanService::class],
+        $container[CanPool::class],
+        (string) config('identity.scoped_token_secret'),
+    );
+});
+$container->singleton(LikeService::class);
+$container->singleton(CommentModerationHandler::class);
 
 // ---- 请求级绑定：每次解析现取现用，不跨请求持有连接 ----
 // Redis::connection() 每次解析时从连接池获取当前请求可用的连接，严禁在单例里缓存返回值。
@@ -75,27 +147,6 @@ $container->bind(AccountService::class, static function (Container $container): 
         $container[UserBlockCheckerInterface::class],
     );
 });
-// Safety：凡持有 Redis 连接或依赖它的一律 bind（BlockCache / BlockService / ReportService / Facade / UserBlockChecker）
-$container->bind(BlockCache::class, static fn (): BlockCache => new BlockCache(Redis::connection(), (int) config('safety.block_cache_ttl')));
-$container->bind(BlockService::class, static function (Container $container): BlockService {
-    return new BlockService($container[TargetRegistry::class], $container[BlockCache::class]);
-});
-$container->bind(ReportService::class, static function (Container $container): ReportService {
-    return new ReportService(
-        $container[TargetRegistry::class],
-        $container[IdentityFacadeInterface::class],
-        (int) config('safety.auto_moderation_threshold'),
-    );
-});
-$container->bind(SafetyFacadeInterface::class, static function (Container $container): SafetyFacade {
-    return new SafetyFacade(
-        $container[BlockService::class],
-        $container[SensitiveWordFilter::class],
-        $container[DeviceFingerprintService::class],
-    );
-});
-$container->bind(UserBlockCheckerInterface::class, static function (Container $container): UserBlockChecker {
-    return new UserBlockChecker($container[BlockService::class]);
-});
+// Safety：判定链路已全部直查 PostgreSQL，模块内不再有持连接的服务绑定
 
 return $container;

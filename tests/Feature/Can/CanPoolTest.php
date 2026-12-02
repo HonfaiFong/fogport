@@ -1,0 +1,523 @@
+<?php
+
+declare(strict_types=1);
+
+namespace tests\Feature\Can;
+
+use app\exception\ErrorCode;
+use app\Modules\Can\Model\Can;
+use app\Modules\Can\Service\CanPool;
+use app\Modules\Can\Service\CanService;
+use app\Modules\Can\Service\CommentService;
+use app\Modules\Identity\Facade\IdentityFacadeInterface;
+use app\Modules\Safety\Facade\SafetyFacadeInterface;
+use app\Modules\Safety\Service\ReportService;
+use app\Modules\Safety\Service\TargetRegistry;
+use app\support\UuidV7;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
+use support\Container;
+use tests\Support\HttpKernel;
+use tests\Support\IdentityTestApp;
+
+/**
+ * 随机捞罐候选池：评分公式、按 PG 状态投影、候选过滤（候选从 Redis 出、权限归 PG）、
+ * 重复投递去重（Lua 认领）、多进程并发、修剪与恢复、按海重建、暗隐藏联动。
+ * HTTP 边界（鉴权 / 限流 / 严格入参）在本文件一并覆盖。
+ */
+final class CanPoolTest extends CanTestCase
+{
+    private CanPool $pool;
+
+    private CanService $cans;
+
+    private CommentService $comments;
+
+    private ReportService $reports;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->makeSea(1);
+        $this->makeSea(2);
+
+        $facade = $this->facade;
+        $safety = Container::get(SafetyFacadeInterface::class);
+        $secret = HttpKernel::SCOPED_TOKEN_SECRET;
+        // 小参数便于断言：候选 200 / seen TTL 7 天 / 每海保留 5 条 / 恢复窗口 120 分钟
+        $this->pool = new CanPool($facade, $safety, 200, 604800, 5, 120);
+        $this->cans = new CanService($facade, $safety, $this->pool, $secret);
+        $this->comments = new CommentService($facade, $safety, $this->cans, $this->pool, $secret);
+        $this->reports = new ReportService(Container::get(TargetRegistry::class), $facade, (int) config('safety.auto_moderation_threshold'));
+
+        $this->flushPoolKeys();
+    }
+
+    private function flushPoolKeys(): void
+    {
+        $redis = IdentityTestApp::redis();
+        $keys = [];
+        foreach (['sea:pool:*', 'user:seen:*'] as $pattern) {
+            $found = $redis->command('keys', [$pattern]);
+            if (is_array($found)) {
+                $keys = array_merge($keys, $found);
+            }
+        }
+        if ($keys !== []) {
+            $redis->command('del', array_values(array_unique($keys)));
+        }
+    }
+
+    public function testScoreFormulaFollowsMatthewInverseRule(): void
+    {
+        $can = new Can(['reply_count' => 0, 'created_at' => '2026-12-01 00:00:00+00']);
+        $base = (float) $can->created_at->timestamp;
+        $this->assertSame($base + 14400.0, CanPool::score($can), '零回复 +4h 红利');
+
+        $can->reply_count = 3;
+        $this->assertSame($base - 5400.0, CanPool::score($can), '每回复 -1800 秒');
+
+        $can->reply_count = 20;
+        $this->assertSame($base - 21600.0, CanPool::score($can), '衰减封顶 6 小时');
+
+        $can->reply_count = 100;
+        $this->assertSame($base - 21600.0, CanPool::score($can), '超额回复不再加深衰减');
+    }
+
+    public function testProjectionFollowsPgStateAfterCommit(): void
+    {
+        $alice = $this->makeCanUser();
+        $publicCan = $this->cans->createCan($alice['id'], 1, '公开罐', 'REAL', null);
+        $privateCan = $this->cans->createCan($alice['id'], 1, '私有罐', 'REAL', null, 'PRIVATE');
+        $redis = IdentityTestApp::redis();
+
+        // 发布即投影：公开入池（零回复红利），私有不入池
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $publicCan['id']]));
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $privateCan['id']]));
+
+        // PG 状态变化后重投影：PRIVATE → 出池；恢复 PUBLIC → 回池
+        $this->setVisibility($publicCan['id'], 'PRIVATE');
+        $this->pool->projectById($publicCan['id']);
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $publicCan['id']]));
+        $this->setVisibility($publicCan['id'], 'PUBLIC');
+        $this->pool->projectById($publicCan['id']);
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $publicCan['id']]));
+
+        // 删除路径：作者软删后出池
+        $this->cans->deleteCan($alice['id'], $privateCan['id']);
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $privateCan['id']]));
+    }
+
+    public function testCommentCountChangeReprojectsScore(): void
+    {
+        $alice = $this->makeCanUser();
+        $bob = $this->makeCanUser();
+        $can = $this->cans->createCan($alice['id'], 1, '被回复的罐', 'REAL', null);
+        $redis = IdentityTestApp::redis();
+        $fresh = (float) $redis->command('zScore', ['sea:pool:1', $can['id']]);
+        $created = Carbon::parse((string) DB::table('cans')->where('id', $can['id'])->value('created_at'))->timestamp;
+
+        $this->comments->postComment($bob['id'], $can['id'], '一条评论', 'REAL', null);
+
+        $decayed = (float) $redis->command('zScore', ['sea:pool:1', $can['id']]);
+        $this->assertEqualsWithDelta($created - 1800.0, $decayed, 1.5, '回复后按新 reply_count 衰减重投影');
+        $this->assertLessThan($fresh, $decayed);
+    }
+
+    public function testPickFiltersNonPublicOwnAndBlockedCandidatesFromRedis(): void
+    {
+        $alice = $this->makeCanUser();
+        $carol = $this->makeCanUser();
+        $bob = $this->makeCanUser();
+        $redis = IdentityTestApp::redis();
+
+        // 唯一合法候选：carol 的公开罐（bob 与 carol 无拉黑）
+        $allowed = $this->cans->createCan($carol['id'], 1, '合法候选', 'REAL', null);
+        // 拉黑作者的候选：alice 的公开罐（bob 拉黑 alice）
+        $blockedAuthorCan = $this->cans->createCan($alice['id'], 1, '拉黑作者的罐', 'REAL', null);
+        $bobOwn = $this->cans->createCan($bob['id'], 1, 'bob 自己的罐', 'REAL', null);
+        $this->blocks->blockUsersInternal($bob['id'], $alice['id'], 'CAN', '一条罐头');
+
+        // 直接向池内投喂劣质候选（高分排前面）：私有 / 本人 / 不存在 / 拉黑作者；合法候选放最低分
+        $private = $this->cans->createCan($alice['id'], 1, '私有罐', 'REAL', null, 'PRIVATE');
+        $redis->command('zAdd', ['sea:pool:1', 999999, $private['id']]);
+        $redis->command('zAdd', ['sea:pool:1', 999998, $bobOwn['id']]);
+        $redis->command('zAdd', ['sea:pool:1', 999997, UuidV7::generate()]);
+        $redis->command('zAdd', ['sea:pool:1', 999996, $blockedAuthorCan['id']]);
+        $redis->command('zAdd', ['sea:pool:1', 0.5, $allowed['id']]);
+
+        $item = $this->pool->pick($bob['id'], 1);
+        $this->assertNotNull($item, '合法候选必须被捞到');
+        $this->assertSame($allowed['id'], $item['id'], '劣质候选全部被 PG 复核拦下');
+
+        // 只有真实认领的合法候选进入已捞集合；劣质候选不会被写进 seen；TTL 只在认领时续期
+        $seen = (array) $redis->command('sMembers', ['user:seen:' . $bob['id']]);
+        $this->assertSame([$allowed['id']], array_values($seen));
+        $ttl = (int) $redis->command('ttl', ['user:seen:' . $bob['id']]);
+        $this->assertGreaterThan(0, $ttl);
+        $this->assertLessThanOrEqual(604800, $ttl);
+    }
+
+    public function testDuplicateDeliveryIsBlockedBySeenSet(): void
+    {
+        $alice = $this->makeCanUser();
+        $bob = $this->makeCanUser();
+        $this->cans->createCan($alice['id'], 1, '唯一候选', 'REAL', null);
+
+        $first = $this->pool->pick($bob['id'], 1);
+        $this->assertNotNull($first);
+        $this->assertNull($this->pool->pick($bob['id'], 1), '同一用户不重复收到同一罐');
+
+        // 别的用户不受 bob 的已捞集合影响
+        $carol = $this->makeCanUser();
+        $this->assertNotNull($this->pool->pick($carol['id'], 1), '不同用户各自去重');
+    }
+
+    public function testConcurrentPicksClaimDistinctCansForSameUser(): void
+    {
+        $alice = $this->makeCanUser();
+        $bob = $this->makeCanUser();
+        $a = $this->cans->createCan($alice['id'], 1, '候选一', 'REAL', null)['id'];
+        $b = $this->cans->createCan($alice['id'], 1, '候选二', 'REAL', null)['id'];
+
+        $worker = __DIR__ . '/fixtures/pick-worker.php';
+        $environment = getenv();
+        $environment['CAN_WORKER_START_AT'] = sprintf('%.6F', microtime(true) + 1.2);
+        $environment['CAN_WORKER_JOB'] = json_encode(['user_id' => $bob['id'], 'sea_id' => 1]);
+
+        $processes = [];
+        foreach ([0, 1] as $index) {
+            $environment['CAN_WORKER_INDEX'] = (string) $index;
+            $processes[] = [proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($worker), [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, dirname(__DIR__, 4), $environment), $pipes];
+        }
+        $results = [];
+        foreach ($processes as [$process, $pipes]) {
+            $stdout = stream_get_contents($pipes[1]);
+            $stderr = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $this->assertSame(0, proc_close($process), "工作进程异常退出：$stderr");
+            $results[] = json_decode($stdout, true, 512, JSON_THROW_ON_ERROR);
+        }
+
+        $claimed = [];
+        foreach ($results as $result) {
+            $this->assertTrue($result['ok'], '并发捞取必须业务成功：' . json_encode($result));
+            if ($result['item_id'] !== null) {
+                $claimed[] = $result['item_id'];
+            }
+        }
+        $this->assertCount(count(array_unique($claimed)), $claimed, '同一用户的并发捞取绝不重复投递同一罐');
+        foreach ($claimed as $canId) {
+            $this->assertTrue(in_array($canId, [$a, $b], true), '投递只来自 PG 复核过的候选');
+        }
+    }
+
+    public function testPruneKeepsTopScoresAndRestoreRecoversRecentChanges(): void
+    {
+        $redis = IdentityTestApp::redis();
+        // 投喂 8 个低分垃圾成员 + 1 个真实公开罐头（created+红利，远高于垃圾分）
+        for ($i = 0; $i < 8; $i++) {
+            $redis->command('zAdd', ['sea:pool:1', (float) $i, 'junk-' . $i]);
+        }
+        $alice = $this->makeCanUser();
+        $kept = $this->cans->createCan($alice['id'], 1, '高分罐', 'REAL', null);
+
+        // 恢复（窗口内 1 罐）之后修剪：保留最高 5 条
+        $this->assertSame(1, $this->pool->pruneAndRestore(), '窗口内公开罐头被恢复');
+        $this->assertSame(5, (int) $redis->command('zCard', ['sea:pool:1']), '修剪保留最高 5 条');
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $kept['id']]), '真实罐头在保留集合中');
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', 'junk-3']), '最低分的垃圾被修剪');
+
+        // 「恢复后修剪」容量收敛：模拟漂移（新罐被移出池）后，恢复会重新入池（+1 超上限），
+        // 随后的修剪必须把它压回 keep_top——恢复不会让池突破容量上限
+        $fresh = $this->cans->createCan($alice['id'], 1, '更新罐', 'REAL', null);
+        $redis->command('zRem', ['sea:pool:1', $fresh['id']]);
+        $this->pool->pruneAndRestore();
+        $this->assertSame(5, (int) $redis->command('zCard', ['sea:pool:1']), '恢复后修剪收敛回容量上限');
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $fresh['id']]), '恢复的新罐在池中');
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', 'junk-4']), '被挤出的是最低分成员');
+    }
+
+    public function testRestoreSkipsChangesOutsideWindow(): void
+    {
+        $redis = IdentityTestApp::redis();
+        $alice = $this->makeCanUser();
+        $old = $this->cans->createCan($alice['id'], 1, '窗口外罐头', 'REAL', null);
+        DB::table('cans')->where('id', $old['id'])->update(['updated_at' => '2026-01-01 00:00:00+00']);
+        $redis->command('del', ['sea:pool:1']);
+
+        $this->pool->pruneAndRestore();
+
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $old['id']]), '窗口外变更不恢复');
+    }
+
+    public function testRebuildSeaIsIdempotentAndPgAuthoritative(): void
+    {
+        $alice = $this->makeCanUser();
+        $public = $this->cans->createCan($alice['id'], 1, '公开', 'REAL', null)['id'];
+        $private = $this->cans->createCan($alice['id'], 1, '私有', 'REAL', null, 'PRIVATE')['id'];
+        $deleted = $this->cans->createCan($alice['id'], 1, '将删', 'REAL', null)['id'];
+        $this->cans->deleteCan($alice['id'], $deleted);
+        $redis = IdentityTestApp::redis();
+        // 预埋漂移成员（不存在于 PG）
+        $redis->command('zAdd', ['sea:pool:1', 99999, UuidV7::generate()]);
+
+        $count = $this->pool->rebuildSea(1);
+        $this->assertSame(1, $count, '只有公开罐头入池');
+        $this->assertSame(1, (int) $redis->command('zCard', ['sea:pool:1']), '临时键整体换入覆盖旧成员');
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $public]));
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $private]));
+        // RENAME 会继承临时键的 1h TTL，换入必须已 PERSIST：live 池永久存在（真实 Redis 断言）
+        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']), '换入后 live 池不得携带 TTL');
+
+        // 重跑幂等
+        $this->assertSame(1, $this->pool->rebuildSea(1));
+        $this->assertSame(1, (int) $redis->command('zCard', ['sea:pool:1']));
+        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']));
+        $this->assertSame([], (array) $redis->command('keys', ['sea:pool:1:rebuild:*']), '临时键不残留');
+    }
+
+    public function testRebuildCapsPoolAtKeepTop(): void
+    {
+        $alice = $this->makeCanUser();
+        $facade = $this->facade;
+        $safety = Container::get(SafetyFacadeInterface::class);
+        $ids = [];
+        for ($i = 0; $i < 7; $i++) {
+            $ids[] = $this->cans->createCan($alice['id'], 2, "罐 $i", 'REAL', null)['id'];
+        }
+        $redis = IdentityTestApp::redis();
+
+        // 采样构建期临时池峰值：批间修剪应使峰值受控（chunk=2，无批剪时 7 罐会涨到 7）
+        $state = new \ArrayObject(['max' => 0]);
+        $pool = new readonly class($facade, $safety, 200, 604800, 5, 120, $state) extends CanPool {
+            public function __construct(
+                IdentityFacadeInterface $identity,
+                SafetyFacadeInterface $safety,
+                int $candidateBatch,
+                int $seenTtlSeconds,
+                int $keepTop,
+                int $restoreWindowMinutes,
+                private readonly \ArrayObject $state,
+            ) {
+                parent::__construct($identity, $safety, $candidateBatch, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
+            }
+
+            protected function writeTempMember(string $temp, Can $can): void
+            {
+                parent::writeTempMember($temp, $can);
+                $size = (int) IdentityTestApp::redis()->command('zCard', [$temp]);
+                if ($size > $this->state['max']) {
+                    $this->state['max'] = $size;
+                }
+            }
+        };
+
+        $count = $pool->rebuildSea(2, 2);
+
+        $this->assertSame(7, $count, '返回值为累积扫描数');
+        $this->assertSame(5, (int) $redis->command('zCard', ['sea:pool:2']), '重建同样受 keep_top 容量约束');
+        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:2']), '换入后 live 池 PERSIST 永久化');
+        $this->assertLessThanOrEqual(6, $state['max'], '临时池按批修剪：构建期峰值 ≤ keep_top + 批大小（无批剪会到 7）');
+        // created 升序 + 同红利 → 分数从新到旧递减：保留的是最新 5 罐，最旧 2 罐被修剪
+        foreach (array_slice($ids, 2) as $newestId) {
+            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:2', $newestId]));
+        }
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:2', $ids[0]]), '最旧罐头被容量修剪');
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:2', $ids[1]]));
+    }
+
+    /** 空海重建：清掉残留旧池后，重建期间的并发发布也走 resync 补回，live 池 PERSIST 永久化 */
+    public function testRebuildEmptySeaResyncsConcurrentPublish(): void
+    {
+        $this->makeSea(3);
+        $alice = $this->makeCanUser();
+        $facade = $this->facade;
+        $safety = Container::get(SafetyFacadeInterface::class);
+        $redis = IdentityTestApp::redis();
+        // 空海残留旧池（全部成员已非公开的历史现场）
+        $stale = UuidV7::generate();
+        $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
+
+        $state = new \ArrayObject(['service' => $this->cans, 'author' => $alice['id'], 'fired' => false, 'new_can' => null]);
+        $pool = new readonly class($facade, $safety, 200, 604800, 5, 120, $state) extends CanPool {
+            public function __construct(
+                IdentityFacadeInterface $identity,
+                SafetyFacadeInterface $safety,
+                int $candidateBatch,
+                int $seenTtlSeconds,
+                int $keepTop,
+                int $restoreWindowMinutes,
+                private readonly \ArrayObject $state,
+            ) {
+                parent::__construct($identity, $safety, $candidateBatch, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
+            }
+
+            protected function resyncRecent(int $seaId, \Carbon\CarbonImmutable $since): int
+            {
+                if (!$this->state['fired']) {
+                    $this->state['fired'] = true;
+                    // 模拟重建期间（扫描结果为空之后）的并发发布
+                    $this->state['new_can'] = $this->state['service']->createCan($this->state['author'], 3, '空海重建期间发布', 'REAL', null)['id'];
+                }
+
+                return parent::resyncRecent($seaId, $since);
+            }
+        };
+
+        $count = $pool->rebuildSea(3);
+
+        $this->assertSame(0, $count, '空海累积 0 罐');
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:3', $stale]), '旧池残留被清掉');
+        $this->assertTrue($state['fired']);
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:3', (string) $state['new_can']]), '重建期间的并发发布被 resync 补回');
+        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:3']), 'resync 后 live 池同样无 TTL');
+    }
+
+    public function testRebuildFailureKeepsLivePoolIntact(): void
+    {
+        $alice = $this->makeCanUser();
+        $facade = $this->facade;
+        $safety = Container::get(SafetyFacadeInterface::class);
+        $existing = $this->cans->createCan($alice['id'], 1, '既有罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+        // live 池的既有内容（含一条漂移成员）：失败后必须原样保留
+        $drift = UuidV7::generate();
+        $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
+
+        // 故障注入：重建写入临时键的第一步即抛异常
+        $pool = new readonly class($facade, $safety, 200, 604800, 5, 120) extends CanPool {
+            protected function writeTempMember(string $temp, Can $can): void
+            {
+                throw new \RuntimeException('注入的重建故障');
+            }
+        };
+
+        try {
+            $pool->rebuildSea(1);
+            $this->fail('注入故障必须使 rebuildSea 抛出');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('注入的重建故障', $e->getMessage());
+        }
+
+        // live 键原样保留（既有成员 + 漂移成员），临时键已被清理
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $existing]), '失败后既有成员保留');
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $drift]), '失败后 live 池不被破坏');
+        $this->assertSame([], (array) $redis->command('keys', ['sea:pool:1:rebuild:*']), '临时键已被清理（另有 TTL 兜底）');
+
+        // 故障后重跑正常重建成功
+        $this->assertSame(1, $this->pool->rebuildSea(1));
+        $this->assertSame(1, (int) $redis->command('zCard', ['sea:pool:1']));
+    }
+
+    public function testRebuildConvergesConcurrentWritesAfterSwap(): void
+    {
+        $alice = $this->makeCanUser();
+        $facade = $this->facade;
+        $safety = Container::get(SafetyFacadeInterface::class);
+        // 可变状态盒（readonly 匿名类的可变注入点）：首笔临时写入时模拟一次并发发布
+        $state = new \ArrayObject(['service' => $this->cans, 'author' => $alice['id'], 'fired' => false, 'new_can' => null]);
+        $pool = new readonly class($facade, $safety, 200, 604800, 5, 120, $state) extends CanPool {
+            public function __construct(
+                \app\Modules\Identity\Facade\IdentityFacadeInterface $identity,
+                SafetyFacadeInterface $safety,
+                int $candidateBatch,
+                int $seenTtlSeconds,
+                int $keepTop,
+                int $restoreWindowMinutes,
+                private readonly \ArrayObject $state,
+            ) {
+                parent::__construct($identity, $safety, $candidateBatch, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
+            }
+
+            protected function writeTempMember(string $temp, Can $can): void
+            {
+                if (!$this->state['fired']) {
+                    $this->state['fired'] = true;
+                    // 模拟重建期间的并发发布：afterCommit 投影写的是 live 键，随后会被 RENAME 覆盖
+                    $this->state['new_can'] = $this->state['service']->createCan($this->state['author'], 1, '重建期间新罐', 'REAL', null)['id'];
+                }
+                parent::writeTempMember($temp, $can);
+            }
+        };
+
+        $existing = $this->cans->createCan($alice['id'], 1, '既有罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+
+        $count = $pool->rebuildSea(1);
+
+        $this->assertSame(1, $count, '并发罐晚于扫描批次，不计入累积数');
+        $this->assertTrue($state['fired']);
+        // 收敛：RENAME 覆盖掉的并发投影被「换入后按重建起点恢复近期变更」补回
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $existing]), '既有成员随临时键换入');
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', (string) $state['new_can']]), '重建期间并发发布的罐头被收敛补回');
+        $this->assertSame(2, (int) $redis->command('zCard', ['sea:pool:1']));
+        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']), '换入后 live 池 PERSIST 永久化');
+    }
+
+    public function testShadowHideRemovesCanFromPoolViaListener(): void
+    {
+        $alice = $this->makeCanUser();
+        $reporter = $this->makeCanUser(trustScore: 100);
+        $canId = $this->cans->createCan($alice['id'], 1, '将被暗隐藏', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $canId]));
+
+        // 真实举报达阈值 → 处置 PUBLIC→SHADOW_HIDDEN → 提交后事件 → 监听器移出池
+        $result = $this->reports->submit($reporter['id'], 'CAN', $canId, 'YP');
+        $this->assertSame(2, $result['status']);
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $canId]), '暗隐藏罐头提交后移出捞罐池');
+    }
+
+    public function testPickHttpBoundaries(): void
+    {
+        $alice = $this->makeCanUser();
+        $kernel = $this->kernel();
+
+        // 未登录 401；严格入参；海不存在 404
+        $this->assertSame(401, $kernel->request('POST', '/v1/cans/pick', ['json' => ['sea_id' => 1]])->status());
+        foreach ([['content' => 'x'], ['sea_id' => '1'], ['sea_id' => 1.5], ['sea_id' => 0]] as $payload) {
+            $response = $kernel->request('POST', '/v1/cans/pick', ['token' => $alice['token'], 'json' => $payload]);
+            $this->assertSame(400, $response->status(), json_encode($payload));
+            $this->assertSame(ErrorCode::INVALID_PARAM, $response->json()['code']);
+        }
+        $response = $kernel->request('POST', '/v1/cans/pick', ['token' => $alice['token'], 'json' => ['sea_id' => 999]]);
+        $this->assertSame(404, $response->status());
+
+        // 空池：200 {item: null}
+        $response = $kernel->request('POST', '/v1/cans/pick', ['token' => $alice['token'], 'json' => ['sea_id' => 1]]);
+        $this->assertSame(200, $response->status(), $response->rawBody());
+        $this->assertNull($response->json()['data']['item']);
+    }
+
+    public function testPickHttpReturnsWhitelistedViewAndIsRateLimited(): void
+    {
+        $alice = $this->makeCanUser();
+        $bob = $this->makeCanUser();
+        $bobOwn = $this->cans->createCan($bob['id'], 1, 'bob 自己的罐', 'REAL', null);
+        $canId = $this->cans->createCan($alice['id'], 1, '可捞的罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+        $redis->command('zRem', ['sea:pool:1', $bobOwn['id']]);
+
+        $response = $this->kernel()->request('POST', '/v1/cans/pick', ['token' => $bob['token'], 'remoteIp' => '198.18.99.7', 'json' => ['sea_id' => 1]]);
+        $this->assertSame(200, $response->status(), $response->rawBody());
+        $item = $response->json()['data']['item'];
+        $this->assertSame($canId, $item['id'], 'bob 自己的罐不会被捞给自己');
+        $this->assertSame(
+            ['id', 'sea_id', 'content', 'visibility', 'allow_comment', 'reply_count', 'like_count', 'created_at', 'author', 'liked_by_me'],
+            array_keys($item),
+        );
+
+        // 限流 30/min：pick 场景按用户计数（清掉已捞集合与限流桶，重复从干净状态起算）
+        $limit = (int) config('can.rate_limit.pick.limit');
+        $this->assertSame(30, $limit);
+        $redis->command('del', ['user:seen:' . $bob['id'], 'rl:can:pick:user:' . $bob['id']]);
+        for ($i = 0; $i < $limit; $i++) {
+            $this->kernel()->request('POST', '/v1/cans/pick', ['token' => $bob['token'], 'remoteIp' => '198.18.99.7', 'json' => ['sea_id' => 1]]);
+        }
+        $response = $this->kernel()->request('POST', '/v1/cans/pick', ['token' => $bob['token'], 'remoteIp' => '198.18.99.7', 'json' => ['sea_id' => 1]]);
+        $this->assertSame(429, $response->status());
+        $this->assertSame(ErrorCode::RATE_LIMITED, $response->json()['code']);
+    }
+}
