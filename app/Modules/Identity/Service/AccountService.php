@@ -4,6 +4,7 @@ namespace app\Modules\Identity\Service;
 
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
+use app\Modules\Identity\Contract\UserBlockCheckerInterface;
 use app\Modules\Identity\Model\User;
 use app\Modules\Identity\Model\UserRefreshToken;
 use app\Modules\Identity\Model\UserSocialIdentity;
@@ -13,10 +14,11 @@ use app\support\UuidV7;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use JsonException;
+use Ramsey\Uuid\Uuid;
 use Webman\Event\Event;
 
 /**
- * 账号自助：真身资料、第三方绑定（不含解绑）与注销。
+ * 账号自助：真身资料、公开主页、第三方绑定（不含解绑）与注销。
  *
  * 绑定与注销都必须先通过重新验证：reauth 票据绑定 user / sid 与动作，5 分钟单用途。
  * 写入在同一把 users 行锁下串行，加锁顺序与登录 / 刷新一致：users → user_refresh_tokens → user_social_identities → banned_identity_markers。
@@ -28,12 +30,40 @@ final readonly class AccountService
         private TicketStore $tickets,
         private SocialVerifier $social,
         private BannedIdentityService $bannedIdentities,
+        private UserBlockCheckerInterface $blocks,
     ) {
     }
 
     public function profile(string $userId): array
     {
         return ProfilePresenter::render($this->user($userId));
+    }
+
+    /**
+     * 公开真身主页：GET /v1/users/{userId}。
+     *
+     * 防枚举统一口径：非法 UUID、双向拉黑、账号不存在或已封禁一律 404「账号不存在」，
+     * 不区分具体原因（不向请求方泄露「存在但被拉黑」）。看自己放行（自己不可能与自己互拉黑）。
+     * PostgreSQL UUID 比较不区分大小写，但缓存键与集合比较区分：拉黑检查一律用
+     * 库内规范化的小写 user->id，避免大写入参绕过拉黑判定或分裂 Redis 缓存键。
+     *
+     * @throws BusinessException 404 NOT_FOUND
+     */
+    public function publicProfile(string $viewerUserId, string $targetUserId): array
+    {
+        if (strlen($targetUserId) !== 36 || !Uuid::isValid($targetUserId)) {
+            throw new BusinessException(ErrorCode::NOT_FOUND, '账号不存在', 404);
+        }
+        $user = User::query()->find($targetUserId);
+        if ($user === null || $user->status === User::STATUS_BANNED) {
+            throw new BusinessException(ErrorCode::NOT_FOUND, '账号不存在', 404);
+        }
+        $viewerId = strtolower($viewerUserId);
+        if ($viewerId !== $user->id && $this->blocks->isMutuallyBlocked($viewerId, $user->id)) {
+            throw new BusinessException(ErrorCode::NOT_FOUND, '账号不存在', 404);
+        }
+
+        return ProfilePresenter::render($user);
     }
 
     /**
@@ -162,9 +192,13 @@ final readonly class AccountService
             // 分身、第三方绑定、设备推送关联与会话由外键随用户行在同一事务内删除。
             $user->delete();
 
-            DB::afterCommit(static fn () => Event::emit('identity.user_sessions_revoked', [
-                'user_id' => $userId, 'sid' => null, 'reason' => 'account_deleted',
-            ]));
+            DB::afterCommit(static function () use ($userId): void {
+                Event::emit('identity.user_sessions_revoked', [
+                    'user_id' => $userId, 'sid' => null, 'reason' => 'account_deleted',
+                ]);
+                // 提交后广播注销事件：Safety 监听清理双向拉黑，其他模块按提交后事件清单扩展
+                Event::emit('identity.user_deleted', ['user_id' => $userId]);
+            });
         });
     }
 

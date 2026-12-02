@@ -95,7 +95,7 @@ final class TokenService
 
         /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         [$user, $sessionId, $expiresAt] = DB::transaction(function () use ($refreshToken, $newToken, $now): array {
-            $candidate = DB::table('user_refresh_tokens')
+            $candidate = UserRefreshToken::query()
                 ->where('token_hash', self::hash($refreshToken))
                 ->first(['id', 'user_id', 'expires_at']);
             if ($candidate === null) {
@@ -108,8 +108,8 @@ final class TokenService
             }
             $user->assertNotBanned();
 
-            $rotated = DB::table('user_refresh_tokens')
-                ->where('id', $candidate->id)
+            $rotated = UserRefreshToken::query()
+                ->whereKey($candidate->id)
                 ->where('token_hash', self::hash($refreshToken))
                 ->whereNull('revoked_at')
                 ->where('expires_at', '>', $now)
@@ -131,11 +131,10 @@ final class TokenService
      */
     public function lockActiveSession(string $userId, string $sessionId): void
     {
-        $active = DB::table('user_refresh_tokens')
-            ->where('id', $sessionId)
+        $active = UserRefreshToken::query()
+            ->whereKey($sessionId)
             ->where('user_id', $userId)
-            ->whereNull('revoked_at')
-            ->where('expires_at', '>', self::dbTime(CarbonImmutable::now()))
+            ->active(self::dbTime(CarbonImmutable::now()))
             ->lockForUpdate()
             ->first(['id']);
         if ($active === null) {
@@ -170,7 +169,7 @@ final class TokenService
         ]));
     }
 
-    /** 每批独立提交，避免在整轮清理期间持有行锁。 */
+    /** 每批独立提交，避免在整轮清理期间持有行锁。删除按主键 id 分批，替代原生 ctid 子查询。 */
     public static function pruneStaleSessions(
         int $batchSize = 1000,
         int $revokedRetentionDays = 7,
@@ -182,23 +181,24 @@ final class TokenService
         }
 
         $now = CarbonImmutable::now();
-        $bindings = [
-            self::dbTime($now->subDays($expiredRetentionDays)),
-            self::dbTime($now->subDays($revokedRetentionDays)),
-            $batchSize,
-        ];
+        $expiredBefore = self::dbTime($now->subDays($expiredRetentionDays));
+        $revokedBefore = self::dbTime($now->subDays($revokedRetentionDays));
         $deleted = 0;
         for ($batch = 0; $batch < $maxBatches; $batch++) {
-            $affected = DB::affectingStatement(<<<'SQL'
-                DELETE FROM user_refresh_tokens
-                WHERE ctid IN (
-                    SELECT ctid FROM user_refresh_tokens
-                    WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)
-                    LIMIT ?
-                )
-                SQL, $bindings);
-            $deleted += $affected;
-            if ($affected < $batchSize) {
+            $ids = UserRefreshToken::query()
+                ->where(static function ($query) use ($expiredBefore, $revokedBefore): void {
+                    $query->where('expires_at', '<', $expiredBefore)
+                        ->orWhere(static fn ($q) => $q->whereNotNull('revoked_at')->where('revoked_at', '<', $revokedBefore));
+                })
+                ->limit($batchSize)
+                ->pluck('id')
+                ->all();
+            if ($ids === []) {
+                break;
+            }
+
+            $deleted += UserRefreshToken::query()->whereIn('id', $ids)->delete();
+            if (count($ids) < $batchSize) {
                 break;
             }
         }
@@ -222,13 +222,13 @@ final class TokenService
     /** 校验可信来源提供的账号与会话标识，供 HTTP 鉴权及一次性 WS 票据使用。 */
     public static function assertActiveSession(string $userId, string $sessionId): void
     {
-        $status = DB::table('user_refresh_tokens as t')
-            ->join('users as u', 'u.id', '=', 't.user_id')
-            ->where('t.id', $sessionId)
-            ->where('t.user_id', $userId)
-            ->whereNull('t.revoked_at')
-            ->where('t.expires_at', '>', self::dbTime(CarbonImmutable::now()))
-            ->value('u.status');
+        $token = UserRefreshToken::query()
+            ->whereKey($sessionId)
+            ->where('user_id', $userId)
+            ->active(self::dbTime(CarbonImmutable::now()))
+            ->with('user:id,status')
+            ->first();
+        $status = $token?->user?->status;
 
         if ($status === null) {
             throw new BusinessException(ErrorCode::TOKEN_REVOKED, '', 401);

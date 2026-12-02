@@ -5,5 +5,6 @@
 - [00-conventions.md](00-conventions.md) · 模块边界、行锁顺序、提交后事件、Redis、HTTP JSON 校验与 Laravel 风格业务编码规范。
 - [01-identity.md](01-identity.md) · 第三方登录、会话、绑定与注销、封禁标记、分身、设备与部署。
 - [02-realtime.md](02-realtime.md) · WebSocket 认证、心跳、跨 Worker 定向路由、会话撤销及容量验收。
+- [03-safety.md](03-safety.md) · 穿透拉黑、举报众包自动处置、敏感词初筛、设备指纹封禁与异步机审入口。
 
-Safety、Can、Chat、Notification 和 Admin 的规划见总纲，详细规范待补。
+Can、Chat、Notification 和 Admin 的规划见总纲，详细规范待补。

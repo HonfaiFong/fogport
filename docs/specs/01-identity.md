@@ -13,6 +13,7 @@
 - 账号自助：`GET/PATCH /me`、绑定列表、绑定新平台（需重新验证）、注销
 - 被封禁账号的独立注销入口（凭已绑定平台身份发起并确认，不签发会话）
 - 跨注销封禁标记、分身卡管理、推送设备上报、公开作者渲染与跨模块 IdentityFacade
+- 公开真身主页 `GET /users/{userId}`：需登录态；非法 UUID、双向拉黑（经 Safety）、账号不存在或已封禁统一返回 404，防枚举
 - 手机号登录、短信、验证码、密码全部移除；`users.phone_hash` 及其唯一索引由迁移删除
 
 **明确不做 / 待定（发布契约）**
@@ -22,7 +23,6 @@
 | 解绑登录方式 | 没有解绑接口与流程。绑定只能随账号注销一起删除 |
 | App Store 要求的等价登录 | **待定**。iOS 上架前接入通过 Apple 登录（Sign in with Apple），作为等价登录选项 |
 | 大陆实名 | **待定**。未接入实名 SDK |
-| `GET /users/{userId}` | 未开放。依赖 Safety 双向拉黑可用后再开放 |
 | `avatar_key` 读写 | 未开放。`PATCH /me` 拒绝 `avatar_key`，出站也不输出；对象存储链路能验证归属后再开放 |
 | 昵称 / 头像来源 | 不拉取第三方昵称头像。昵称默认「雾港用户」，默认头像由客户端内置 |
 | 账号合并 | 不做。同一第三方身份只能属于一个账号：绑定到其他账号的身份返回 409；注册撞上同一身份时复用已建立的账号（见 4.1） |
@@ -139,7 +139,7 @@ Claims 只有 `iss / aud / sub / sid / iat / exp`。`firebase/php-jwt` 只校验
 
 ### 4.3 注销
 
-- 已登录：先 `POST /auth/reauth/{provider} {challenge, 凭据, action: "delete"}` 拿到声明为注销的 `reauth_ticket`，再 `DELETE /me {reauth_ticket}` → 204。为绑定签发的票据不能用于注销。`DELETE FROM users` 由外键级联在同一事务内清理分身、绑定、设备推送关联与全部会话。
+- 已登录：先 `POST /auth/reauth/{provider} {challenge, 凭据, action: "delete"}` 拿到声明为注销的 `reauth_ticket`，再 `DELETE /me {reauth_ticket}` → 204。为绑定签发的票据不能用于注销。`DELETE FROM users` 由外键级联在同一事务内清理分身、绑定、设备推送关联与全部会话。事务提交后发布 `identity.user_deleted`（`{user_id}`），Safety 监听清理双向拉黑关系；其他模块的反向联动按[提交后事件清单](00-conventions.md#提交后事件)扩展。
 - 被封禁（无法登录）：`POST /auth/social/challenges {purpose: "delete"}` → `POST /auth/deletion/requests {provider, challenge, 凭据}` → `deletion_ticket` → `POST /auth/deletion/confirm {deletion_ticket}` → 204。只对封禁账号发放，全程不签发会话。
 - 正常账号注销后，同一外部身份可领取注册票据并显式注册取得新 UUID。封禁账号注销时先保留现有生效标记并补齐缺失或已过期的标记，再级联删除账号数据。生效标记会阻止领取注册票据、提交旧票据和绑定到其他账号。
 
@@ -186,6 +186,7 @@ Claims 只有 `iss / aud / sub / sid / iat / exp`。`firebase/php-jwt` 只校验
 | `GET /me/identities` | 登录态 | 无 | 200：`{identities: [{provider, linked_at}]}` |
 | `POST /me/identities/{provider}` | 登录态 | `{reauth_ticket, challenge, code \| access_token}` | 200：同绑定列表 |
 | `DELETE /me` | 登录态 | `{reauth_ticket}`（`action: delete` 签发） | 204 |
+| `GET /users/{userId}` | 登录态 | 无 | 200：`{id, nickname, avatar_url, bio, gender, created_at}`。非法 UUID、双向拉黑、账号不存在或已封禁统一 404，不区分原因（防枚举） |
 | `GET /personas` | 登录态 | 无 | 200，`{personas: [...]}`（本人有效常驻分身，按创建时间升序） |
 | `POST /personas` | 登录态 | `{alias_name, avatar_code?, mood_tag?, is_ephemeral?}` | 201，分身管理视图 |
 | `PATCH /personas/{personaId}` | 登录态 | `{alias_name?, avatar_code?, mood_tag?}` | 200，分身管理视图 |

@@ -6,6 +6,7 @@ use app\Modules\Identity\Controller\AuthController;
 use app\Modules\Identity\Controller\DeviceController;
 use app\Modules\Identity\Controller\MeController;
 use app\Modules\Identity\Controller\PersonaController;
+use app\Modules\Identity\Controller\UserController;
 use Webman\Route;
 
 /**
@@ -48,6 +49,11 @@ Route::group('/v1', static function () use ($rateLimit): void {
         Route::post('', [PersonaController::class, 'store']);
         Route::patch('/{personaId}', [PersonaController::class, 'update']);
         Route::delete('/{personaId}', [PersonaController::class, 'destroy']);
+    })->middleware([new AuthMiddleware()]);
+
+    // 公开真身主页：双向拉黑、封禁、注销与非法 UUID 统一 404（防枚举）
+    Route::group('/users', static function (): void {
+        Route::get('/{userId}', [UserController::class, 'show']);
     })->middleware([new AuthMiddleware()]);
 
     Route::put('/devices/push-token', [DeviceController::class, 'upsert'])->middleware([new AuthMiddleware()]);

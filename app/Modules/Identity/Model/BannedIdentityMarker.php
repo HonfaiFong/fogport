@@ -24,7 +24,11 @@ final class BannedIdentityMarker extends Model
 {
     protected $table = 'banned_identity_markers';
 
-    public const UPDATED_AT = null;
+    /** 保留微秒精度，兼容封禁截止时间的时间精确断言与 merge 语义 */
+    protected $dateFormat = 'Y-m-d H:i:s.uP';
+
+    /** 表内只有 created_at */
+    public const null UPDATED_AT = null;
 
     protected $fillable = [
         'id', 'identity_type', 'identity_hash', 'source_user_id', 'reason', 'expires_at', 'lifted_at', 'created_at',
@@ -42,6 +46,9 @@ final class BannedIdentityMarker extends Model
     /** 尚未解封且未过期的封禁标记；expires_at 为 NULL 表示永久 */
     public function scopeActive(Builder $query): Builder
     {
-        return $query->whereNull('lifted_at')->whereRaw('(expires_at IS NULL OR expires_at > NOW())');
+        $now = CarbonImmutable::now()->format('Y-m-d\TH:i:s.uP');
+
+        return $query->whereNull('lifted_at')
+            ->where(static fn (Builder $q): Builder => $q->whereNull('expires_at')->orWhere('expires_at', '>', $now));
     }
 }

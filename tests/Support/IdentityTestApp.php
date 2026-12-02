@@ -27,8 +27,8 @@ use PDO;
  */
 final class IdentityTestApp
 {
-    /** 当前最新迁移版本（AddCleanupIndexesToUserRefreshTokens） */
-    public const int MIGRATION_HEAD = 20261202020000;
+    /** 当前最新迁移版本（CreateBannedFingerprints） */
+    public const int MIGRATION_HEAD = 20261203030000;
 
     /** 解除手机号登录之前的最后一个版本 */
     public const int MIGRATION_LEGACY_HEAD = 20261121010300;
@@ -150,7 +150,7 @@ final class IdentityTestApp
             'verifier' => $verifier,
             'providers' => $providers,
             'auth' => new AuthService($config, $tokens, $tickets, $verifier, $bannedIdentities),
-            'account' => new AccountService($tokens, $tickets, $verifier, $bannedIdentities),
+            'account' => new AccountService($tokens, $tickets, $verifier, $bannedIdentities, new StubBlockChecker()),
             'bannedIdentities' => $bannedIdentities,
             'personas' => $personas,
             'devices' => $devices,

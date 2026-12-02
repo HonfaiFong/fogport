@@ -22,10 +22,27 @@
 
 外部 HTTP、Redis 读写（包括消费或签发票据）等网络 I/O 严禁放在持有 PostgreSQL 行锁的事务内。需要上游凭据时先完成外部验证，拿到行锁后复核可能已变化的账号、会话或绑定状态。依赖事务结果的票据签发或通知在提交后执行。
 
+Safety 模块的并发约定：
+
+| 表 | 约定 |
+| --- | --- |
+| `user_blocks` | 写入不加行锁，靠复合主键唯一约束兜底：Eloquent `create()` 捕获 `UniqueConstraintViolationException` 映射为 409（已拉黑幂等）。提交后失效双端 Redis 缓存 |
+| `reports` | 举报与异步机审在 `DB::transaction()` 事务体开头调用 `app\support\DbLock::advisoryXactLock("{target_type}:{target_id}")`（PostgreSQL 事务级咨询锁，事务提交或回滚时自动释放），串行同一目标的举报写入、阈值判定与异步机审（`ModerationService` 共用同一锁键），多进程并发下自动处置精确触发一次；重复举报靠 `(reporter_id, target_type, target_id)` 唯一约束兜底为 409 |
+
 ## 提交后事件
 
 - 反向联动由 `webman/event` 处理。发送端按 `<module>.<action>` 命名，通过 `Event::emit()` 传递最少的内部标识。监听器在 `config/event.php` 注册。
 - 由事务内的状态变更触发事件时，用 `DB::afterCommit()` 注册发布回调。最外层事务提交后才发布，回滚时不发布。实时踢线的事件与投递语义见[实时通信规范](02-realtime.md#identity-踢线联动)。
+- 当前已定义的提交后事件清单（载荷只含内部标识，跨模块联动方在 `config/event.php` 注册监听）：
+
+| 事件 | 载荷 | 发布方 / 说明 |
+| --- | --- | --- |
+| `identity.session_revoked` | `{user_id, sid, reason}` | Identity 单会话退出 |
+| `identity.user_sessions_revoked` | `{user_id, sid: null, reason}` | Identity 全端退出、封禁、注销 |
+| `identity.user_deleted` | `{user_id}` | Identity 账号注销提交后；Safety 监听清理双向拉黑 |
+| `safety.user_blocked` | `{blocker_user_id, blocked_user_id, block_id}` | Safety 拉黑提交后；Chat 监听关闭活跃私聊（待 Chat） |
+| `safety.user_unblocked` | `{blocker_user_id, blocked_user_id, block_id}` | Safety 解除拉黑提交后 |
+| `safety.content_auto_moderated` | `{target_type, target_id, action}` | Safety 举报达阈值自动处置提交后；Can 监听移出捞罐池（待 Can） |
 
 ## 运行时
 
@@ -91,9 +108,9 @@ $data = Validator::validateJson($request, [
 
 ### Eloquent
 
-- 常规查询优先用模型关联（`$user->socialIdentities()->create([...])`、`$user->personas`）与 Local Scopes（`scopeActive()`、`scopeOwnedBy()`、`scopeForIdentity()` 等）表达；新模块先补关联与 Scope 再写查询。
-- Scope 只做过滤语义，不承载并发控制。`lockForUpdate`、PG `ON CONFLICT`、`ctid` 分批清理、跨表 join 的会话校验等并发关键路径保持显式查询构造器 / 原生 SQL，并维持[行锁顺序](#postgresql-行锁顺序)与注释说明。
-- 查询构造器绑定时间一律用带偏移的 ISO 字符串（见 `TokenService::dbTime`），Scope 的 `$now` 参数同样只收该格式。
+- 业务表增删改查一律经 Eloquent 模型（`Model::query()`）表达，禁止 `DB::table()` 与业务原生 SQL（`DB::select` / `DB::affectingStatement` / `DB::statement` / `DB::raw` / `whereRaw` 等）；`DB` 门面仅限事务层（`DB::transaction()` / `DB::afterCommit()`）及经 `app\support\DbLock::advisoryXactLock()` 收口的 PostgreSQL 事务级咨询锁（`app/support/DbLock.php` 是全站唯一封装点）。常规查询优先用模型关联（`$user->socialIdentities()->create([...])`、`$user->personas`）与 Local Scopes（`scopeActive()`、`scopeOwnedBy()`、`scopeForIdentity()` 等）表达；新模块先补关联与 Scope 再写查询。
+- Scope 只做过滤语义，不承载并发控制。`lockForUpdate`、唯一约束冲突捕获（`UniqueConstraintViolationException` → 409）、按主键分批删除等并发关键路径保持显式模型查询（原生 SQL 与 `DB::table()` 一律不可用），并维持[行锁顺序](#postgresql-行锁顺序)与注释说明。
+- 查询构造器绑定时间一律用带偏移的 ISO 字符串（见 `TokenService::dbTime`），Scope 的 `$now` 参数同样只收该格式；模型自身的写入时间由 `$dateFormat`（带微秒与偏移）控制。
 
 ### 容器装配（config/container.php）
 

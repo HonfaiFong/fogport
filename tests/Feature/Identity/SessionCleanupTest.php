@@ -1,5 +1,9 @@
 <?php
 
+/**
+ * illuminate/redis Connection 经 __call 转发 phpredis 命令（del/exists/ttl/expire 未在 Connection 上声明）。
+ * @noinspection PhpPossiblePolymorphicInvocationInspection, PhpUndefinedMethodInspection
+ */
 namespace tests\Feature\Identity;
 
 use app\Modules\Identity\Service\SessionCleanupService;
@@ -90,7 +94,8 @@ final class SessionCleanupTest extends IdentityTestCase
         $dispatcher = new Dispatcher();
         // 在批删除完成时模拟锁过期及另一实例接管，随后真实执行原持有者的 Lua 释放。
         $dispatcher->listen(QueryExecuted::class, function (QueryExecuted $event) use ($redis): void {
-            if (str_starts_with($event->sql, 'DELETE FROM user_refresh_tokens')) {
+            // Eloquent 生成的是小写带引号的 `delete from "user_refresh_tokens" where "id" in (...)`，大小写不敏感匹配
+            if (stripos($event->sql, 'delete from "user_refresh_tokens"') !== false) {
                 $ttl = $redis->ttl(self::LOCK_KEY);
                 $this->assertGreaterThan(0, $ttl);
                 $this->assertLessThanOrEqual(600, $ttl);
