@@ -27,3 +27,5 @@
 *.iml
 .DS_Store
 Thumbs.db
+/.zcode/
+/.codegraph/
