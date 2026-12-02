@@ -12,6 +12,7 @@ use RuntimeException;
 use support\Request;
 use support\Response;
 use Webman\Push\Api;
+use Webman\Push\PushException;
 
 /**
  * 私有频道订阅鉴权（方案 A）。
@@ -33,13 +34,14 @@ final class PushAuthController
         'socket_id.regex' => '频道或连接 ID 格式错误',
     ];
 
+    /** @throws PushException 推送服务 HTTP 调用失败 */
     public function auth(Request $request): Response
     {
         ['user_id' => $userId] = $request->requireIdentity();
 
         $data = Validator::validate($this->body($request), self::RULES, self::MESSAGES);
         $channelName = $data['channel_name'];
-        if ($channelName !== "private-user-{$userId}") {
+        if ($channelName !== "private-user-$userId") {
             throw new BusinessException(ErrorCode::FORBIDDEN, '', 403);
         }
 

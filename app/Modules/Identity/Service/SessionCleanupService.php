@@ -3,6 +3,7 @@
 namespace app\Modules\Identity\Service;
 
 use Illuminate\Redis\Connections\Connection;
+use Random\RandomException;
 
 final class SessionCleanupService
 {
@@ -22,10 +23,14 @@ final class SessionCleanupService
         return 0
         LUA;
 
-    /** @param array $config 可选覆盖：batch_size、revoked_retention_days、expired_retention_days、max_batches */
+    /**
+     * @param array $config 可选覆盖：batch_size、revoked_retention_days、expired_retention_days、max_batches
+     * @throws RandomException 锁令牌生成失败时
+     */
     public static function run(Connection $redis, array $config = []): int
     {
         $token = bin2hex(random_bytes(16));
+        /** @noinspection PhpPossiblePolymorphicInvocationInspection Illuminate Connection 经 __call 转发 phpredis 命令。 */
         if (!$redis->set(self::LOCK_KEY, $token, 'EX', self::LOCK_TTL, 'NX')) {
             return 0;
         }
@@ -38,6 +43,7 @@ final class SessionCleanupService
                 $config['max_batches'] ?? self::MAX_BATCHES,
             );
         } finally {
+            /** @noinspection PhpPossiblePolymorphicInvocationInspection Illuminate Connection 经 __call 转发 phpredis 命令。 */
             $redis->eval(self::RELEASE_LOCK, 1, self::LOCK_KEY, $token);
         }
     }

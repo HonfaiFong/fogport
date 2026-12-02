@@ -73,7 +73,10 @@ final class BindingTest extends IdentityTestCase
         $redis = IdentityTestApp::redis();
         $observed = $this->createMock(PhpRedisConnection::class);
         $observed->expects($this->once())->method('eval')
-            ->willReturnCallback(static fn (...$args) => $redis->eval(...$args));
+            ->willReturnCallback(static function (...$args) use ($redis) {
+                /** @noinspection PhpPossiblePolymorphicInvocationInspection Illuminate Connection 经 __call 转发 phpredis 命令。 */
+                return $redis->eval(...$args);
+            });
         $observed->expects($this->once())->method('command')
             ->willReturnCallback(function (string $method, array $arguments) use ($redis): mixed {
                 $this->assertSame(0, DB::connection()->transactionLevel(), '签发重验票据时 PostgreSQL 事务必须已提交');

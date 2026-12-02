@@ -93,6 +93,7 @@ final class ConcurrencyTest extends IdentityTestCase
                 $deadline = microtime(true) + 8;
                 do {
                     DB::select('SELECT pg_stat_clear_snapshot()');
+                    /** @noinspection SqlNoDataSourceInspection PostgreSQL 由 docker compose 提供，IDE 侧不配置数据源。 */
                     $blocked = DB::scalar("SELECT EXISTS (
                         SELECT 1 FROM pg_stat_activity
                         WHERE query LIKE 'insert into %user_social_identities%'

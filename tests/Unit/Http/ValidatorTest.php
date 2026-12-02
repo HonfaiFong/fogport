@@ -265,7 +265,7 @@ final class ValidatorTest extends TestCase
 
         // 未覆盖的规则回落到内置中文默认文案
         try {
-            Validator::validate([], ['provider' => ['required', 'string']], []);
+            Validator::validate([], ['provider' => ['required', 'string']]);
             self::fail('缺失字段必须被拒绝');
         } catch (BusinessException $e) {
             self::assertSame('参数 provider 缺失或格式错误', $e->getMessage());

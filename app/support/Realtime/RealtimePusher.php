@@ -7,9 +7,11 @@ namespace app\support\Realtime;
 use RuntimeException;
 use stdClass;
 use Webman\Push\Api;
+use Webman\Push\PushException;
 
 final class RealtimePusher
 {
+    /** @throws PushException webman/push HTTP 调用失败 */
     public function pushToUser(string $userId, string $type, array $data): bool
     {
         $push = config('plugin.webman.push.app');
@@ -17,7 +19,7 @@ final class RealtimePusher
             return false;
         }
 
-        $channel = "private-user-{$userId}";
+        $channel = "private-user-$userId";
         $api = new Api($push['api'], $push['app_key'], $push['app_secret']);
         $info = $api->getChannelInfo($channel);
         if (!is_bool($info->occupied ?? null)) {
@@ -39,11 +41,13 @@ final class RealtimePusher
     }
 
     // KICKED 由客户端按 sid 处理。强制会话鉴权由 PostgreSQL 会话表和 AuthMiddleware 执行。
+    /** @throws PushException */
     public function kickSession(string $userId, string $sessionId, string $reason = 'session_revoked'): void
     {
         $this->pushToUser($userId, 'KICKED', ['sid' => $sessionId, 'reason' => $reason]);
     }
 
+    /** @throws PushException */
     public function kickUser(string $userId, string $reason = 'account_banned'): void
     {
         $this->pushToUser($userId, 'KICKED', ['sid' => null, 'reason' => $reason]);

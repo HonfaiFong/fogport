@@ -1,6 +1,8 @@
 <?php
 /**
  * Start file for windows
+ *
+ * @noinspection DuplicatedCode 与 webman 为同源的双平台启动入口，上游骨架即如此设计。
  */
 chdir(__DIR__);
 require_once __DIR__ . '/vendor/autoload.php';

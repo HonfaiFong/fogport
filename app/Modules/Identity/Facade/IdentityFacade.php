@@ -62,9 +62,9 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
         $personas = $personaIds === [] ? [] : Persona::query()
             ->whereKey(array_unique($personaIds))->get(['id', 'alias_name', 'avatar_code', 'mood_tag'])->keyBy('id');
 
-        $authors = [];
-        foreach ($specs as $key => $spec) {
-            $authors[$key] = match ($spec['mode']) {
+        // array_map 单数组调用保留原键，作者渲染与输入 specs 一一对应
+        return array_map(
+            fn (array $spec): array => match ($spec['mode']) {
                 'REAL' => AuthorPresenter::renderReal(
                     $users[strtolower($spec['user_id'])] ?? null,
                     $spec['show_guardian'] ?? false,
@@ -75,10 +75,9 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
                     $spec['is_op'] ?? false,
                 ),
                 default => throw new InvalidArgumentException('身份模式无效'),
-            };
-        }
-
-        return $authors;
+            },
+            $specs,
+        );
     }
 
     public function assertCanSpeak(string $userId): void
@@ -97,11 +96,17 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
 
     public function getTrustScore(string $userId): int
     {
-        return User::query()->whereKey($userId)->value('trust_score') ?? self::userNotFound();
+        $score = User::query()->whereKey($userId)->value('trust_score');
+        if ($score === null) {
+            self::userNotFound();
+        }
+
+        return (int) $score;
     }
 
     public function banUser(string $userId, string $reason, ?CarbonImmutable $expiresAt = null): void
     {
+        /** @noinspection PhpUnhandledExceptionInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。 */
         DB::transaction(function () use ($userId, $reason, $expiresAt): void {
             $user = User::query()->whereKey($userId)->lockForUpdate()->first() ?? self::userNotFound();
             $user->status = User::STATUS_BANNED;
@@ -113,6 +118,7 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
 
     public function unbanUser(string $userId): void
     {
+        /** @noinspection PhpUnhandledExceptionInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。 */
         DB::transaction(function () use ($userId): void {
             $user = User::query()->whereKey($userId)->lockForUpdate()->first();
             if ($user?->status === User::STATUS_BANNED) {

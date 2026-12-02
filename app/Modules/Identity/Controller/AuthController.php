@@ -8,6 +8,7 @@ use app\Modules\Identity\Service\TokenService;
 use app\support\ApiResponse;
 use app\support\Http\JsonInput;
 use app\support\Http\Validator;
+use JsonException;
 use support\Request;
 use support\Response;
 
@@ -48,6 +49,8 @@ final class AuthController
 
     /**
      * POST /v1/auth/social/challenges（匿名；绑定 / 重新验证用途需登录态）
+     *
+     * @throws JsonException
      */
     public function challenge(Request $request): Response
     {
@@ -68,6 +71,8 @@ final class AuthController
 
     /**
      * POST /v1/auth/social/{provider}/login（匿名）
+     *
+     * @throws JsonException
      */
     public function socialLogin(Request $request, string $provider): Response
     {
@@ -83,6 +88,8 @@ final class AuthController
 
     /**
      * POST /v1/auth/register（匿名）：新建账号 201，复用并发注册已建立的账号 200
+     *
+     * @throws JsonException
      */
     public function register(Request $request): Response
     {
@@ -103,6 +110,8 @@ final class AuthController
 
     /**
      * POST /v1/auth/refresh（匿名）
+     *
+     * @throws JsonException
      */
     public function refresh(Request $request): Response
     {
@@ -113,6 +122,8 @@ final class AuthController
 
     /**
      * POST /v1/auth/logout
+     *
+     * @throws JsonException
      */
     public function logout(Request $request): Response
     {
@@ -124,6 +135,8 @@ final class AuthController
 
     /**
      * POST /v1/auth/logout-all
+     *
+     * @throws JsonException
      */
     public function logoutAll(Request $request): Response
     {
@@ -134,6 +147,8 @@ final class AuthController
 
     /**
      * POST /v1/auth/reauth/{provider}：action 声明票据只能用于 bind 还是 delete
+     *
+     * @throws JsonException
      */
     public function reauth(Request $request, string $provider): Response
     {
@@ -154,6 +169,8 @@ final class AuthController
 
     /**
      * POST /v1/auth/deletion/requests（匿名，仅被封禁账号）
+     *
+     * @throws JsonException
      */
     public function requestDeletion(Request $request): Response
     {
@@ -172,6 +189,8 @@ final class AuthController
 
     /**
      * POST /v1/auth/deletion/confirm（匿名）
+     *
+     * @throws JsonException
      */
     public function confirmDeletion(Request $request): Response
     {

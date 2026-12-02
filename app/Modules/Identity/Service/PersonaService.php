@@ -24,7 +24,7 @@ final readonly class PersonaService
     /** @return list<array> */
     public function listForUser(string $userId): array
     {
-        return Persona::query()->ownedBy($userId)->active()->permanent()->orderBy('created_at')->orderBy('id')
+        return Persona::query()->ownedBy($userId)->active()->permanent()->oldest()->orderBy('id')
             ->get()->map(PersonaPresenter::render(...))->all();
     }
 
@@ -32,6 +32,7 @@ final readonly class PersonaService
     {
         $aliasName = self::aliasName($aliasName);
 
+        /** @noinspection PhpUnhandledExceptionInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。 */
         return DB::transaction(function () use ($userId, $aliasName, $avatarCode, $moodTag, $isEphemeral): array {
             self::lockUser($userId);
             if (!$isEphemeral && Persona::query()->ownedBy($userId)->active()->permanent()->count() >= $this->maxCount) {
@@ -49,7 +50,10 @@ final readonly class PersonaService
         });
     }
 
-    /** @param array{alias_name?: string, avatar_code?: ?string, mood_tag?: ?string} $patch */
+    /**
+     * @param array{alias_name?: string, avatar_code?: ?string, mood_tag?: ?string} $patch
+     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
+     */
     public function update(string $userId, string $personaId, array $patch): array
     {
         $query = self::owned($userId, $personaId);
@@ -57,6 +61,7 @@ final readonly class PersonaService
             $patch['alias_name'] = self::aliasName($patch['alias_name']);
         }
 
+        /** @noinspection PhpUnhandledExceptionInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。 */
         return DB::transaction(static function () use ($userId, $query, $patch): array {
             self::lockUser($userId);
             $persona = $query->first() ?? self::notFound();
@@ -70,6 +75,7 @@ final readonly class PersonaService
     {
         $query = self::owned($userId, $personaId);
 
+        /** @noinspection PhpUnhandledExceptionInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。 */
         DB::transaction(static function () use ($userId, $query): void {
             self::lockUser($userId);
             if ($query->update(['is_deleted' => true]) !== 1) {

@@ -1,5 +1,6 @@
 #!/usr/bin/env php
 <?php
+/** @noinspection DuplicatedCode 与 windows.php 为同源的双平台启动入口，上游骨架即如此设计。 */
 
 use Webman\Config;
 use Webman\Console\Command;
@@ -9,6 +10,7 @@ use Dotenv\Dotenv;
 if (!Phar::running()) {
     chdir(__DIR__);
 }
+/** @noinspection DuplicatedCode 与上游 webman/console 骨架一致的启动引导段。 */
 require_once __DIR__ . '/vendor/autoload.php';
 
 if (!$appConfigFile = config_path('app.php')) {
@@ -42,6 +44,7 @@ if (!in_array($argv[1] ?? '', ['start', 'restart', 'stop', 'status', 'reload', '
     }
 }
 
+/** @noinspection DuplicatedCode 命令装载逻辑与上游骨架一致。 */
 $cli = new Command();
 $cli->setName('webman cli');
 $cli->installInternalCommands();

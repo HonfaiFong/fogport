@@ -8,6 +8,7 @@ use app\Modules\Identity\Service\PersonaService;
 use app\support\ApiResponse;
 use app\support\Http\JsonInput;
 use app\support\Http\Validator;
+use JsonException;
 use support\Request;
 use support\Response;
 
@@ -44,11 +45,13 @@ final class PersonaController
     {
     }
 
+    /** @throws JsonException */
     public function index(Request $request): Response
     {
         return ApiResponse::ok($request, ['personas' => $this->personas->listForUser($request->requireIdentity()['user_id'])]);
     }
 
+    /** @throws JsonException */
     public function store(Request $request): Response
     {
         $data = Validator::validate(self::trimOptionalText(JsonInput::body($request)), [
@@ -67,6 +70,7 @@ final class PersonaController
         ), 201);
     }
 
+    /** @throws JsonException */
     public function update(Request $request, string $personaId): Response
     {
         $data = Validator::validate(self::trimOptionalText(JsonInput::body($request)), [

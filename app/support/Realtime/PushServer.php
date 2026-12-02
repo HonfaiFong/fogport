@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace app\support\Realtime;
 
+use Random\RandomException;
 use Webman\Push\Server;
 
 /** 收窄 webman/push 1.1.1 的客户端入口，订阅、心跳与发布继续由插件处理。 */
@@ -51,6 +52,7 @@ final class PushServer extends Server
         return parent::error($code, str_starts_with($message, 'Received invalid Auth') ? 'Received invalid Auth' : $message);
     }
 
+    /** @throws RandomException 平台 CSPRNG 不可用时（实践中不会发生） */
     protected function createsocketID($connection): string
     {
         // 上游默认前缀固定，避免 Worker 重启后旧签名绑定到新连接。

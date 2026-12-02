@@ -6,6 +6,7 @@ use app\Modules\Identity\Service\AccountService;
 use app\support\ApiResponse;
 use app\support\Http\JsonInput;
 use app\support\Http\Validator;
+use JsonException;
 use support\Request;
 use support\Response;
 
@@ -49,6 +50,8 @@ final class MeController
 
     /**
      * GET /v1/me
+     *
+     * @throws JsonException
      */
     public function show(Request $request): Response
     {
@@ -57,6 +60,8 @@ final class MeController
 
     /**
      * PATCH /v1/me：只允许 nickname / bio / gender，缺省字段保留原值
+     *
+     * @throws JsonException
      */
     public function update(Request $request): Response
     {
@@ -71,6 +76,8 @@ final class MeController
 
     /**
      * DELETE /v1/me：需要与本会话绑定的重新验证票据
+     *
+     * @throws JsonException
      */
     public function destroy(Request $request): Response
     {
@@ -84,6 +91,8 @@ final class MeController
 
     /**
      * GET /v1/me/identities
+     *
+     * @throws JsonException
      */
     public function identities(Request $request): Response
     {
@@ -92,6 +101,8 @@ final class MeController
 
     /**
      * POST /v1/me/identities/{provider}
+     *
+     * @throws JsonException
      */
     public function bind(Request $request, string $provider): Response
     {

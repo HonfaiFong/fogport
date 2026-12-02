@@ -26,7 +26,8 @@ final class UserPushDevice extends Model
 {
     protected $table = 'user_push_devices';
 
-    public const CREATED_AT = null;
+    /** 表内只有 updated_at */
+    public const null CREATED_AT = null;
 
     protected $fillable = ['id', 'user_id', 'platform', 'vendor', 'push_token', 'device_id', 'updated_at'];
 

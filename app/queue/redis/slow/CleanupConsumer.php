@@ -2,6 +2,7 @@
 
 namespace app\queue\redis\slow;
 
+use RuntimeException;
 use Webman\RedisQueue\Consumer;
 
 /**
@@ -20,6 +21,6 @@ class CleanupConsumer implements Consumer
     public function consume($data): void
     {
         // TODO: 委托 app\Modules\Can\Service\MediaCleanupService::handle($data)
-        throw new \RuntimeException('Consumer not implemented: ' . static::class);
+        throw new RuntimeException('Consumer not implemented: ' . static::class);
     }
 }

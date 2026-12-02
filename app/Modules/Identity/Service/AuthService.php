@@ -149,6 +149,7 @@ final class AuthService
      * 平台凭据必须映射到本人已有的那条绑定。
      *
      * @throws JsonException
+     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
      */
     public function reauth(string $provider, string $challenge, string $credential, string $userId, string $sessionId, string $action): array
     {
@@ -164,6 +165,7 @@ final class AuthService
         $this->tickets->consumeChallenge($challenge, TicketStore::PURPOSE_REAUTH, $provider, $userId, $sessionId);
         $identity = $this->social->verify($provider, $credential);
 
+        /** @noinspection PhpUnhandledExceptionInspection 其他事务异常回滚后交给全局异常处理器。 */
         DB::transaction(function () use ($identity, $userId, $sessionId): void {
             $user = User::query()->whereKey($userId)->lockForUpdate()->first()
                 ?? throw new BusinessException(ErrorCode::UNAUTHORIZED, '', 401);

@@ -7,6 +7,7 @@ namespace tests\Feature\Realtime;
 use app\Modules\Identity\Service\TicketStore;
 use app\support\Realtime\RealtimePusher;
 use Illuminate\Support\Facades\DB;
+use stdClass;
 use tests\Feature\Identity\IdentityTestCase;
 use tests\Support\HttpKernel;
 use tests\Support\InterceptLogs;
@@ -69,7 +70,7 @@ final class RealtimePusherTest extends IdentityTestCase
         [$first, $second] = $this->events();
         $this->assertEvent($first, 'user-1', 'MSG_NEW', ['seq' => 42]);
         $this->assertEvent($second, 'user-1', 'MSG_NEW', []);
-        self::assertInstanceOf(\stdClass::class, json_decode($second['data'])->data);
+        self::assertInstanceOf(stdClass::class, json_decode($second['data'])->data);
         self::assertGreaterThanOrEqual($before, json_decode($first['data'])->ts);
     }
 

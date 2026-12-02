@@ -82,6 +82,7 @@ final class IdentityFacadeTest extends IdentityTestCase
             );
             $personaQueries = DB::getQueryLog();
             $this->assertCount(1, $personaQueries);
+            /** @noinspection SqlNoDataSourceInspection PostgreSQL 由 docker compose 提供，IDE 侧不配置数据源。 */
             $this->assertStringContainsString('select "id", "alias_name", "avatar_code", "mood_tag" from "personas"', $personaQueries[0]['query']);
             $this->assertStringNotContainsString('is_deleted', $personaQueries[0]['query']);
 
@@ -92,6 +93,7 @@ final class IdentityFacadeTest extends IdentityTestCase
             );
             $userQueries = DB::getQueryLog();
             $this->assertCount(1, $userQueries);
+            /** @noinspection SqlNoDataSourceInspection PostgreSQL 由 docker compose 提供，IDE 侧不配置数据源。 */
             $this->assertStringContainsString('select "id", "nickname", "is_guardian" from "users"', $userQueries[0]['query']);
 
             DB::flushQueryLog();

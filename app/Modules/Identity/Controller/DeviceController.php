@@ -7,6 +7,7 @@ namespace app\Modules\Identity\Controller;
 use app\Modules\Identity\Service\PushDeviceService;
 use app\support\ApiResponse;
 use app\support\Http\Validator;
+use JsonException;
 use support\Request;
 use support\Response;
 
@@ -29,6 +30,7 @@ final class DeviceController
     {
     }
 
+    /** @throws JsonException */
     public function upsert(Request $request): Response
     {
         $data = Validator::validateJson($request, [

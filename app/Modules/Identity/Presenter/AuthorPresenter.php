@@ -12,7 +12,7 @@ final class AuthorPresenter
 {
     public static function renderReal(?User $user, bool $showGuardian = false): array
     {
-        return self::realFields($user) + ['is_guardian' => $showGuardian && (bool) $user?->is_guardian];
+        return self::realFields($user) + ['is_guardian' => $showGuardian && $user?->is_guardian];
     }
 
     public static function renderPersona(?Persona $persona, string $scopedToken, bool $isOp = false): array
