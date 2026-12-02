@@ -18,6 +18,8 @@ use app\support\UuidV7;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use JsonException;
+use LogicException;
 use Ramsey\Uuid\Uuid;
 
 /**
@@ -141,6 +143,8 @@ final readonly class CommentService
      *
      * @return array{items: list<array>, next_cursor: ?string}
      * @throws BusinessException 罐头不可见 404 / 游标非法或跨罐复用 400
+     * @throws JsonException 游标编码失败（理论不可达，created_at 恒为合法时间）
+     * @noinspection LaravelSimplifyOrderByInspection keyset 翻页需要 (created_at, id) 双列稳定排序
      */
     public function listComments(string $viewerId, string $canId, int $limit = 20, ?string $cursor = null): array
     {
@@ -164,6 +168,8 @@ final readonly class CommentService
             });
         }
 
+        // keyset 翻页必须 (created_at, id) 双列稳定排序，检查建议不适用
+        // keyset 翻页必须 (created_at, id) 双列稳定排序，检查建议不适用
         $rows = $query->orderBy('created_at')->orderBy('id')->limit($limit + 1)->get();
         $hasMore = $rows->count() > $limit;
         $page = $rows->take($limit);
@@ -224,7 +230,7 @@ final readonly class CommentService
                 continue;
             }
             $participant = $participants[$comment->can_id . ':' . $comment->author_user_id]
-                ?? throw new \LogicException("评论 {$comment->id} 缺失作者身份记录（can_participants）");
+                ?? throw new LogicException("评论 $comment->id 缺失作者身份记录（can_participants）");
             $specs[$comment->id] = self::authorSpec($can, $participant);
         }
         $authors = $specs === [] ? [] : $identity->renderAuthorsBatch($specs);
@@ -285,10 +291,13 @@ final readonly class CommentService
                 'scoped_token' => $participant->scoped_token,
                 'is_op' => $participant->user_id === $can->author_user_id,
             ],
-            default => throw new \LogicException("评论作者身份模式非法：{$participant->identity_mode}"),
+            default => throw new LogicException("评论作者身份模式非法：$participant->identity_mode"),
         };
     }
 
+    /**
+     * @throws JsonException
+     */
     private static function encodeCursor(Comment $comment, string $canId): string
     {
         return KeysetCursor::encode($comment->created_at?->utc()->format('Y-m-d\TH:i:s.uP'), $comment->id, 'can:' . $canId);

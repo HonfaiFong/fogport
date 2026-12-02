@@ -10,6 +10,7 @@ use app\Modules\Can\Model\Can;
 use app\Modules\Can\Model\CanLike;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
+use Throwable;
 
 /**
  * 共鸣（点赞）：零压力轻互动——不建帖内身份、不出站身份信息，幂等 204。
@@ -30,7 +31,7 @@ final readonly class LikeService
      * 点赞（幂等）：可见才可赞；已点过则静默成功，计数不重复增加。
      *
      * @throws BusinessException 罐头不可见 404 CAN_NOT_FOUND
-     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
+     * @throws Throwable 事务底层异常（Illuminate 事务回滚后经全局异常处理器传播）
      */
     public function like(string $userId, string $canId): void
     {
@@ -57,6 +58,7 @@ final readonly class LikeService
      * 取消共鸣（幂等）：无共鸣记录时静默成功；真实删行时精确 -1（CHECK 非负兜底，不掩盖不一致）。
      *
      * @throws BusinessException 罐头不可见 404 CAN_NOT_FOUND
+     * @throws Throwable 事务底层异常（见下方 nox，经全局异常处理器传播）
      * @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器传播底层异常。
      */
     public function unlike(string $userId, string $canId): void

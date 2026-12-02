@@ -11,6 +11,7 @@ use app\Modules\Safety\Presenter\BlockPresenter;
 use app\support\KeysetCursor;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
+use JsonException;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Ramsey\Uuid\Uuid;
@@ -97,7 +98,9 @@ final readonly class BlockService
      * 拉黑列表：游标分页（keyset，按 created_at DESC + id DESC），默认 20、最大 50。
      *
      * @return array{items: list<array>, next_cursor: ?string}
+     *
      * @throws BusinessException 游标非法时 400
+     * @throws JsonException 游标编码失败（理论不可达，created_at 恒为合法时间）
      */
     public function listForUser(string $userId, int $limit = 20, ?string $cursor = null): array
     {
@@ -216,7 +219,11 @@ final readonly class BlockService
             ->all();
     }
 
-    /** 游标：base64url(JSON{t, id})；t 为该行 created_at 的 UTC ISO 字符串（带微秒），维持既有 /blocks 合约 */
+    /**
+     * 游标：base64url(JSON{t, id})；t 为该行 created_at 的 UTC ISO 字符串（带微秒），维持既有 /blocks 合约
+     *
+     * @throws JsonException
+     */
     private static function encodeCursor(UserBlock $block): string
     {
         return KeysetCursor::encode($block->created_at?->utc()->format('Y-m-d\TH:i:s.uP'), $block->id);

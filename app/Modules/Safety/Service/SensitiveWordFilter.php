@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace app\Modules\Safety\Service;
 
 use app\exception\BusinessException;
+use Normalizer;
 use app\exception\ErrorCode;
 
 /**
@@ -106,9 +107,10 @@ final class SensitiveWordFilter
      */
     private static function normalize(string $text): string
     {
-        if (class_exists(\Normalizer::class)) {
-            /** @noinspection PhpFullyQualifiedNameUsageInspection intl 扩展可选，存在时优先 */
-            $normalized = \Normalizer::normalize($text, \Normalizer::FORM_KC);
+        // intl 扩展可选：缺失时走纯 PHP 降级表，无需 composer 声明 ext-intl
+        /** @noinspection PhpComposerExtensionStubsInspection 有降级实现，扩展可选 */
+        if (class_exists(Normalizer::class)) {
+            $normalized = Normalizer::normalize($text, Normalizer::FORM_KC);
             $text = $normalized === false ? $text : $normalized;
         } else {
             $text = self::fallbackNormalize($text);

@@ -13,11 +13,11 @@ use Webman\Http\Response;
 use Webman\MiddlewareInterface;
 
 /**
- * 固定窗口限流中间件：按客户端 IP 或按用户对指定场景计数，超限返回 429。
+ * 滑动窗口限流中间件：按客户端 IP 或按用户对指定场景计数，超限返回 429。
  *
  * 阈值取自 config("$configGroup.rate_limit.$scene")；键名前缀取 $keyNamespace，
- * 最终键为 fogport:rl:{keyNamespace}:{scene}:{key}。缺省 configGroup=identity、keyNamespace=auth，
- * 与既有 1~2 参调用及 fogport:rl:auth:* 键名 100% 向下兼容。受信代理始终来自
+ * 最终键为 fogport:rl:sliding:{keyNamespace}:{scene}:{key}。缺省 configGroup=identity、keyNamespace=auth，
+ * 与既有 1~2 参调用 100% 向下兼容（物理键名统一切到 rl:sliding: 前缀）。受信代理始终来自
  * config('identity.rate_limit.trusted_proxies')（代理拓扑是部署级事实，不分模块）。
  * keyMode 为 user 时必须排在 AuthMiddleware 之后。实例在进程内复用，只持有不可变配置。
  */
@@ -37,9 +37,9 @@ class RateLimitMiddleware implements MiddlewareInterface
         private readonly string $configGroup = 'identity',
         private readonly string $keyNamespace = 'auth',
     ) {
-        $limits = config("{$this->configGroup}.rate_limit.$scene") ?? [];
+        $limits = config("$this->configGroup.rate_limit.$scene") ?? [];
         if (!isset($limits['limit'], $limits['window'])) {
-            throw new InvalidArgumentException("{$this->configGroup}.rate_limit.$scene 未配置");
+            throw new InvalidArgumentException("$this->configGroup.rate_limit.$scene 未配置");
         }
         $this->limit = (int) $limits['limit'];
         $this->window = (int) $limits['window'];
@@ -54,7 +54,7 @@ class RateLimitMiddleware implements MiddlewareInterface
             ? 'user:' . $request->requireIdentity()['user_id']
             : 'ip:' . self::clientIp($request, $this->trustedProxies);
 
-        if (!(new RateLimiter(Redis::connection()))->allow("{$this->keyNamespace}:{$this->scene}", $key, $this->limit, $this->window)) {
+        if (!(new RateLimiter(Redis::connection()))->allow("$this->keyNamespace:$this->scene", $key, $this->limit, $this->window)) {
             throw new BusinessException(ErrorCode::RATE_LIMITED, '', 429);
         }
 

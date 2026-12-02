@@ -10,7 +10,7 @@ use Webman\Route;
  * Safety 模块路由（前缀 /v1）。
  *
  * 全部需要登录态；block / report 场景按用户限流（RateLimitMiddleware 第 3、4 参把
- * 配置组与键前缀切到 safety，最终键 fogport:rl:safety:{scene}:user:{userId}）。
+ * 配置组与键前缀切到 safety，最终键 fogport:rl:sliding:safety:{scene}:user:{userId}）。
  */
 
 $rateLimit = static fn (string $scene, string $keyMode = 'user'): RateLimitMiddleware => new RateLimitMiddleware($scene, $keyMode, 'safety', 'safety');

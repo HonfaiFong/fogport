@@ -11,7 +11,7 @@ use Webman\Route;
 /**
  * Can 模块路由（前缀 /v1）。
  *
- * 全部需要登录态；发布 / 评论 / 共鸣按用户限流（键 fogport:rl:can:{scene}:user:{userId}）。
+ * 全部需要登录态；发布 / 评论 / 共鸣按用户限流（键 fogport:rl:sliding:can:{scene}:user:{userId}）。
  * 海列表与详情 / 删除复用通用读路径，暂不单独限流。
  */
 

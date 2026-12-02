@@ -254,7 +254,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         $kernel = HttpKernel::boot();
         // 固定 IP 的计数可能残留自一分钟内的上一次运行，先清掉这几个桶
         $buckets = ['198.51.100.1', '198.51.100.2', '203.0.113.99', '192.0.2.10', '192.0.2.11'];
-        IdentityTestApp::redis()->command('del', array_map(fn (string $ip): string => "rl:auth:challenge:ip:$ip", $buckets));
+        IdentityTestApp::redis()->command('del', array_map(fn (string $ip): string => "rl:sliding:auth:challenge:ip:$ip", $buckets));
 
         $challenge = function (string $remoteIp, ?string $forwardedFor = null) use ($kernel): HttpResponse {
             $options = ['remoteIp' => $remoteIp, 'json' => ['provider' => 'wechat', 'purpose' => 'login']];

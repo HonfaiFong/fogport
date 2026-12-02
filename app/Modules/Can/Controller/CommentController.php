@@ -2,11 +2,10 @@
 
 namespace app\Modules\Can\Controller;
 
-use app\exception\BusinessException;
-use app\exception\ErrorCode;
 use app\Modules\Can\Service\CommentService;
 use app\support\ApiResponse;
 use app\support\Http\Validator;
+use JsonException;
 use support\Request;
 use support\Response;
 
@@ -30,7 +29,7 @@ final class CommentController
     /**
      * POST /v1/cans/{canId}/comments
      *
-     * @throws \JsonException
+     * @throws JsonException
      */
     public function store(Request $request, string $canId): Response
     {
@@ -59,24 +58,13 @@ final class CommentController
     /**
      * GET /v1/cans/{canId}/comments?limit=&cursor=（旧→新）
      *
-     * @throws BusinessException limit / cursor 错误输入一律 400（limit 数值范围由服务收敛）
+     * @throws JsonException
      */
     public function index(Request $request, string $canId): Response
     {
-        $limitParam = $request->get('limit');
-        $limit = 20;
-        if ($limitParam !== null) {
-            $limit = filter_var($limitParam, FILTER_VALIDATE_INT);
-            if ($limit === false) {
-                throw new BusinessException(ErrorCode::INVALID_PARAM, '参数 limit 缺失或格式错误', 400);
-            }
-        }
-        $cursor = $request->get('cursor');
-        if ($cursor !== null && !is_string($cursor)) {
-            throw new BusinessException(ErrorCode::INVALID_PARAM, '参数 cursor 缺失或格式错误', 400);
-        }
+        ['limit' => $limit, 'cursor' => $cursor] = ListQuery::limitAndCursor($request);
 
-        $page = $this->comments->listComments($request->requireIdentity()['user_id'], $canId, $limit, $cursor === '' ? null : $cursor);
+        $page = $this->comments->listComments($request->requireIdentity()['user_id'], $canId, $limit, $cursor);
 
         return ApiResponse::ok($request, $page);
     }

@@ -4,6 +4,7 @@ namespace app\Modules\Safety\Controller;
 
 use app\Modules\Safety\Service\ReportService;
 use app\support\ApiResponse;
+use JsonException;
 use app\support\Http\Validator;
 use support\Request;
 use support\Response;
@@ -27,7 +28,7 @@ final class ReportController
     /**
      * POST /v1/reports
      *
-     * @throws \JsonException
+     * @throws JsonException
      */
     public function store(Request $request): Response
     {

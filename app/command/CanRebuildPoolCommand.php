@@ -4,6 +4,7 @@ namespace app\command;
 
 use app\Modules\Can\Model\Sea;
 use app\Modules\Can\Service\CanPool;
+use support\Container;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -55,7 +56,7 @@ class CanRebuildPoolCommand extends Command
                 return Command::FAILURE;
             }
             if (!Sea::query()->whereKey($seaId)->exists()) {
-                $output->writeln("<error>情绪海 {$seaId} 不存在</error>");
+                $output->writeln("<error>情绪海 $seaId 不存在</error>");
 
                 return Command::FAILURE;
             }
@@ -69,15 +70,15 @@ class CanRebuildPoolCommand extends Command
             }
         }
 
-        $pool = \support\Container::get(CanPool::class);
+        $pool = Container::get(CanPool::class);
         foreach ($seaIds as $seaId) {
             try {
                 $count = $pool->rebuildSea((int) $seaId, $chunk);
                 // 换入已原子完成；换入后的 resync 修复若失败只记 warning（不回报到命令），由定时恢复收敛
-                $output->writeln("<info>sea {$seaId}: 累积 {$count} 罐头，池已原子换入（PERSIST 永久化，容量上限内）</info>");
+                $output->writeln("<info>sea $seaId: 累积 $count 罐头，池已原子换入（PERSIST 永久化，容量上限内）</info>");
             } catch (Throwable $e) {
                 // 仅换入之前失败会到这里：live 键全程未被触碰，旧池保留，可重跑
-                $output->writeln("<error>sea {$seaId} 重建失败（换入前失败，旧池保留，可重跑）：" . $e::class . '</error>');
+                $output->writeln("<error>sea $seaId 重建失败（换入前失败，旧池保留，可重跑）：" . $e::class . '</error>');
 
                 return Command::FAILURE;
             }

@@ -116,6 +116,7 @@ final class AuthService
                     'terms_accepted_at' => CarbonImmutable::now(),
                 ]);
                 $tokens = $this->tokens->issueSession($user->id);
+                // 关系模型 UserSocialIdentity::$fillable 已含全部键（provider/app_id/openid）。
                 $user->socialIdentities()->create([
                     'id' => UuidV7::generate(),
                     'provider' => $identity['provider'],

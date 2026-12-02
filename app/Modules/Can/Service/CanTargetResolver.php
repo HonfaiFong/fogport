@@ -6,6 +6,7 @@ namespace app\Modules\Can\Service;
 
 use app\Modules\Safety\Contract\TargetResolverInterface;
 use app\Modules\Safety\DTO\ResolvedTarget;
+use Closure;
 
 /**
  * Safety 载体 CAN 的穿透解析：载体 ID → 可见性裁决后的底层真实作者。
@@ -23,8 +24,8 @@ final readonly class CanTargetResolver implements TargetResolverInterface
     /** Safety TargetRegistry 的载体类型（契约字面量，仅 CAN） */
     private const string SOURCE_TYPE = 'CAN';
 
-    /** @param callable(): CanService $canService 惰性服务提供器 */
-    public function __construct(private readonly \Closure $canService)
+    /** @param Closure(): CanService $canService 惰性服务提供器 */
+    public function __construct(private Closure $canService)
     {
     }
 

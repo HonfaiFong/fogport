@@ -56,7 +56,7 @@ final readonly class ModerationService
         DB::transaction(function () use ($handler, $targetType, $targetId): void {
             // 与 ReportService 共用同一把载体级 PG 事务咨询锁：异步机审与众包举报并发命中同一目标时
             // 串行执行处置与结案，杜绝重复触发（事务体开头获取，提交或回滚时自动释放）
-            DbLock::advisoryXactLock("{$targetType}:{$targetId}");
+            DbLock::advisoryXactLock("$targetType:$targetId");
 
             $action = $handler->applyAutoModeration($targetId);
             if ($action === null) {

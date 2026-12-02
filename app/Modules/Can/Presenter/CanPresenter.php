@@ -9,6 +9,8 @@ use app\Modules\Can\Model\CanLike;
 use app\Modules\Can\Model\CanParticipant;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use Illuminate\Support\Collection;
+use LogicException;
+
 
 /**
  * 罐头出站白名单：id / sea_id / content / visibility / allow_comment /
@@ -56,7 +58,7 @@ final class CanPresenter
         $specs = [];
         foreach ($cans as $can) {
             $op = $participants[$can->id . ':' . $can->author_user_id]
-                ?? throw new \LogicException("罐头 {$can->id} 缺失楼主身份记录（can_participants）");
+                ?? throw new LogicException("罐头 $can->id 缺失楼主身份记录（can_participants）");
             $specs[$can->id] = self::authorSpec($can, $op);
         }
 
@@ -92,7 +94,7 @@ final class CanPresenter
                 'scoped_token' => $op->scoped_token,
                 'is_op' => true,
             ],
-            default => throw new \LogicException("罐头 {$can->id} 的楼主身份模式非法：{$op->identity_mode}"),
+            default => throw new LogicException("罐头 $can->id 的楼主身份模式非法：$op->identity_mode"),
         };
     }
 }

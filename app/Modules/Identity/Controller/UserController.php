@@ -4,6 +4,7 @@ namespace app\Modules\Identity\Controller;
 
 use app\Modules\Identity\Service\AccountService;
 use app\support\ApiResponse;
+use JsonException;
 use support\Request;
 use support\Response;
 
@@ -13,12 +14,15 @@ use support\Response;
  * 防枚举口径：非法 UUID、双向拉黑、账号不存在或已封禁统一 404，不区分具体原因；
  * 出站经 ProfilePresenter 白名单渲染，trust_score 等内部字段永不输出。
  */
-final class UserController
+final readonly class UserController
 {
-    public function __construct(private readonly AccountService $account)
+    public function __construct(private AccountService $account)
     {
     }
 
+    /**
+     * @throws JsonException
+     */
     public function show(Request $request, string $userId): Response
     {
         return ApiResponse::ok($request, $this->account->publicProfile($request->requireIdentity()['user_id'], $userId));

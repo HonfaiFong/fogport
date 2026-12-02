@@ -203,7 +203,7 @@ Claims 只有 `iss / aud / sub / sid / iat / exp`。`firebase/php-jwt` 只校验
 
 **推送设备**按 `(device_id, vendor)` 原子上报，切换登录账号后更新同一条记录的归属、平台、Token 和更新时间。iOS 允许 `apns/fcm`，Android 允许 `fcm/huawei/xiaomi/oppo/vivo/honor`。`push_token`、`device_id` 分别最多 512、128 字符。上报响应只回传设备、平台与厂商。
 
-限流（`RateLimitMiddleware`，固定窗口，键 `fogport:rl:auth:{scene}:{key}`）：挑战与凭据交换类接口全部覆盖，按客户端 IP；登录态的敏感操作另按用户计。
+限流（`RateLimitMiddleware`，精确滑动窗口，键 `fogport:rl:sliding:auth:{scene}:{key}`）：挑战与凭据交换类接口全部覆盖，按客户端 IP；登录态的敏感操作另按用户计。
 
 | scene | 默认阈值 | 覆盖 |
 | --- | --- | --- |

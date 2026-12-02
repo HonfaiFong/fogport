@@ -94,7 +94,11 @@ readonly class CanPool
         }
     }
 
-    /** 投影一个已加载的罐头（公开入池，其余移除）；异常向上传播给调用方的统一兜底 */
+    /**
+     * 投影一个已加载的罐头（公开入池，其余移除）；异常向上传播给调用方的统一兜底
+     *
+     * @throws Throwable Redis 故障（所有调用方均有 catch / afterCommit 兜底）
+     */
     public static function project(Can $can): void
     {
         $redis = Redis::connection();
@@ -111,7 +115,9 @@ readonly class CanPool
      * 随机捞罐：返回一罐公开、非本人、未拉黑、未捞过的罐头视图；候选耗尽返回 null。
      *
      * @return array|null CanPresenter 白名单视图
-     * @throws BusinessException 海不存在 404；Redis 系统错误向上抛（全局异常处理器统一信封）
+     *
+     * @throws BusinessException 海不存在 404
+     * @throws Throwable Redis 系统错误向上抛（全局异常处理器统一信封）
      */
     public function pick(string $viewerId, int $seaId): ?array
     {
@@ -221,7 +227,10 @@ readonly class CanPool
      * 供 `php webman can:rebuild-pool` 与故障恢复使用。
      *
      * @param int $chunk 每批罐头数（1~5000）
+     *
      * @return int 累积进临时键的公开罐头数（换入后受 keep_top 容量约束，池内可能更少）
+     *
+     * @throws Throwable 换入之前失败（旧池保留）；换入之后的修复失败只记 warning 不上抛
      */
     public function rebuildSea(int $seaId, int $chunk = 500): int
     {
@@ -286,7 +295,11 @@ readonly class CanPool
         return $count;
     }
 
-    /** 临时键写入（protected 供故障注入测试覆写）：写入即续 TTL，异常中断的临时键 1 小时内自动消亡 */
+    /**
+     * 临时键写入（protected 供故障注入测试覆写）：写入即续 TTL，异常中断的临时键 1 小时内自动消亡
+     *
+     * @throws Throwable Redis 故障向上传播（换入前失败，旧池保留）
+     */
     protected function writeTempMember(string $temp, Can $can): void
     {
         $redis = Redis::connection();

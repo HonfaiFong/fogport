@@ -137,7 +137,7 @@ final class CommentApiTest extends CanTestCase
         $bob = $this->makeCanUser();
         $carol = $this->makeCanUser();
         $canId = $this->createCanViaHttp($alice)['id'];
-        $this->flushCanRateLimits([$bob['id']]);
+        $this->flushCanRateLimits([$bob['id']], 'comment');
 
         $root = $this->postJson($alice, "/v1/cans/$canId/comments", ['content' => '根评论', 'identity_mode' => 'REAL'], 201);
         $reply = $this->postJson($bob, "/v1/cans/$canId/comments", ['content' => '引用回复', 'identity_mode' => 'REAL', 'reply_to_id' => $root['id']], 201);
@@ -160,12 +160,12 @@ final class CommentApiTest extends CanTestCase
         // 引用被拉黑作者的评论 → 404（对当前用户不可见）
         $carolComment = $this->postJson($carol, "/v1/cans/$canId/comments", ['content' => 'carol 的话', 'identity_mode' => 'REAL'], 201);
         $this->blocks->blockUsersInternal($bob['id'], $carol['id'], 'CAN', '一条罐头');
-        $this->flushCanRateLimits([$bob['id']]);
+        $this->flushCanRateLimits([$bob['id']], 'comment');
         $this->assertCommentPostError($bob, $canId, ['content' => 'x', 'identity_mode' => 'REAL', 'reply_to_id' => $carolComment['id']], ErrorCode::COMMENT_NOT_FOUND, 404, '拉黑作者目标');
 
         // 跨罐引用 → 404（服务先于约束校验）
         $otherCan = $this->createCanViaHttp($alice)['id'];
-        $this->flushCanRateLimits([$bob['id']]);
+        $this->flushCanRateLimits([$bob['id']], 'comment');
         $this->assertCommentPostError($bob, $otherCan, ['content' => 'x', 'identity_mode' => 'REAL', 'reply_to_id' => $root['id']], ErrorCode::COMMENT_NOT_FOUND, 404, '跨罐引用');
     }
 
@@ -176,7 +176,7 @@ final class CommentApiTest extends CanTestCase
         $bob = $this->makeCanUser();
         $carol = $this->makeCanUser();
         $canId = $this->createCanViaHttp($alice)['id'];
-        $this->flushCanRateLimits([$alice['id'], $bob['id'], $carol['id']]);
+        $this->flushCanRateLimits([$alice['id'], $bob['id'], $carol['id']], 'comment');
 
         $first = $this->postJson($alice, "/v1/cans/$canId/comments", ['content' => '根', 'identity_mode' => 'REAL'], 201);
         $second = $this->postJson($bob, "/v1/cans/$canId/comments", ['content' => '回复根', 'identity_mode' => 'REAL', 'reply_to_id' => $first['id']], 201);
@@ -219,12 +219,12 @@ final class CommentApiTest extends CanTestCase
         $other = $this->makeCanUser();
         $canId = $this->createCanViaHttp($alice)['id'];
         $otherCan = $this->createCanViaHttp($alice)['id'];
-        $this->flushCanRateLimits([$other['id']]);
+        $this->flushCanRateLimits([$other['id']], 'comment');
 
         $ids = [];
         for ($i = 0; $i < 25; $i++) {
             if ($i > 0 && $i % 8 === 0) {
-                $this->flushCanRateLimits([$other['id']]);
+                $this->flushCanRateLimits([$other['id']], 'comment');
             }
             $ids[] = $this->postJson($other, "/v1/cans/$canId/comments", ['content' => "c$i", 'identity_mode' => 'REAL'], 201)['id'];
         }
@@ -296,7 +296,7 @@ final class CommentApiTest extends CanTestCase
         $alice = $this->makeCanUser();
         $bob = $this->makeCanUser();
         $canId = $this->createCanViaHttp($alice)['id'];
-        $this->flushCanRateLimits([$bob['id']]);
+        $this->flushCanRateLimits([$bob['id']], 'comment');
         $limit = (int) config('can.rate_limit.comment.limit');
         $this->assertSame(30, $limit);
 

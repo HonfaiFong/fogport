@@ -8,6 +8,7 @@ use app\Modules\Can\Model\Comment;
 use app\Modules\Safety\Contract\TargetResolverInterface;
 use app\Modules\Safety\DTO\ResolvedTarget;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
+use Closure;
 use Ramsey\Uuid\Uuid;
 
 /**
@@ -26,10 +27,13 @@ final readonly class CommentTargetResolver implements TargetResolverInterface
     /** Safety TargetRegistry 的载体类型（契约字面量，仅 COMMENT） */
     private const string SOURCE_TYPE = 'COMMENT';
 
-    /** @param callable(): CanService $canService 惰性服务提供器 @param callable(): SafetyFacadeInterface $safety 惰性门面提供器 */
+    /**
+     * @param Closure(): CanService $canService 惰性服务提供器
+     * @param Closure(): SafetyFacadeInterface $safety 惰性门面提供器
+     */
     public function __construct(
-        private readonly \Closure $canService,
-        private readonly \Closure $safety,
+        private Closure $canService,
+        private Closure $safety,
     ) {
     }
 

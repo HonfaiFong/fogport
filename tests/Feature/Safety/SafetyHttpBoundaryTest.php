@@ -164,7 +164,7 @@ final class SafetyHttpBoundaryTest extends SafetyTestCase
         $canId = $this->registerHttpCanTarget($ownerId);
 
         // 清掉同用户的残留计数（跨运行可能残留自上一次的窗口）
-        $this->flushRedisKeys(["rl:safety:block:user:{$alice['user']['id']}", "rl:safety:report:user:{$alice['user']['id']}"]);
+        $this->flushRedisKeys(["rl:sliding:safety:block:user:{$alice['user']['id']}", "rl:sliding:safety:report:user:{$alice['user']['id']}"]);
 
         $blockLimit = (int) config('safety.rate_limit.block.limit');
         $reportLimit = (int) config('safety.rate_limit.report.limit');

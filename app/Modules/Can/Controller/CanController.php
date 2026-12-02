@@ -8,6 +8,8 @@ use app\Modules\Can\Service\CanPool;
 use app\Modules\Can\Service\CanService;
 use app\support\ApiResponse;
 use app\support\Http\Validator;
+use JsonException;
+use Throwable;
 use support\Request;
 use support\Response;
 
@@ -37,7 +39,7 @@ final class CanController
     /**
      * POST /v1/cans
      *
-     * @throws \JsonException
+     * @throws JsonException
      */
     public function store(Request $request): Response
     {
@@ -72,6 +74,7 @@ final class CanController
      * GET /v1/cans?sea_id=&limit=&cursor=
      *
      * @throws BusinessException sea_id / limit / cursor 错误输入一律 400（limit 数值范围由服务收敛）
+     * @throws JsonException
      */
     public function index(Request $request): Response
     {
@@ -79,20 +82,9 @@ final class CanController
         if ($seaId === false || $seaId < 1 || $seaId > 32767) {
             throw new BusinessException(ErrorCode::INVALID_PARAM, '参数 sea_id 缺失或格式错误', 400);
         }
-        $limitParam = $request->get('limit');
-        $limit = 20;
-        if ($limitParam !== null) {
-            $limit = filter_var($limitParam, FILTER_VALIDATE_INT);
-            if ($limit === false) {
-                throw new BusinessException(ErrorCode::INVALID_PARAM, '参数 limit 缺失或格式错误', 400);
-            }
-        }
-        $cursor = $request->get('cursor');
-        if ($cursor !== null && !is_string($cursor)) {
-            throw new BusinessException(ErrorCode::INVALID_PARAM, '参数 cursor 缺失或格式错误', 400);
-        }
+        ['limit' => $limit, 'cursor' => $cursor] = ListQuery::limitAndCursor($request);
 
-        $page = $this->cans->listBySea($request->requireIdentity()['user_id'], $seaId, $limit, $cursor === '' ? null : $cursor);
+        $page = $this->cans->listBySea($request->requireIdentity()['user_id'], $seaId, $limit, $cursor);
 
         return ApiResponse::ok($request, $page);
     }
@@ -100,7 +92,8 @@ final class CanController
     /**
      * POST /v1/cans/pick
      *
-     * @throws \JsonException
+     * @throws JsonException
+     * @throws Throwable 捞罐池 Redis 故障（全局异常处理器统一信封）
      */
     public function pick(Request $request): Response
     {
@@ -113,6 +106,8 @@ final class CanController
 
     /**
      * GET /v1/cans/{canId}
+     *
+     * @throws JsonException
      */
     public function show(Request $request, string $canId): Response
     {
@@ -121,6 +116,8 @@ final class CanController
 
     /**
      * DELETE /v1/cans/{canId}
+     *
+     * @throws JsonException
      */
     public function destroy(Request $request, string $canId): Response
     {

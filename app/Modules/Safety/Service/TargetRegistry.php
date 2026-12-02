@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace app\Modules\Safety\Service;
 
 use app\exception\BusinessException;
+use InvalidArgumentException;
 use app\exception\ErrorCode;
 use app\Modules\Safety\Contract\ReportModerationHandlerInterface;
 use app\Modules\Safety\Contract\TargetResolverInterface;
@@ -30,14 +31,18 @@ final class TargetRegistry
     /** @var array<string, ReportModerationHandlerInterface> */
     private array $handlers = [];
 
-    /** @throws InvalidArgumentException 载体类型不在白名单内（含 USER） */
+    /**
+     * @throws InvalidArgumentException 载体类型不在白名单内（含 USER）
+     */
     public function registerResolver(string $targetType, TargetResolverInterface $resolver): void
     {
         self::assertAllowed($targetType);
         $this->resolvers[$targetType] = $resolver;
     }
 
-    /** @throws InvalidArgumentException 载体类型不在白名单内（含 USER） */
+    /**
+     * @throws InvalidArgumentException 载体类型不在白名单内（含 USER）
+     */
     public function registerHandler(string $targetType, ReportModerationHandlerInterface $handler): void
     {
         self::assertAllowed($targetType);
@@ -71,12 +76,14 @@ final class TargetRegistry
         return $this->handlers[$targetType] ?? null;
     }
 
-    /** @throws InvalidArgumentException */
+    /**
+     * @throws InvalidArgumentException
+     */
     private static function assertAllowed(string $targetType): void
     {
         if (!in_array($targetType, self::ALLOWED_TYPES, true)) {
             // 注意用花括号包住插值：全角括号属于 PHP 标识符字符，不加会吞掉后面的文字当变量名
-            throw new \InvalidArgumentException("不支持的载体类型：{$targetType}（只允许 " . implode('/', self::ALLOWED_TYPES) . '）');
+            throw new InvalidArgumentException("不支持的载体类型：{$targetType}（只允许 " . implode('/', self::ALLOWED_TYPES) . '）');
         }
     }
 }

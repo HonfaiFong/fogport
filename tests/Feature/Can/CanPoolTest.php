@@ -512,7 +512,7 @@ final class CanPoolTest extends CanTestCase
         // 限流 30/min：pick 场景按用户计数（清掉已捞集合与限流桶，重复从干净状态起算）
         $limit = (int) config('can.rate_limit.pick.limit');
         $this->assertSame(30, $limit);
-        $redis->command('del', ['user:seen:' . $bob['id'], 'rl:can:pick:user:' . $bob['id']]);
+        $redis->command('del', ['user:seen:' . $bob['id'], 'rl:sliding:can:pick:user:' . $bob['id']]);
         for ($i = 0; $i < $limit; $i++) {
             $this->kernel()->request('POST', '/v1/cans/pick', ['token' => $bob['token'], 'remoteIp' => '198.18.99.7', 'json' => ['sea_id' => 1]]);
         }

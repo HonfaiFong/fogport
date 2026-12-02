@@ -80,6 +80,9 @@
       "support\\Setup::run"
     ]
   },
+  "suggest": {
+    "ext-intl": "更高效的 Unicode 归一化（SensitiveWordFilter 缺失时自动降级纯 PHP 实现）"
+  },
   "minimum-stability": "dev",
   "prefer-stable": true,
   "config": {

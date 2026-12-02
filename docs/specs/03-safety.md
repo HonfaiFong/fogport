@@ -145,7 +145,7 @@
 
 ## 9. 限流
 
-`RateLimitMiddleware` 已泛化为按配置组取阈值（`configGroup` / `keyNamespace` 构造参数），Identity 既有场景键名 `fogport:rl:auth:*` 100% 不变；Safety 场景键名 `fogport:rl:safety:{scene}:user:{userId}`，全部按用户计数（排在 `AuthMiddleware` 之后）：
+`RateLimitMiddleware` 已泛化为按配置组取阈值（`configGroup` / `keyNamespace` 构造参数），Identity 场景键名 `fogport:rl:sliding:auth:{scene}:{key}`；Safety 场景键名 `fogport:rl:sliding:safety:{scene}:user:{userId}`，全部按用户计数（排在 `AuthMiddleware` 之后）：
 
 | scene | 默认阈值 | 覆盖 |
 | --- | --- | --- |

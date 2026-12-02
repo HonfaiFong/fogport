@@ -17,6 +17,7 @@ use app\support\KeysetCursor;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
+use JsonException;
 use Ramsey\Uuid\Uuid;
 
 /**
@@ -129,6 +130,7 @@ final readonly class CanService
      *
      * @return array{items: list<array>, next_cursor: ?string}
      * @throws BusinessException 海不存在 404 / 游标非法或跨海复用 400
+     * @throws JsonException 游标编码失败（理论不可达，created_at 恒为合法时间）
      */
     public function listBySea(string $viewerId, int $seaId, int $limit = 20, ?string $cursor = null): array
     {
@@ -255,7 +257,11 @@ final readonly class CanService
         });
     }
 
-    /** 海列表游标：base64url(JSON{t, id, s})；t 为该行 created_at 的 UTC ISO（带微秒），s 绑定海 ID */
+    /**
+     * 海列表游标：base64url(JSON{t, id, s})；t 为该行 created_at 的 UTC ISO（带微秒），s 绑定海 ID
+     *
+     * @throws JsonException
+     */
     private static function encodeCursor(Can $can, int $seaId): string
     {
         return KeysetCursor::encode($can->created_at?->utc()->format('Y-m-d\TH:i:s.uP'), $can->id, (string) $seaId);

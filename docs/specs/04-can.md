@@ -171,7 +171,7 @@
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `rate_limit.can` | 10 / 60 秒 | 发布罐头，按用户计数（键 `fogport:rl:can:can:user:{userId}`） |
+| `rate_limit.can` | 10 / 60 秒 | 发布罐头，按用户计数（键 `fogport:rl:sliding:can:can:user:{userId}`） |
 | `rate_limit.comment` | 30 / 60 秒 | 发表评论，按用户计数 |
 | `rate_limit.like` | 60 / 60 秒 | 点赞 / 取消共鸣，按用户计数 |
 | `rate_limit.pick` | 30 / 60 秒 | 随机捞罐，按用户计数 |

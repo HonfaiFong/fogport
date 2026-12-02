@@ -69,7 +69,7 @@ final readonly class ReportService
             $status = DB::transaction(function () use ($reportId, $reporterId, $targetType, $targetId, $resolved, $reason, $weight, $handler, $autoModerate, $now): int {
                 // 同一目标的举报写入、阈值判定与异步机审全程共用载体级 PG 事务咨询锁
                 // （事务体开头获取，提交或回滚时自动释放），并发下精确触发一次
-                DbLock::advisoryXactLock("{$targetType}:{$targetId}");
+                DbLock::advisoryXactLock("$targetType:$targetId");
 
                 Report::query()->create([
                     'id' => $reportId,

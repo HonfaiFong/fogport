@@ -107,7 +107,7 @@ fogport/
 │   ├── support/                 # 全局纯技术基础设施（禁止写业务逻辑）
 │   │   ├── UuidV7.php           # UUIDv7 生成
 │   │   ├── ApiResponse.php      # 统一成功响应封装（失败响应由 Exception Handler 生成）
-│   │   ├── RateLimiter.php      # Redis 固定窗口限流
+│   │   ├── RateLimiter.php      # Redis 精确滑动窗口限流
 │   │   ├── HmacSigner.php       # HMAC 签名
 │   │   ├── Http/JsonInput.php   # HTTP JSON 严格边界：媒体类型 / 合法 JSON / 顶层对象 / 字段白名单
 │   │   ├── Http/Validator.php   # 声明式校验（illuminate/validation）：严格类型规则 + 统一错误信封
@@ -276,12 +276,12 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 
 ## 6. Redis 7 键空间设计规范
 
-下表使用 Redis 中的完整键名。[Redis 键规范](docs/specs/00-conventions.md#redis-键)
+下表使用 Redis 中的完整键名。[Redis 键规范](docs/specs/00-conventions.md#redis-键)。限流键自固定窗口 `fogport:rl:{scene}:{key}` 切换为滑动窗口 `fogport:rl:sliding:{scene}:{key}` 后，首个窗口配额重新计数一次，旧 String 键按各自 TTL 自然过期。
 
 | Key 格式 | 数据结构 | TTL | 用途说明 |
 | --- | --- | --- | --- |
 | `fogport:auth:ticket:{kind}:{nonce}` | String (JSON) | [Identity 票据](docs/specs/01-identity.md#4-一次性票据redis) | 第三方登录、注册、重新验证与注销的一次性票据 |
-| `fogport:rl:{scene}:{key}` | String / ZSET | 按窗口 | 第三方登录、发帖、举报、闪聊分级限流 |
+| `fogport:rl:sliding:{scene}:{key}` | ZSET | 滑动窗口 | 第三方登录、发帖、举报、闪聊分级限流（Member=每次请求的随机标识，Score=Redis TIME 的 Unix 毫秒；拒绝不占名额不续期） |
 | `fogport:cron:lock:prune_sessions` | String | 10 min | 会话清理任务互斥 |
 | `fogport:sea:pool:{sea_id}` | ZSET | 定时修剪 | 情绪之海捞罐池（Member=`can_id`，Score=`created Unix 秒 + 零回复红利 14400` 或 `-min(1800×reply_count, 21600)`，只收公开罐头） |
 | `fogport:user:seen:{user_id}` | Set | 7 days | 记录用户已捞过的 `can_id` 去重；只有实际认领新罐时续期 |

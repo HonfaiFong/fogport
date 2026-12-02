@@ -6,7 +6,6 @@ namespace app\Modules\Safety\Service;
 
 use app\Modules\Safety\Contract\ModerationProviderInterface;
 use app\Modules\Safety\DTO\ModerationTask;
-use app\Modules\Safety\Model\Report;
 
 /**
  * 异步机审 Provider 占位实现：一律判定无违规。

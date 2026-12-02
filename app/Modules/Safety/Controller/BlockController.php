@@ -4,6 +4,7 @@ namespace app\Modules\Safety\Controller;
 
 use app\Modules\Safety\Service\BlockService;
 use app\support\ApiResponse;
+use JsonException;
 use app\support\Http\Validator;
 use support\Request;
 use support\Response;
@@ -28,7 +29,7 @@ final class BlockController
     /**
      * POST /v1/blocks/by-target
      *
-     * @throws \JsonException
+     * @throws JsonException
      */
     public function store(Request $request): Response
     {
@@ -44,6 +45,8 @@ final class BlockController
 
     /**
      * GET /v1/blocks?limit=&cursor=
+     *
+     * @throws JsonException
      */
     public function index(Request $request): Response
     {
