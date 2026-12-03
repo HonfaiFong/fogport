@@ -42,7 +42,6 @@ final class SyncConversationStatusOnBlockRelation
         }
 
         try {
-            /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
             DB::transaction(static function () use ($blocker, $blocked): void {
                 $safety = Container::get(SafetyFacadeInterface::class);
                 $safety->lockUserPair($blocker, $blocked);
@@ -52,7 +51,7 @@ final class SyncConversationStatusOnBlockRelation
 
                 // 同时包含双方成员的会话：本人成员域 whereIn 子查询 + 对端成员 whereExists（库内约束）
                 Conversation::query()
-                    ->whereIn('id', ConversationMember::query()->ofUser($blocker)->select('conversation_id'))
+                    ->whereIn('id', ConversationMember::query()->scopes(['ofUser' => [$blocker]])->select('conversation_id'))
                     ->whereExists(static fn ($peer) => $peer
                         ->from('conversation_members as pair_member')
                         ->whereColumn('pair_member.conversation_id', 'conversations.id')

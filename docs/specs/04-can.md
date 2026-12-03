@@ -126,7 +126,7 @@
 
 ## 4. 接口
 
-前缀 `/v1`，统一[响应格式](../PROJECT_SPEC.md#71-统一响应格式)与[JSON 入参约定](00-conventions.md#http-json-入参)。全部需要登录态。
+前缀 `/v1`，统一[响应格式](../../PROJECT_SPEC.md#71-统一响应格式)与[JSON 入参约定](00-conventions.md#http-json-入参)。全部需要登录态。
 
 | 方法与路径 | 请求体 / 参数 | 成功 |
 | --- | --- | --- |

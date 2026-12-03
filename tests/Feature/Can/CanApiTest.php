@@ -7,6 +7,7 @@ namespace tests\Feature\Can;
 use app\exception\ErrorCode;
 use app\support\UuidV7;
 use Illuminate\Support\Facades\DB;
+use Throwable;
 
 /**
  * 情绪海与文字罐头（真实 HTTP，HttpKernel 进程内分发）：
@@ -163,7 +164,7 @@ final class CanApiTest extends CanTestCase
 
         DB::table('users')->where('id', $alice['id'])->update(['status' => 3]);
         $this->assertPostError($alice, ['sea_id' => 1, 'content' => 'x', 'identity_mode' => 'REAL'], ErrorCode::ACCOUNT_BANNED, 403, '封禁');
-        $this->assertSame(0, (int) DB::table('cans')->count());
+        $this->assertSame(0, DB::table('cans')->count());
     }
 
     public function testPublishIsRateLimitedPerUser(): void
@@ -204,21 +205,21 @@ final class CanApiTest extends CanTestCase
         $this->flushCanRateLimits([$alice['id']]);
         $this->createCanViaHttp($alice, ['sea_id' => 2, 'content' => '别的海']);
 
-        $first = $this->listViaHttp($other, 1, 20, null);
+        $first = $this->listViaHttp($other, 20, null);
         $this->assertCount(20, $first['items']);
         $this->assertIsString($first['next_cursor']);
         $this->assertSame($ids[24], $first['items'][0]['id'], '从新到旧');
         $this->assertSame($ids[5], $first['items'][19]['id']);
 
-        $second = $this->listViaHttp($other, 1, 20, $first['next_cursor']);
+        $second = $this->listViaHttp($other, 20, $first['next_cursor']);
         $this->assertCount(5, $second['items']);
         $this->assertNull($second['next_cursor'], '翻完即无下一页');
         $this->assertSame([], array_intersect(array_column($first['items'], 'id'), array_column($second['items'], 'id')), '无重叠');
         $this->assertSame($ids[4], $second['items'][0]['id']);
 
         // limit 收敛：0 → 1、100 → 50；非法 limit 统一 400
-        $this->assertCount(1, $this->listViaHttp($other, 1, 0, null)['items']);
-        $this->assertCount(25, $this->listViaHttp($other, 1, 100, null)['items']);
+        $this->assertCount(1, $this->listViaHttp($other, 0, null)['items']);
+        $this->assertCount(25, $this->listViaHttp($other, 100, null)['items']);
         $kernel = $this->kernel();
         foreach (['limit=abc', 'limit=1.5'] as $query) {
             $response = $kernel->request('GET', "/v1/cans?sea_id=1&$query", ['token' => $other['token']]);
@@ -280,7 +281,7 @@ final class CanApiTest extends CanTestCase
         ] as [$viewer, $canId, $status, $visibility]) {
             $response = $kernel->request('GET', "/v1/cans/$canId", ['token' => $viewer['token']]);
             $this->assertSame($status, $response->status(), "GET $canId by {$viewer['id']}");
-            if ($visibility !== null) {
+            if ($status === 200) {
                 $this->assertSame($visibility, $response->json()['data']['visibility']);
             } else {
                 $this->assertSame(ErrorCode::CAN_NOT_FOUND, $response->json()['code']);
@@ -288,17 +289,17 @@ final class CanApiTest extends CanTestCase
         }
 
         // 列表：alice 自己看得到 PRIVATE / SHADOW_HIDDEN；bob 只看得到 PUBLIC
-        $aliceList = $this->listViaHttp($alice, 1, 20, null);
+        $aliceList = $this->listViaHttp($alice, 20, null);
         $this->assertSame([$hidden, $private, $public], array_column($aliceList['items'], 'id'), '自己的列表含非公开罐头，visibility 已映射');
-        $bobList = $this->listViaHttp($bob, 1, 20, null);
+        $bobList = $this->listViaHttp($bob, 20, null);
         $this->assertSame([$public], array_column($bobList['items'], 'id'));
 
         // 双向拉黑在库侧过滤：carol 拉黑 alice 后，carol 的列表与详情都看不到 alice
         $this->blocks->blockUsersInternal($carol['id'], $alice['id'], 'CAN', '一条罐头');
-        $this->assertSame([], $this->listViaHttp($carol, 1, 20, null)['items'], '拉黑后 alice 的罐头从 carol 的列表消失');
+        $this->assertSame([], $this->listViaHttp($carol, 20, null)['items'], '拉黑后 alice 的罐头从 carol 的列表消失');
         $this->assertSame(404, $kernel->request('GET', "/v1/cans/$public", ['token' => $carol['token']])->status());
         // alice 自己的视角不受影响（仍看到自己的 3 条）
-        $this->assertCount(3, $this->listViaHttp($alice, 1, 20, null)['items']);
+        $this->assertCount(3, $this->listViaHttp($alice, 20, null)['items']);
     }
 
     public function testDeleteIsAuthorOnlyIdempotentAndHidesEverywhere(): void
@@ -315,7 +316,7 @@ final class CanApiTest extends CanTestCase
         $this->assertSame(204, $kernel->request('DELETE', "/v1/cans/$canId", ['token' => $alice['token']])->status(), '重复删除幂等 204');
         $this->assertSame('DELETED', DB::table('cans')->where('id', $canId)->value('visibility'), '软删除保留行');
         $this->assertSame(404, $kernel->request('GET', "/v1/cans/$canId", ['token' => $alice['token']])->status());
-        $this->assertSame([], $this->listViaHttp($alice, 1, 20, null)['items'], '列表不再包含已删除罐头');
+        $this->assertSame([], $this->listViaHttp($alice, 20, null)['items'], '列表不再包含已删除罐头');
 
         // 非法 UUID / 不存在的罐头：路由与查询 UUID 归一化，统一 404 CAN_NOT_FOUND
         foreach (['not-a-uuid', UuidV7::generate(), strtoupper(UuidV7::generate())] as $invalid) {
@@ -337,10 +338,13 @@ final class CanApiTest extends CanTestCase
         $this->assertSame(204, $kernel->request('DELETE', '/v1/cans/' . strtoupper($canId), ['token' => $alice['token']])->status());
     }
 
-    /** @return array{items: list<array>, next_cursor: ?string} */
-    private function listViaHttp(array $viewer, int $seaId, int $limit, ?string $cursor): array
+    /**
+     * @return array{items: list<array>, next_cursor: ?string}
+     * @throws Throwable
+     */
+    private function listViaHttp(array $viewer, int $limit, ?string $cursor): array
     {
-        $query = "sea_id=$seaId&limit=$limit" . ($cursor !== null ? "&cursor=$cursor" : '');
+        $query = "sea_id=1&limit=$limit" . ($cursor !== null ? "&cursor=$cursor" : '');
         $response = $this->kernel()->request('GET', "/v1/cans?$query", ['token' => $viewer['token']]);
         $this->assertSame(200, $response->status(), $response->rawBody());
 

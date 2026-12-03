@@ -77,7 +77,7 @@ final class CanReportTest extends CanTestCase
             ]);
             $this->assertSame(404, $response->status(), (string) $targetId);
         }
-        $this->assertSame(0, (int) DB::table('reports')->count());
+        $this->assertSame(0, DB::table('reports')->count());
     }
 
     public function testBlockedAuthorCanCannotBeResolved(): void
@@ -93,7 +93,7 @@ final class CanReportTest extends CanTestCase
             fn () => $this->reports->submit($bob['id'], 'CAN', $canId, 'YP'),
             10004, 404, '拉黑作者后罐头不可解析',
         );
-        $this->assertSame(0, (int) DB::table('reports')->count());
+        $this->assertSame(0, DB::table('reports')->count());
     }
 
     public function testThresholdModerationShadowHidesOnlyPublicAndKeepsAuthorView(): void
@@ -125,7 +125,7 @@ final class CanReportTest extends CanTestCase
 
         // 已隐藏的罐头再处置：仍返回 null，状态不被重写
         $this->assertNull($handler->applyAutoModeration($publicCan));
-        $this->assertSame(0, (int) DB::table('reports')->where('status', 1)->count(), '本用例的举报已随处置结案');
+        $this->assertSame(0, DB::table('reports')->where('status', 1)->count(), '本用例的举报已随处置结案');
     }
 
     public function testSelfReportIsRejectedForOwnCan(): void

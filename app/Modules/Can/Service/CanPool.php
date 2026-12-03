@@ -136,7 +136,7 @@ readonly class CanPool
 
         // PG 批量复核：候选从 Redis 出，权限一律 PG（海 / 公开 / 非本人 / 双向拉黑）
         $blockedPeers = $this->safety->getMutuallyBlockedUserIds($viewerId);
-        $query = Can::query()->inSea($seaId)
+        $query = Can::query()->scopes(['inSea' => [$seaId]])
             ->whereIn('id', array_map('strval', $ids))
             ->where('visibility', Can::VISIBILITY_PUBLIC)
             ->where('author_user_id', '!=', $viewerId);
@@ -242,7 +242,7 @@ readonly class CanPool
         $count = 0;
 
         try {
-            Can::query()->inSea($seaId)->where('visibility', Can::VISIBILITY_PUBLIC)
+            Can::query()->scopes(['inSea' => [$seaId]])->where('visibility', Can::VISIBILITY_PUBLIC)
                 ->orderBy('id')->chunkById($chunk, function ($cans) use ($redis, $temp, &$count): void {
                     foreach ($cans as $can) {
                         $this->writeTempMember($temp, $can);
@@ -311,7 +311,7 @@ readonly class CanPool
     protected function resyncRecent(int $seaId, CarbonImmutable $since): int
     {
         $restored = 0;
-        Can::query()->inSea($seaId)->where('updated_at', '>=', $since->format('Y-m-d H:i:sP'))
+        Can::query()->scopes(['inSea' => [$seaId]])->where('updated_at', '>=', $since->format('Y-m-d H:i:sP'))
             ->orderBy('id')->chunkById(500, function ($cans) use (&$restored): void {
                 foreach ($cans as $can) {
                     self::project($can);

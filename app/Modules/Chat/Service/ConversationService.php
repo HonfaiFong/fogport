@@ -7,7 +7,6 @@ namespace app\Modules\Chat\Service;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Can\Facade\CanChatFacadeInterface;
-use app\Modules\Can\Facade\CanChatTarget;
 use app\Modules\Chat\Model\Conversation;
 use app\Modules\Chat\Model\ConversationMember;
 use app\Modules\Chat\Presenter\ConversationPresenter;
@@ -90,7 +89,7 @@ final readonly class ConversationService
             $existing = Conversation::query()->where('pair_key', $pairKey)->first();
             if ($existing !== null) {
                 // 重复建聊同身份复用；换初始身份 409（对端身份锁定在 can_participants，不会漂移）
-                $member = ConversationMember::query()->ofConversation($existing->id)->ofUser($userId)->first()
+                $member = ConversationMember::query()->scopes(['ofConversation' => [$existing->id], 'ofUser' => [$userId]])->first()
                     ?? throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
                 if (!self::identityMatches($member, $mode, $personaId)) {
                     throw new BusinessException(ErrorCode::CONVERSATION_IDENTITY_LOCKED, '本会话身份已锁定，与初始身份不一致', 409);
@@ -188,6 +187,7 @@ final readonly class ConversationService
             ->limit($limit + 1)
             ->get();
         $hasMore = $rows->count() > $limit;
+        /** @var \Illuminate\Database\Eloquent\Collection<int, Conversation> $page */
         $page = $rows->take($limit);
 
         return [
@@ -212,7 +212,8 @@ final readonly class ConversationService
         if (strlen($conversationId) !== 36 || !Uuid::isValid($conversationId)) {
             throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
         }
-        $members = ConversationMember::query()->ofConversation($conversationId)->get()->keyBy('user_id');
+        /** @var \Illuminate\Database\Eloquent\Collection<string, ConversationMember> $members */
+        $members = ConversationMember::query()->scopes(['ofConversation' => [$conversationId]])->get()->keyBy('user_id');
         $member = $members->get($userId)
             ?? throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
         // 按成员行的 user_id 属性过滤取对端：Eloquent except() 按模型主键重建字典
@@ -238,7 +239,7 @@ final readonly class ConversationService
         $conversationIds = $rows->pluck('id')->all();
 
         $mineRows = ConversationMember::query()
-            ->ofUser($viewerId)
+            ->scopes(['ofUser' => [$viewerId]])
             ->whereIn('conversation_id', $conversationIds)
             ->withCount('unreadMessages')
             ->get()

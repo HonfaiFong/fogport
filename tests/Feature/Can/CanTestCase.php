@@ -13,6 +13,7 @@ use Illuminate\Support\Facades\DB;
 use tests\Feature\Identity\IdentityTestCase;
 use tests\Support\HttpKernel;
 use tests\Support\IdentityTestApp;
+use Throwable;
 
 /**
  * Can 集成测试基类：真实 PostgreSQL + Redis（IdentityTestCase 的 IDENTITY_TEST_* 门控），
@@ -44,7 +45,7 @@ abstract class CanTestCase extends IdentityTestCase
         return $this->postJson($session, '/v1/cans', $payload, 201);
     }
 
-    /** @throws \JsonException */
+    /** @throws Throwable */
     protected function postJson(array $session, string $path, array $payload, int $expectStatus, string $label = ''): array
     {
         $response = $this->kernel()->request('POST', $path, [

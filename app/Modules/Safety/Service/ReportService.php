@@ -101,7 +101,7 @@ final readonly class ReportService
      */
     private function moderateIfThresholdReached(ReportModerationHandlerInterface $handler, string $targetType, string $targetId): ?string
     {
-        $pendingWeight = (int) Report::query()->forTarget($targetType, $targetId)->pending()->sum('weight');
+        $pendingWeight = (int) Report::query()->scopes(['forTarget' => [$targetType, $targetId], 'pending'])->sum('weight');
         if ($pendingWeight < $this->autoModerationThreshold) {
             return null;
         }
@@ -112,7 +112,7 @@ final readonly class ReportService
             return null;
         }
 
-        Report::query()->forTarget($targetType, $targetId)->pending()->update([
+        Report::query()->scopes(['forTarget' => [$targetType, $targetId], 'pending'])->update([
             'status' => Report::STATUS_CLOSED,
             'updated_at' => CarbonImmutable::now()->format('Y-m-d\TH:i:sP'),
         ]);

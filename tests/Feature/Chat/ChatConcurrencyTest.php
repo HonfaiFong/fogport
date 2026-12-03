@@ -55,8 +55,8 @@ final class ChatConcurrencyTest extends ChatTestCase
         }
         $this->assertSame(1, $creations, '恰好一次创建，其余复用');
         $this->assertCount(1, array_unique($conversationIds), '并发建聊收敛到同一会话');
-        $this->assertSame(1, (int) DB::table('conversations')->count());
-        $this->assertSame(2, (int) DB::table('conversation_members')->count());
+        $this->assertSame(1, DB::table('conversations')->count());
+        $this->assertSame(2, DB::table('conversation_members')->count());
 
         // 对端身份以 can_participants 为准：PERSONA 作者的成员行带分身标识
         $authorMember = DB::table('conversation_members')->where('user_id', $author['id'])->first();
@@ -91,7 +91,7 @@ final class ChatConcurrencyTest extends ChatTestCase
         sort($seqs);
         $this->assertSame(['1', '2', '3', '4', '5', '6'], $seqs, '序号严格单调分配');
         $this->assertSame('6', (string) DB::table('conversations')->where('id', $conversationId)->value('last_seq'));
-        $this->assertSame(6, (int) DB::table('messages')->count());
+        $this->assertSame(6, DB::table('messages')->count());
     }
 
     public function testConcurrentSameClientMsgIdCommitsExactlyOneMessage(): void
@@ -114,7 +114,7 @@ final class ChatConcurrencyTest extends ChatTestCase
             $seqs[] = $result['result']['view']['seq'];
         }
         $this->assertSame(['1'], array_unique($seqs), '重放与首发返回同一序号');
-        $this->assertSame(1, (int) DB::table('messages')->count());
+        $this->assertSame(1, DB::table('messages')->count());
     }
 
     public function testConcurrentSameKeyDifferentBodyYieldsExactlyOneConflict(): void
@@ -135,7 +135,7 @@ final class ChatConcurrencyTest extends ChatTestCase
         $conflicts = array_filter($outcomes, static fn (array $outcome): bool => !$outcome['ok'] && $outcome['code'] === ErrorCode::SEQ_CONFLICT);
         $this->assertCount(1, $successes, json_encode($outcomes));
         $this->assertCount(2, $conflicts);
-        $this->assertSame(1, (int) DB::table('messages')->count());
+        $this->assertSame(1, DB::table('messages')->count());
     }
 
     public function testConcurrentRevealAndSendSerializeWithoutDuplicateSystemMessage(): void
@@ -154,8 +154,8 @@ final class ChatConcurrencyTest extends ChatTestCase
         foreach ($results as $result) {
             $this->assertArrayNotHasKey('error', $result, json_encode($result));
         }
-        $this->assertSame(1, (int) DB::table('messages')->where('msg_type', 'SYSTEM_REVEAL')->count(), '并发亮相恰好一条系统消息');
-        $this->assertSame(2, (int) DB::table('messages')->count());
+        $this->assertSame(1, DB::table('messages')->where('msg_type', 'SYSTEM_REVEAL')->count(), '并发亮相恰好一条系统消息');
+        $this->assertSame(2, DB::table('messages')->count());
         $seqs = DB::table('messages')->where('conversation_id', $conversationId)->orderBy('seq')->pluck('seq')->all();
         $this->assertSame(['1', '2'], array_map(static fn (int $seq): string => (string) $seq, $seqs));
     }
@@ -210,8 +210,8 @@ final class ChatConcurrencyTest extends ChatTestCase
         $outcomes = array_map(static fn (array $result): array => ['ok' => $result['ok'], 'code' => $result['code'] ?? null], $results);
         $this->assertCount(1, array_filter($outcomes, static fn (array $outcome): bool => !$outcome['ok'] && $outcome['code'] === 10001));
         $this->assertCount(3, array_filter($outcomes, static fn (array $outcome): bool => $outcome['ok']));
-        $this->assertSame(1, (int) DB::table('conversations')->count());
-        $this->assertSame(2, (int) DB::table('comments')->count());
+        $this->assertSame(1, DB::table('conversations')->count());
+        $this->assertSame(2, DB::table('comments')->count());
     }
 
     /**
@@ -234,9 +234,9 @@ final class ChatConcurrencyTest extends ChatTestCase
             $this->assertArrayNotHasKey('error', $result, json_encode($result));
             $this->assertTrue($result['ok'], json_encode($result));
         }
-        $this->assertSame(1, (int) DB::table('messages')->count(), '发送先提交：消息保留');
+        $this->assertSame(1, DB::table('messages')->count(), '发送先提交：消息保留');
         $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
-        $this->assertSame(1, (int) DB::table('user_blocks')->count());
+        $this->assertSame(1, DB::table('user_blocks')->count());
     }
 
     public function testBlockThenSendCommitOrderRejectsSendWithNoWrites(): void
@@ -257,7 +257,7 @@ final class ChatConcurrencyTest extends ChatTestCase
         $blocked = array_filter($results, static fn (array $result): bool => !$result['ok']);
         $this->assertCount(1, $blocked, json_encode($results));
         $this->assertSame(ErrorCode::CONVERSATION_NOT_FOUND, reset($blocked)['code'], '拉黑先提交：发送 404');
-        $this->assertSame(0, (int) DB::table('messages')->count(), '发送零写入');
+        $this->assertSame(0, DB::table('messages')->count(), '发送零写入');
         $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
     }
 
@@ -277,7 +277,7 @@ final class ChatConcurrencyTest extends ChatTestCase
             $this->assertArrayNotHasKey('error', $result, json_encode($result));
         }
         $this->assertSame('ACTIVE', (string) DB::table('conversations')->where('id', $conversationId)->value('status'), '两个方向都解除后恢复');
-        $this->assertSame(0, (int) DB::table('user_blocks')->count());
+        $this->assertSame(0, DB::table('user_blocks')->count());
     }
 
 

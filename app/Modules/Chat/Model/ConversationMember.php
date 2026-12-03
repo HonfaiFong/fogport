@@ -23,6 +23,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property bool $identity_revealed
  * @property CarbonImmutable|null $revealed_at
  * @property int $last_read_seq
+ * @property-read int|string $last_seq 随会话联查时选出的 BIGINT 字段
  *
  * @mixin Builder
  */

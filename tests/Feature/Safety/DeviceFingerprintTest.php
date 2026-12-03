@@ -52,7 +52,7 @@ final class DeviceFingerprintTest extends SafetyTestCase
         $this->assertNull(DB::table('banned_fingerprints')->value('expires_at'));
 
         // 已永久封禁的设备再次带截止时间登记仍是永久
-        $this->fingerprints->banDevice('handset-dup', 'again', CarbonImmutable::now()->addDays(1));
+        $this->fingerprints->banDevice('handset-dup', 'again', CarbonImmutable::now()->addDay());
         $this->assertNull(DB::table('banned_fingerprints')->value('expires_at'));
         $this->assertSame('again', DB::table('banned_fingerprints')->value('reason'), '原因与来源随最后一次登记更新');
     }

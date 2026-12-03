@@ -22,7 +22,7 @@ final class ChatApiTest extends ChatTestCase
         $can = $this->createCanViaHttp($author, ['identity_mode' => 'PERSONA', 'persona_id' => $persona['id']]);
         $initiator = $this->makeCanUser();
 
-        $view = $this->createConversationViaHttp($initiator, 'CAN', strtoupper($can['id']), [], 201);
+        $view = $this->createConversationViaHttp($initiator, 'CAN', strtoupper($can['id']));
 
         // 对端未亮真身：分身白名单只含四字段，绝不携带底层 user_id / persona_id / 昵称
         $this->assertSame(
@@ -76,11 +76,11 @@ final class ChatApiTest extends ChatTestCase
         $initiator = $this->makeCanUser();
         $initiatorPersona = $this->personas->create($initiator['id'], '过客分身', 'av-3', '平静');
 
-        $first = $this->createConversationViaHttp($initiator, 'CAN', $can['id'], [], 201);
+        $first = $this->createConversationViaHttp($initiator, 'CAN', $can['id']);
         // 同身份复用：200 且同一会话
         $second = $this->createConversationViaHttp($initiator, 'CAN', $can['id'], [], 200);
         $this->assertSame($first['id'], $second['id']);
-        $this->assertSame(1, (int) DB::table('conversations')->count());
+        $this->assertSame(1, DB::table('conversations')->count());
 
         // 换初始身份：409（REAL → PERSONA 或换分身都一样）
         $this->postRaw($initiator, '/v1/conversations/from-content', [
@@ -89,7 +89,7 @@ final class ChatApiTest extends ChatTestCase
             'my_identity_mode' => 'PERSONA',
             'my_persona_id' => $initiatorPersona['id'],
         ], 409);
-        $this->assertSame(1, (int) DB::table('conversations')->count());
+        $this->assertSame(1, DB::table('conversations')->count());
 
         // 对端身份不可自选：来源内容作者是谁就是对端（无 target 参数可传）
         // 大小写归一化：大写来源 ID 与小写同一会话
@@ -141,13 +141,13 @@ final class ChatApiTest extends ChatTestCase
         $fromComment1 = $this->createConversationViaHttp($alice, 'COMMENT', $comment1['id']);
         $fromComment2 = $this->createConversationViaHttp($alice, 'COMMENT', $comment2['id']);
         $this->assertNotSame($fromComment1['id'], $fromComment2['id']);
-        $this->assertSame(2, (int) DB::table('conversations')->count());
+        $this->assertSame(2, DB::table('conversations')->count());
         $stored = DB::table('conversations')->pluck('source_id')->all();
         $this->assertEqualsCanonicalizing([$comment1['id'], $comment2['id']], $stored, 'source_id 必须是评论自身 ID');
 
         // 罐头来源与评论来源同样独立
         $fromCan = $this->createConversationViaHttp($alice, 'CAN', $can['id']);
-        $this->assertSame(3, (int) DB::table('conversations')->count());
+        $this->assertSame(3, DB::table('conversations')->count());
         $this->assertSame($fromComment1['id'], $this->createConversationViaHttp($alice, 'COMMENT', $comment1['id'], [], 200)['id']);
         $this->assertSame($can['id'], DB::table('conversations')->where('id', $fromCan['id'])->value('source_id'));
     }
@@ -167,7 +167,7 @@ final class ChatApiTest extends ChatTestCase
             'my_identity_mode' => 'REAL',
             'my_persona_id' => $persona['id'],
         ], 400);
-        $this->assertSame(0, (int) DB::table('conversations')->count());
+        $this->assertSame(0, DB::table('conversations')->count());
 
         // 显式 null 合法：正常建聊
         $created = $this->createConversationViaHttp($initiator, 'CAN', $can['id'], ['my_persona_id' => null]);
@@ -342,7 +342,7 @@ final class ChatApiTest extends ChatTestCase
 
         // 来源罐头被作者删除：已建会话独立存在，既有成员经列表 / 消息端点照常访问
         $this->kernel()->request('DELETE', '/v1/cans/' . $fixture['can']['id'], ['token' => $fixture['author']['token']]);
-        $this->assertSame(1, (int) DB::table('cans')->where('id', $fixture['can']['id'])->where('visibility', 'DELETED')->count());
+        $this->assertSame(1, DB::table('cans')->where('id', $fixture['can']['id'])->where('visibility', 'DELETED')->count());
         $messages = $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages");
         $this->assertSame('历史消息', $messages['items'][0]['body']['text']);
         $this->assertCount(1, $this->getJson($fixture['initiator'], '/v1/conversations')['items']);
@@ -362,7 +362,7 @@ final class ChatApiTest extends ChatTestCase
             'my_identity_mode' => 'PERSONA',
             'my_persona_id' => $initiatorPersona['id'],
         ], 404);
-        $this->assertSame(1, (int) DB::table('conversations')->count());
+        $this->assertSame(1, DB::table('conversations')->count());
     }
 
     public function testNonMemberCannotReadOrTouchConversation(): void
@@ -395,8 +395,8 @@ final class ChatApiTest extends ChatTestCase
         DB::table('users')->where('id', $author['id'])->update(['status' => 2]);
         $this->postEmptyObject($author, "/v1/conversations/$conversationId/reveal", 403);
         DB::table('users')->where('id', $author['id'])->update(['status' => 1]);
-        $this->postEmptyObject($author, "/v1/conversations/$conversationId/reveal", 200);
-        $this->assertSame(1, (int) DB::table('messages')->where('msg_type', 'SYSTEM_REVEAL')->count());
+        $this->postEmptyObject($author, "/v1/conversations/$conversationId/reveal");
+        $this->assertSame(1, DB::table('messages')->where('msg_type', 'SYSTEM_REVEAL')->count());
         // 被禁言的成员恢复后仍可正常发言
         DB::table('users')->where('id', $initiator['id'])->update(['status' => 1]);
         $this->sendViaHttp($initiator, $conversationId);

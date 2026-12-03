@@ -23,7 +23,7 @@ final class ChatMessageApiTest extends ChatTestCase
         $conversationId = $fixture['conversation']['id'];
 
         // 首发 201：POST 只回原消息与序号（seq 从 1 开始，十进制字符串，sender 以 SELF / PEER 标识）
-        $first = $this->sendViaHttp($fixture['initiator'], $conversationId, ['client_msg_id' => 'dup-1', 'body' => ['text' => '你好']], 201);
+        $first = $this->sendViaHttp($fixture['initiator'], $conversationId, ['client_msg_id' => 'dup-1', 'body' => ['text' => '你好']]);
         $this->assertSame(['seq', 'msg_type', 'body', 'sender', 'created_at'], array_keys($first), 'POST 响应即消息白名单，不含对端视图 / 水位 / 页位置');
         $this->assertSame('1', $first['seq']);
         $this->assertSame('TEXT', $first['msg_type']);
@@ -50,19 +50,19 @@ final class ChatMessageApiTest extends ChatTestCase
         $this->assertSame('1', (string) DB::table('conversations')->where('id', $conversationId)->value('last_seq'));
 
         // 幂等键按 (会话, 发送者, client_msg_id) 隔离：对端同 id 是另一条新消息
-        $peerNew = $this->sendViaHttp($fixture['author'], $conversationId, ['client_msg_id' => 'dup-1', 'body' => ['text' => '你好']], 201);
+        $peerNew = $this->sendViaHttp($fixture['author'], $conversationId, ['client_msg_id' => 'dup-1', 'body' => ['text' => '你好']]);
         $this->assertSame('2', $peerNew['seq']);
         // 同 id 同正文重放：200 原 seq，不产生新消息
         $replay = $this->sendViaHttp($fixture['initiator'], $conversationId, ['client_msg_id' => 'dup-1', 'body' => ['text' => '你好']], 200);
         $this->assertSame('1', $replay['seq']);
-        $this->assertSame(2, (int) DB::table('messages')->count());
+        $this->assertSame(2, DB::table('messages')->count());
 
         // 同 id 不同正文：409
         $this->sendViaHttp($fixture['initiator'], $conversationId, ['client_msg_id' => 'dup-1', 'body' => ['text' => '不一样的正文']], 409);
 
         // 第二条正常发送：单调 seq 继续；预览保留必要截断（≤120 字符）
         $long = str_repeat('长', 200);
-        $second = $this->sendViaHttp($fixture['initiator'], $conversationId, ['body' => ['text' => $long]], 201);
+        $second = $this->sendViaHttp($fixture['initiator'], $conversationId, ['body' => ['text' => $long]]);
         $this->assertSame('3', $second['seq']);
         $this->assertSame(mb_substr($long, 0, 120), (string) DB::table('conversations')->where('id', $conversationId)->value('last_msg_preview'));
     }
@@ -75,7 +75,7 @@ final class ChatMessageApiTest extends ChatTestCase
         $initiator = $fixture['initiator'];
 
         // 亮相前对端设备补拉：peer 是分身白名单（绝不出现真身标识）；先有一条消息作为增量基线
-        $this->sendViaHttp($initiator, $conversationId, [], 201);
+        $this->sendViaHttp($initiator, $conversationId);
         $before = $this->getJson($initiator, "/v1/conversations/$conversationId/messages");
         $this->assertSame(['mode', 'display_name', 'avatar_code', 'mood_tag'], array_keys($before['peer']));
         $this->assertSame('雾中分身', $before['peer']['display_name']);
@@ -84,7 +84,7 @@ final class ChatMessageApiTest extends ChatTestCase
         $this->assertSame('1', $before['page']['last_seq']);
 
         // 作者亮相（PEER_REVEALED 帧无 ID / 身份）：对端设备凭 after_seq=页尾 补拉读到新身份
-        $this->postEmptyObject($author, "/v1/conversations/$conversationId/reveal", 200);
+        $this->postEmptyObject($author, "/v1/conversations/$conversationId/reveal");
         $after = $this->getJson($initiator, "/v1/conversations/$conversationId/messages?after_seq={$before['page']['last_seq']}");
         $this->assertSame('REAL', $after['peer']['mode']);
         $this->assertSame($author['id'], $after['peer']['user_id']);
@@ -107,7 +107,7 @@ final class ChatMessageApiTest extends ChatTestCase
 
         Carbon::setTestNow($frozen);
         try {
-            $this->sendViaHttp($fixture['initiator'], $conversationId, [], 201);
+            $this->sendViaHttp($fixture['initiator'], $conversationId);
         } finally {
             Carbon::setTestNow();
         }
@@ -136,7 +136,7 @@ final class ChatMessageApiTest extends ChatTestCase
         try {
             $this->assertSame('1', $this->messages->sendText(strtolower($fixture['initiator']['id']), $conversationId, 'rollback-key', '待回滚文字')['view']['seq']);
             $this->assertTrue($this->messages->reveal(strtolower($fixture['author']['id']), $conversationId)['revealed']);
-            $this->assertSame(2, (int) $messages->count(), '事务内消息与亮相系统消息可见');
+            $this->assertSame(2, $messages->count(), '事务内消息与亮相系统消息可见');
             $this->assertSame([], $this->queuedRealtimeJobs(), 'afterCommit 在外层提交前不投递');
         } finally {
             DB::rollBack();
@@ -147,7 +147,7 @@ final class ChatMessageApiTest extends ChatTestCase
         $this->assertSame($originalTime, (string) $conversation->value('last_msg_at'), '末条时间回滚');
         $this->assertSame(0, (int) $member->value('identity_revealed'), '亮相状态回滚');
         $this->assertNull($member->value('revealed_at'));
-        $this->assertSame(0, (int) $messages->count(), '消息回滚');
+        $this->assertSame(0, $messages->count(), '消息回滚');
         $this->assertSame([], $this->queuedRealtimeJobs(), '回滚后无队列副作用');
 
         // 回滚后同幂等键重发：唯一约束行已随事务消失，seq 从 1 重新分配
@@ -184,7 +184,7 @@ final class ChatMessageApiTest extends ChatTestCase
         $this->assertTrue($before['has_more']);
 
         // SYSTEM_REVEAL 与 TEXT 一样按 seq 出站；body 是 JSON 空对象（响应原文校验对象形态）
-        $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal", 200);
+        $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal");
         $allResponse = $this->kernel()->request('GET', "/v1/conversations/$conversationId/messages", ['token' => $fixture['initiator']['token']]);
         $all = $allResponse->json()['data'];
         $last = $all['items'][count($all['items']) - 1];
@@ -272,7 +272,7 @@ final class ChatMessageApiTest extends ChatTestCase
         $this->assertSame(['last_read_seq' => '2'], $this->postRaw($fixture['initiator'], "/v1/conversations/$conversationId/read", ['last_read_seq' => '1'], 200));
 
         // 亮相推进 seq 后，水位可以继续前进到新序号
-        $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal", 200);
+        $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal");
         $this->assertSame(['last_read_seq' => '3'], $this->postRaw($fixture['initiator'], "/v1/conversations/$conversationId/read", ['last_read_seq' => '3'], 200));
     }
 
@@ -280,12 +280,11 @@ final class ChatMessageApiTest extends ChatTestCase
     {
         $fixture = $this->makePersonaConversation();
         $author = $fixture['author'];
-        $persona = $fixture['persona'];
         $initiator = $fixture['initiator'];
         $conversation = $fixture['conversation'];
 
         // 亮相：作者（未亮相 PERSONA）本人单向、不可逆；单事务写 identity_revealed + SYSTEM_REVEAL
-        $state = $this->postEmptyObject($author, "/v1/conversations/{$conversation['id']}/reveal", 200);
+        $state = $this->postEmptyObject($author, "/v1/conversations/{$conversation['id']}/reveal");
         $this->assertTrue($state['revealed']);
         $this->assertNotNull($state['revealed_at']);
         $row = DB::table('conversation_members')
@@ -307,10 +306,10 @@ final class ChatMessageApiTest extends ChatTestCase
         $this->assertSame('亮出了真身', (string) DB::table('conversations')->where('id', $conversation['id'])->value('last_msg_preview'));
 
         // 重复亮相 200 不再写（无新 seq、无新消息），响应返回实际状态
-        $repeat = $this->postEmptyObject($author, "/v1/conversations/{$conversation['id']}/reveal", 200);
+        $repeat = $this->postEmptyObject($author, "/v1/conversations/{$conversation['id']}/reveal");
         $this->assertTrue($repeat['revealed']);
         $this->assertSame($state['revealed_at'], $repeat['revealed_at']);
-        $this->assertSame(1, (int) DB::table('messages')->count());
+        $this->assertSame(1, DB::table('messages')->count());
         $this->assertSame('1', (string) DB::table('conversations')->where('id', $conversation['id'])->value('last_seq'));
 
         // 发起者视角切换为真身白名单（含 user_id / display_name / avatar_url）
@@ -321,8 +320,8 @@ final class ChatMessageApiTest extends ChatTestCase
         $this->assertSame($author['id'], $peer['user_id']);
 
         // 发起者是 REAL 成员：创建即已亮相，重复调用也是 200 零写入
-        $this->postEmptyObject($initiator, "/v1/conversations/{$conversation['id']}/reveal", 200);
-        $this->assertSame(1, (int) DB::table('messages')->count());
+        $this->postEmptyObject($initiator, "/v1/conversations/{$conversation['id']}/reveal");
+        $this->assertSame(1, DB::table('messages')->count());
     }
 
     public function testSendValidationBoundariesAndSensitiveWords(): void
@@ -331,7 +330,7 @@ final class ChatMessageApiTest extends ChatTestCase
         $conversationId = $fixture['conversation']['id'];
 
         // 正文边界：2000 可见字符放行、2001 拒绝、空 / 缺 body.text / 嵌套多余字段 / 非法类型 / 超长幂等键拒绝
-        $this->sendViaHttp($fixture['initiator'], $conversationId, ['body' => ['text' => str_repeat('好', 2000)]], 201);
+        $this->sendViaHttp($fixture['initiator'], $conversationId, ['body' => ['text' => str_repeat('好', 2000)]]);
         $this->sendViaHttp($fixture['initiator'], $conversationId, ['body' => ['text' => str_repeat('好', 2001)]], 400);
         $this->sendViaHttp($fixture['initiator'], $conversationId, ['body' => ['text' => '']], 400);
         $this->sendViaHttp($fixture['initiator'], $conversationId, ['body' => []], 400);
@@ -346,7 +345,7 @@ final class ChatMessageApiTest extends ChatTestCase
             'msg_type' => 'TEXT',
             'body' => ['text' => '办证请联系'],
         ], 400);
-        $this->assertSame(1, (int) DB::table('messages')->count());
+        $this->assertSame(1, DB::table('messages')->count());
     }
 
     public function testSendRateLimitsPerUserAt60PerMinute(): void
@@ -356,7 +355,7 @@ final class ChatMessageApiTest extends ChatTestCase
         $this->flushChatRateLimits([$fixture['initiator']['id']], 'send');
 
         for ($i = 0; $i < 60; $i++) {
-            $this->sendViaHttp($fixture['initiator'], $conversationId, [], 201);
+            $this->sendViaHttp($fixture['initiator'], $conversationId);
         }
         $response = $this->kernel()->request('POST', "/v1/conversations/$conversationId/messages", [
             'token' => $fixture['initiator']['token'],
@@ -365,7 +364,7 @@ final class ChatMessageApiTest extends ChatTestCase
         ]);
         $this->assertSame(429, $response->status(), $response->rawBody());
         $this->assertSame(ErrorCode::RATE_LIMITED, $response->json()['code']);
-        $this->assertSame(60, (int) DB::table('messages')->count());
+        $this->assertSame(60, DB::table('messages')->count());
     }
 
     public function testMessageViewsNeverLeakUnderlyingIdentity(): void
@@ -383,7 +382,7 @@ final class ChatMessageApiTest extends ChatTestCase
         $this->assertStringContainsString('"mode":"PERSONA"', $raw, '对端以分身白名单出站');
 
         // 亮相后：对端视图切换为真身白名单，user_id 才合法出现
-        $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal", 200);
+        $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal");
         $revealed = json_encode($this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages"), JSON_THROW_ON_ERROR);
         $this->assertStringContainsString($fixture['author']['id'], $revealed, '已亮相对端的真身 user_id 合法出站');
         $this->assertStringNotContainsString('sender_user_id', $revealed);

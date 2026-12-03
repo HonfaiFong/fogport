@@ -27,13 +27,13 @@ final class LikeApiTest extends CanTestCase
         $this->assertSame(204, $kernel->request('POST', "/v1/cans/$canId/like", ['token' => $bob['token']])->status());
         $this->assertSame(204, $kernel->request('POST', "/v1/cans/$canId/like", ['token' => $bob['token']])->status());
         $this->assertSame(1, (int) DB::table('cans')->where('id', $canId)->value('like_count'));
-        $this->assertSame(1, (int) DB::table('can_likes')->where('can_id', $canId)->count());
+        $this->assertSame(1, DB::table('can_likes')->where('can_id', $canId)->count());
 
         // 取消：计数回落；重复取消幂等
         $this->assertSame(204, $kernel->request('DELETE', "/v1/cans/$canId/like", ['token' => $bob['token']])->status());
         $this->assertSame(204, $kernel->request('DELETE', "/v1/cans/$canId/like", ['token' => $bob['token']])->status());
         $this->assertSame(0, (int) DB::table('cans')->where('id', $canId)->value('like_count'));
-        $this->assertSame(0, (int) DB::table('can_likes')->where('can_id', $canId)->count());
+        $this->assertSame(0, DB::table('can_likes')->where('can_id', $canId)->count());
 
         // 多用户各自点赞：计数为人数；楼主也可给自己点赞
         $this->assertSame(204, $kernel->request('POST', "/v1/cans/$canId/like", ['token' => $bob['token']])->status());
@@ -91,7 +91,7 @@ final class LikeApiTest extends CanTestCase
                 $this->assertSame(ErrorCode::CAN_NOT_FOUND, $response->json()['code']);
             }
         }
-        $this->assertSame(0, (int) DB::table('can_likes')->count());
+        $this->assertSame(0, DB::table('can_likes')->count());
     }
 
     public function testLikeIsRateLimitedPerUser(): void
@@ -147,7 +147,7 @@ final class LikeApiTest extends CanTestCase
             $this->assertArrayNotHasKey('error', $result, '并发点赞必须是业务成功：' . json_encode($result));
             $this->assertTrue($result['ok']);
         }
-        $this->assertSame(1, (int) DB::table('can_likes')->where('can_id', $canId)->count(), '复合主键恰好保留一行');
+        $this->assertSame(1, DB::table('can_likes')->where('can_id', $canId)->count(), '复合主键恰好保留一行');
         $this->assertSame(1, (int) DB::table('cans')->where('id', $canId)->value('like_count'), '计数只 +1');
     }
 }

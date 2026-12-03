@@ -3,6 +3,7 @@
 namespace app\support;
 
 use Illuminate\Redis\Connections\Connection;
+use Random\RandomException;
 use RuntimeException;
 
 /**
@@ -45,6 +46,7 @@ final class RateLimiter
      *
      * @param string $scene 场景，如 auth:challenge
      * @param string $key 维度，如 ip:{ip} 或 user:{userId}
+     * @throws RandomException 无法生成窗口成员 ID
      */
     public function allow(string $scene, string $key, int $limit, int $windowSeconds): bool
     {

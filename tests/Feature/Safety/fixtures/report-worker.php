@@ -35,8 +35,8 @@ while (microtime(true) < $startAt) {
 // 键按小写登记：模拟 PostgreSQL 对 UUID 不区分大小写的匹配（ReportService 已把入参归一化为小写）
 $targets = [strtolower($input['target_id']) => $input['target_user_id']];
 $registry = new TargetRegistry();
-$registry->registerResolver('CAN', new class($targets) implements TargetResolverInterface {
-    public function __construct(private readonly array $targets)
+$registry->registerResolver('CAN', new readonly class($targets) implements TargetResolverInterface {
+    public function __construct(private array $targets)
     {
     }
 
@@ -47,8 +47,8 @@ $registry->registerResolver('CAN', new class($targets) implements TargetResolver
         return $owner === null ? null : new ResolvedTarget($owner, 'CAN', $targetId, '并发测试罐头');
     }
 });
-$registry->registerHandler('CAN', new class($markFile) implements ReportModerationHandlerInterface {
-    public function __construct(private readonly string $markFile)
+$registry->registerHandler('CAN', new readonly class($markFile) implements ReportModerationHandlerInterface {
+    public function __construct(private string $markFile)
     {
     }
 

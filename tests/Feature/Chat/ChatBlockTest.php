@@ -123,7 +123,7 @@ final class ChatBlockTest extends ChatTestCase
         $tryLock = $separate->prepare('select pg_try_advisory_xact_lock(hashtextextended(?, 0))');
         $pair = [strtolower($blocker), strtolower($blocked)];
         sort($pair, SORT_STRING);
-        $key = "user-pair:{$pair[0]}|{$pair[1]}";
+        $key = 'user-pair:' . implode('|', $pair);
         $lockAvailability = [];
 
         DB::connection()->beforeExecuting(function (string $sql) use ($key, $tryLock, &$lockAvailability): void {
@@ -229,6 +229,6 @@ final class ChatBlockTest extends ChatTestCase
         $this->assertTrue($service->isMutuallyBlocked($alice, $bob));
         $this->assertSame(1, $service->cleanupForDeletedUser($alice));
         $this->assertFalse($service->isMutuallyBlocked($alice, $bob));
-        $this->assertSame(0, (int) DB::table('user_blocks')->count());
+        $this->assertSame(0, DB::table('user_blocks')->count());
     }
 }

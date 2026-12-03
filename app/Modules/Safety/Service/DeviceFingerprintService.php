@@ -37,8 +37,7 @@ final readonly class DeviceFingerprintService
     public function isDeviceBanned(string $deviceId): bool
     {
         return BannedFingerprint::query()
-            ->active()
-            ->ofType(BannedFingerprint::TYPE_DEVICE_ID)
+            ->scopes(['active', 'ofType' => [BannedFingerprint::TYPE_DEVICE_ID]])
             ->where('value_hash', $this->hash($deviceId))
             ->exists();
     }
@@ -56,7 +55,7 @@ final readonly class DeviceFingerprintService
                 /** @noinspection PhpUnhandledExceptionInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。 */
                 DB::transaction(function () use ($hash, $reason, $expiresAt, $sourceUserId): void {
                     $existing = BannedFingerprint::query()
-                        ->ofType(BannedFingerprint::TYPE_DEVICE_ID)
+                        ->scopes(['ofType' => [BannedFingerprint::TYPE_DEVICE_ID]])
                         ->where('value_hash', $hash)
                         ->whereNull('lifted_at')
                         ->lockForUpdate()
@@ -96,8 +95,7 @@ final readonly class DeviceFingerprintService
     public function liftDeviceBan(string $deviceId): void
     {
         BannedFingerprint::query()
-            ->active()
-            ->ofType(BannedFingerprint::TYPE_DEVICE_ID)
+            ->scopes(['active', 'ofType' => [BannedFingerprint::TYPE_DEVICE_ID]])
             ->where('value_hash', $this->hash($deviceId))
             ->update(['lifted_at' => CarbonImmutable::now()->format('Y-m-d\TH:i:s.uP')]);
     }

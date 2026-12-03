@@ -63,7 +63,7 @@ final readonly class ModerationService
                 return;
             }
 
-            Report::query()->forTarget($targetType, $targetId)->pending()->update([
+            Report::query()->scopes(['forTarget' => [$targetType, $targetId], 'pending'])->update([
                 'status' => Report::STATUS_CLOSED,
                 'updated_at' => CarbonImmutable::now()->format('Y-m-d\TH:i:sP'),
             ]);

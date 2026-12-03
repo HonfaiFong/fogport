@@ -98,7 +98,7 @@ final readonly class CommentService
             }
 
             // 首条评论锁定全帖身份；已有身份的模式 / 分身必须与本次完全一致
-            $participant = CanParticipant::query()->ofParticipant($can->id, $userId)->lockForUpdate()->first();
+            $participant = CanParticipant::query()->scopes(['ofParticipant' => [$can->id, $userId]])->lockForUpdate()->first();
             if ($participant === null) {
                 CanParticipant::query()->create([
                     'can_id' => $can->id,
@@ -153,7 +153,7 @@ final readonly class CommentService
             ?? throw new BusinessException(ErrorCode::CAN_NOT_FOUND, '罐头不存在', 404);
         $limit = min(max($limit, 1), 50);
 
-        $query = Comment::query()->ofCan($can->id)->notDeleted();
+        $query = Comment::query()->scopes(['ofCan' => [$can->id], 'notDeleted']);
         // 双向拉黑作者库侧排除（对端集合一次批量读），分页在过滤之后
         $blockedPeers = $this->safety->getMutuallyBlockedUserIds($viewerId);
         if ($blockedPeers !== []) {
@@ -172,6 +172,7 @@ final readonly class CommentService
         // keyset 翻页必须 (created_at, id) 双列稳定排序，检查建议不适用
         $rows = $query->orderBy('created_at')->orderBy('id')->limit($limit + 1)->get();
         $hasMore = $rows->count() > $limit;
+        /** @var \Illuminate\Database\Eloquent\Collection<int, Comment> $page */
         $page = $rows->take($limit);
 
         return [
@@ -215,7 +216,7 @@ final readonly class CommentService
         )));
         $visibleReplies = collect();
         if ($replyIds !== []) {
-            $visibleReplies = Comment::query()->ofCan($can->id)
+            $visibleReplies = Comment::query()->scopes(['ofCan' => [$can->id]])
                 ->whereIn('id', $replyIds)
                 ->where('status', Comment::STATUS_NORMAL)
                 ->get(['id', 'author_user_id'])
@@ -271,7 +272,7 @@ final readonly class CommentService
         if (strlen($replyToId) !== 36 || !Uuid::isValid($replyToId)) {
             throw new BusinessException(ErrorCode::COMMENT_NOT_FOUND, '引用的评论不存在', 404);
         }
-        $target = Comment::query()->ofCan($canId)->whereKey($replyToId)->first();
+        $target = Comment::query()->scopes(['ofCan' => [$canId]])->whereKey($replyToId)->first();
         if ($target === null || $target->status !== Comment::STATUS_NORMAL) {
             throw new BusinessException(ErrorCode::COMMENT_NOT_FOUND, '引用的评论不存在', 404);
         }

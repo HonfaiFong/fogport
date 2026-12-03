@@ -14,8 +14,10 @@ use app\support\UuidV7;
 use Carbon\CarbonImmutable;
 use JsonException;
 use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Ramsey\Uuid\Uuid;
+use Throwable;
 use Webman\Event\Event;
 
 /**
@@ -117,7 +119,7 @@ final readonly class BlockService
     public function listForUser(string $userId, int $limit = 20, ?string $cursor = null): array
     {
         $limit = min(max($limit, 1), 50);
-        $query = UserBlock::query()->blockedBy($userId);
+        $query = UserBlock::query()->scopes(['blockedBy' => [$userId]]);
         if ($cursor !== null) {
             // Safety /blocks 维持既有游标合约（t/id，无域绑定），KeysetCursor 兼容解析历史游标
             [$since, $sinceId] = KeysetCursor::decode($cursor);
@@ -127,6 +129,7 @@ final readonly class BlockService
             });
         }
 
+        /** @var Collection<int, UserBlock> $blocks */
         $blocks = $query->orderByDesc('created_at')->orderByDesc('id')->limit($limit + 1)->get();
         $hasMore = $blocks->count() > $limit;
         $items = $blocks->take($limit)->map(BlockPresenter::render(...))->all();
@@ -142,7 +145,7 @@ final readonly class BlockService
      * Eloquent DELETE 删除（影响行数为 0 即已被并发解除，按原口径 404）；提交后广播事件。
      *
      * @throws BusinessException 非法 UUID / 不存在 / 非本人 404
-     * @noinspection PhpUnhandledExceptionInspection Illuminate 事务自动回滚后，异常交给全局异常处理器。
+     * @throws Throwable 事务回滚后向全局异常处理器传播底层异常
      */
     public function unblock(string $actorUserId, string $blockId): void
     {
@@ -151,13 +154,12 @@ final readonly class BlockService
         }
         $actorUserId = strtolower($actorUserId);
         // 非锁定预读只为定位用户对（锁键）；记录的存续与归属由锁内的条件 DELETE 复核
-        $blockedUserId = UserBlock::query()->blockedBy($actorUserId)->whereKey($blockId)->value('blocked_user_id')
+        $blockedUserId = UserBlock::query()->scopes(['blockedBy' => [$actorUserId]])->whereKey($blockId)->value('blocked_user_id')
             ?? throw new BusinessException(ErrorCode::NOT_FOUND, '拉黑记录不存在', 404);
 
-        /** @noinspection PhpUnhandledExceptionInspection Illuminate 事务自动回滚后，异常交给全局异常处理器。 */
         DB::transaction(function () use ($actorUserId, $blockedUserId, $blockId): void {
             self::lockUserPair($actorUserId, $blockedUserId);
-            if (UserBlock::query()->blockedBy($actorUserId)->whereKey($blockId)->delete() === 0) {
+            if (UserBlock::query()->scopes(['blockedBy' => [$actorUserId]])->whereKey($blockId)->delete() === 0) {
                 throw new BusinessException(ErrorCode::NOT_FOUND, '拉黑记录不存在', 404);
             }
 
@@ -177,7 +179,7 @@ final readonly class BlockService
      */
     public function cleanupForDeletedUser(string $userId): int
     {
-        return UserBlock::query()->involving($userId)->delete();
+        return UserBlock::query()->scopes(['involving' => [$userId]])->delete();
     }
 
     /** 双向拉黑判定：单目标双向 exists，直查 PostgreSQL（无缓存层，读写同源） */
@@ -189,7 +191,7 @@ final readonly class BlockService
             return false;
         }
 
-        return UserBlock::query()->between($userA, $userB)->exists();
+        return UserBlock::query()->scopes(['between' => [$userA, $userB]])->exists();
     }
 
     /** 用户的全量双向拉黑关联对端（一次 involving 并集读，小写输出） @return list<string> */
@@ -235,7 +237,7 @@ final readonly class BlockService
     {
         $userId = strtolower($userId);
 
-        return UserBlock::query()->involving($userId)->get(['blocker_user_id', 'blocked_user_id'])
+        return UserBlock::query()->scopes(['involving' => [$userId]])->get(['blocker_user_id', 'blocked_user_id'])
             ->flatMap(static fn (UserBlock $block): array => [$block->blocker_user_id, $block->blocked_user_id])
             ->map(static fn (string $peer): string => strtolower($peer))
             ->unique()

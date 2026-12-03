@@ -8,9 +8,11 @@ use app\exception\ErrorCode;
 use app\support\ApiResponse;
 use app\support\Http\JsonInput;
 use app\support\Http\Validator;
+use JsonException;
 use stdClass;
 use support\Request;
 use support\Response;
+use Throwable;
 
 /**
  * 消息：仅会话成员可用；发送走 send 场景按用户限流。
@@ -45,6 +47,8 @@ final class MessageController
     /**
      * GET /v1/conversations/{conversationId}/messages?limit=&after_seq=&before_seq=
      * 默认最近一页升序；after_seq（增量）/ before_seq（向前翻页）互斥。
+     *
+     * @throws JsonException
      */
     public function index(Request $request, string $conversationId): Response
     {
@@ -77,6 +81,8 @@ final class MessageController
     /**
      * POST /v1/conversations/{conversationId}/messages：首发 201，同 id 同正文幂等重放 200 原序号。
      * 响应含消息视图、当前对端视图、本人水位与补拉位置（last_seq）。
+     *
+     * @throws JsonException
      */
     public function store(Request $request, string $conversationId): Response
     {
@@ -104,6 +110,8 @@ final class MessageController
     /**
      * POST /v1/conversations/{conversationId}/read：上报已读水位 last_read_seq（单调更新），
      * 返回实际生效的本人水位。
+     *
+     * @throws JsonException
      */
     public function read(Request $request, string $conversationId): Response
     {
@@ -123,6 +131,9 @@ final class MessageController
     /**
      * POST /v1/conversations/{conversationId}/reveal：本人单向亮相（重复调用 200 不再写），
      * 返回实际亮相状态。
+     *
+     * @throws JsonException
+     * @throws Throwable
      */
     public function reveal(Request $request, string $conversationId): Response
     {

@@ -43,7 +43,7 @@ final class ReportTest extends SafetyTestCase
 
         $this->assertSame([$canId], $this->canHandler->applied, '处置器恰好被调用一次');
         $this->assertSame(2, self::rowCount('reports'), '两条举报都结案');
-        $this->assertSame(0, (int) DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
+        $this->assertSame(0, DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
         $this->assertCount(1, $this->events['safety.content_auto_moderated'] ?? []);
         $this->assertSame(
             ['target_type' => 'CAN', 'target_id' => $canId, 'action' => 'SHADOW_HIDDEN'],
@@ -84,7 +84,7 @@ final class ReportTest extends SafetyTestCase
 
         $this->assertSame(Report::STATUS_PENDING, $result['status'], 'CONVERSATION 权重再高也不自动处置');
         $this->assertSame([], $this->conversationHandler->applied);
-        $this->assertSame(1, (int) DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
+        $this->assertSame(1, DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
         $this->assertArrayNotHasKey('safety.content_auto_moderated', $this->events);
     }
 
@@ -101,7 +101,7 @@ final class ReportTest extends SafetyTestCase
 
         $this->assertSame(Report::STATUS_PENDING, $result['status'], '处置器放弃时举报保持有效等待人工复核');
         $this->assertArrayNotHasKey('safety.content_auto_moderated', $this->events);
-        $this->assertSame(1, (int) DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
+        $this->assertSame(1, DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
     }
 
     public function testDuplicateReportFromSameReporterIsRejected(): void
@@ -213,7 +213,7 @@ final class ReportTest extends SafetyTestCase
         // 大写 UUID 的队列消息：归一化为小写后处置同一目标，结案既有小写举报
         $service->consume(['target_type' => 'CAN', 'target_id' => strtoupper($canId)]);
         $this->assertSame([$canId], $this->canHandler->applied, '队列大写入参必须归一化为小写后命中同一目标');
-        $this->assertSame(0, (int) DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
+        $this->assertSame(0, DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
         $this->assertSame(
             ['target_type' => 'CAN', 'target_id' => $canId, 'action' => 'SHADOW_HIDDEN'],
             $this->events['safety.content_auto_moderated'][0] ?? null,
@@ -315,7 +315,7 @@ final class ReportTest extends SafetyTestCase
         $this->reports->submit($r1['user']['id'], 'CAN', $canId, 'YP');
         $this->reports->submit($r2['user']['id'], 'CAN', $canId, 'AD');
         $this->assertSame([], $this->canHandler->applied);
-        $this->assertSame(2, (int) DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
+        $this->assertSame(2, DB::table('reports')->where('status', Report::STATUS_PENDING)->count());
 
         $provider = new class implements ModerationProviderInterface {
             public function inspect(ModerationTask $task): bool
@@ -326,7 +326,7 @@ final class ReportTest extends SafetyTestCase
         (new ModerationService($this->registry, $provider))->consume(['target_type' => 'CAN', 'target_id' => $canId]);
 
         $this->assertSame([$canId], $this->canHandler->applied, '机审判定违规后处置器恰好被调用一次');
-        $this->assertSame(0, (int) DB::table('reports')->where('status', Report::STATUS_PENDING)->count(), '既有有效举报全部结案');
+        $this->assertSame(0, DB::table('reports')->where('status', Report::STATUS_PENDING)->count(), '既有有效举报全部结案');
         $this->assertSame(
             ['target_type' => 'CAN', 'target_id' => $canId, 'action' => 'SHADOW_HIDDEN'],
             $this->events['safety.content_auto_moderated'][0] ?? null,

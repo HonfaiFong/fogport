@@ -58,7 +58,7 @@ final class CommentReportTest extends CanTestCase
         $alice = $this->makeCanUser();
         $bob = $this->makeCanUser();
         $canId = $this->createCanViaHttp($alice)['id'];
-        $normal = $this->postJson($alice, "/v1/cans/$canId/comments", ['content' => '正常', 'identity_mode' => 'REAL'], 201);
+        $this->postJson($alice, "/v1/cans/$canId/comments", ['content' => '正常', 'identity_mode' => 'REAL'], 201);
         $folded = $this->postJson($alice, "/v1/cans/$canId/comments", ['content' => '将折叠', 'identity_mode' => 'REAL'], 201);
         $deleted = $this->postJson($alice, "/v1/cans/$canId/comments", ['content' => '将删除', 'identity_mode' => 'REAL'], 201);
         DB::table('comments')->where('id', $folded['id'])->update(['status' => 2]);
@@ -86,7 +86,7 @@ final class CommentReportTest extends CanTestCase
             fn () => $this->reports->submit($bob['id'], 'COMMENT', $carolComment['id'], 'YP'),
             10004, 404, '拉黑作者评论',
         );
-        $this->assertSame(0, (int) DB::table('reports')->count());
+        $this->assertSame(0, DB::table('reports')->count());
     }
 
     public function testThresholdModerationFoldsCommentAndDecrementsReplyCount(): void
@@ -109,7 +109,7 @@ final class CommentReportTest extends CanTestCase
         $this->assertSame(2, $result['status']);
         $this->assertSame(2, (int) DB::table('comments')->where('id', $comment['id'])->value('status'));
         $this->assertSame(0, (int) DB::table('cans')->where('id', $canId)->value('reply_count'), '折叠后 reply_count 同事务 -1');
-        $this->assertSame(0, (int) DB::table('reports')->where('status', 1)->count());
+        $this->assertSame(0, DB::table('reports')->where('status', 1)->count());
         $this->assertSame([['target_type' => 'COMMENT', 'target_id' => $comment['id'], 'action' => 'FOLDED']], $events);
 
         Event::off('safety.content_auto_moderated', $listenerId);

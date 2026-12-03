@@ -8,6 +8,7 @@ use app\Modules\Chat\Service\ChatRealtimeService;
 use app\queue\redis\fast\ChatRealtimeConsumer;
 use app\support\Realtime\RealtimePusher;
 use Illuminate\Support\Facades\DB;
+use JsonException;
 use tests\Support\HttpKernel;
 use tests\Support\IdentityTestApp;
 
@@ -104,7 +105,7 @@ final class ChatRealtimeTest extends ChatTestCase
         $fixture = $this->makePersonaConversation();
         $conversationId = $fixture['conversation']['id'];
 
-        $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal", 200);
+        $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal");
 
         $jobs = $this->queuedRealtimeJobs();
         $this->assertCount(1, $jobs);
@@ -194,9 +195,7 @@ final class ChatRealtimeTest extends ChatTestCase
     public function testNoBacklogWhenFastQueueOrPushDisabled(): void
     {
         // consumer_fast 关闭（QUEUE_FAST_ENABLED 默认 false）：不投递，零积压
-        putenv('QUEUE_FAST_ENABLED=false');
-        $_ENV['QUEUE_FAST_ENABLED'] = 'false';
-        $_SERVER['QUEUE_FAST_ENABLED'] = 'false';
+        HttpKernel::configurePush(['QUEUE_FAST_ENABLED' => 'false']);
         try {
             $fixture = $this->makeConversation();
             $this->sendViaHttp($fixture['initiator'], $fixture['conversation']['id']);
@@ -204,24 +203,19 @@ final class ChatRealtimeTest extends ChatTestCase
             $this->flushRealtimeQueue();
 
             // WS 关闭：同样不投递
-            putenv('QUEUE_FAST_ENABLED=true');
-            $_ENV['QUEUE_FAST_ENABLED'] = 'true';
-            HttpKernel::configurePush(['WS_ENABLED' => 'false']);
-            $this->sendViaHttp($fixture['author'], $fixture['conversation']['id'], [], 201);
+            HttpKernel::configurePush(['QUEUE_FAST_ENABLED' => 'true', 'WS_ENABLED' => 'false']);
+            $this->sendViaHttp($fixture['author'], $fixture['conversation']['id']);
             $this->assertSame([], $this->queuedRealtimeJobs());
             $this->flushRealtimeQueue();
 
             // 推送密钥缺失：同样不投递
             HttpKernel::configurePush(['WS_ENABLED' => 'true', 'PUSH_APP_KEY' => '']);
-            $this->sendViaHttp($fixture['initiator'], $fixture['conversation']['id'], [], 201);
+            $this->sendViaHttp($fixture['initiator'], $fixture['conversation']['id']);
             $this->assertSame([], $this->queuedRealtimeJobs());
             $this->flushRealtimeQueue();
         } finally {
-            HttpKernel::configurePush(['WS_ENABLED' => 'true', 'PUSH_APP_KEY' => HttpKernel::PUSH_APP_KEY]);
             // 恢复 HttpKernel 模拟部署的默认：consumer_fast 开启
-            putenv('QUEUE_FAST_ENABLED=true');
-            $_ENV['QUEUE_FAST_ENABLED'] = 'true';
-            $_SERVER['QUEUE_FAST_ENABLED'] = 'true';
+            HttpKernel::configurePush(['QUEUE_FAST_ENABLED' => 'true']);
         }
     }
 
@@ -252,7 +246,10 @@ final class ChatRealtimeTest extends ChatTestCase
         );
     }
 
-    /** @return list<array> */
+    /**
+     * @return list<array>
+     * @throws JsonException
+     */
     private function events(): array
     {
         $file = "$this->directory/events";

@@ -35,11 +35,11 @@ final class ChatMigrationTest extends ChatTestCase
         $this->assertSame(1, self::checkConstraintCount('conversations', 'ck_conversations_source_type'));
         $this->assertSame(1, self::checkConstraintCount('conversations', 'ck_conversations_status'));
         $this->assertSame(1, self::checkConstraintCount('conversations', 'ck_conversations_last_seq_non_negative'));
-        $this->assertSame('NO', self::nullable('conversations', 'last_seq'));
-        $this->assertSame('0', (string) self::columnDefault('conversations', 'last_seq'));
+        $this->assertSame('NO', self::conversationColumnNullable('last_seq'));
+        $this->assertSame('0', (string) self::lastSeqDefault());
         $this->assertSame(0, self::foreignKeyCount('conversations'));
-        $this->assertSame('YES', self::nullable('conversations', 'last_msg_preview'));
-        $this->assertSame('NO', self::nullable('conversations', 'last_msg_at'));
+        $this->assertSame('YES', self::conversationColumnNullable('last_msg_preview'));
+        $this->assertSame('NO', self::conversationColumnNullable('last_msg_at'));
 
         // conversation_members：复合主键、REAL/PERSONA 互斥与 REAL 即亮相 CHECK、(user_id, conversation_id) 索引
         $this->assertSame(1, self::foreignKeyCount('conversation_members'));
@@ -48,8 +48,8 @@ final class ChatMigrationTest extends ChatTestCase
         $this->assertSame(1, self::checkConstraintCount('conversation_members', 'ck_conversation_members_real_revealed'));
         $this->assertSame(1, self::checkConstraintCount('conversation_members', 'ck_conversation_members_last_read_non_negative'));
         $this->assertSame(1, self::indexCount('idx_conversation_members_user_conversation'));
-        $this->assertStringEndsWith('(user_id, conversation_id)', self::indexDefinition('idx_conversation_members_user_conversation'));
-        $this->assertSame(['conversation_id', 'user_id'], array_values(self::primaryKey('conversation_members')));
+        $this->assertStringEndsWith('(user_id, conversation_id)', self::memberLookupIndexDefinition());
+        $this->assertSame(['conversation_id', 'user_id'], array_values(self::membershipPrimaryKey()));
 
         // messages：发送者成员复合外键是唯一外键（间接约束会话，无重复直接外键）
         // + 两条唯一约束 + 类型 / 序号 / 幂等键 / JSON 对象 CHECK
@@ -60,7 +60,7 @@ final class ChatMigrationTest extends ChatTestCase
         $this->assertSame(1, self::checkConstraintCount('messages', 'ck_messages_seq_positive'));
         $this->assertSame(1, self::checkConstraintCount('messages', 'ck_messages_client_msg_required'));
         $this->assertSame(1, self::checkConstraintCount('messages', 'ck_messages_body_object'));
-        $this->assertSame('jsonb', self::dataType('messages', 'body'));
+        $this->assertSame('jsonb', self::messageBodyType());
     }
 
     public function testChatTablesRejectBadEnumsDuplicateSeqAndForeignSender(): void
@@ -176,51 +176,51 @@ final class ChatMigrationTest extends ChatTestCase
         $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
     }
 
-    private static function nullable(string $table, string $column): string
+    private static function conversationColumnNullable(string $column): string
     {
         $row = DB::table('information_schema.columns')
-            ->where('table_schema', 'public')->where('table_name', $table)->where('column_name', $column)
+            ->where('table_schema', 'public')->where('table_name', 'conversations')->where('column_name', $column)
             ->first();
 
         return $row === null ? 'MISSING' : (string) $row->is_nullable;
     }
 
-    private static function columnDefault(string $table, string $column): ?string
+    private static function lastSeqDefault(): ?string
     {
         $row = DB::table('information_schema.columns')
-            ->where('table_schema', 'public')->where('table_name', $table)->where('column_name', $column)
+            ->where('table_schema', 'public')->where('table_name', 'conversations')->where('column_name', 'last_seq')
             ->first();
 
-        return $row === null ? null : $row->column_default;
+        return $row?->column_default;
     }
 
-    private static function dataType(string $table, string $column): string
+    private static function messageBodyType(): string
     {
         $row = DB::table('information_schema.columns')
-            ->where('table_schema', 'public')->where('table_name', $table)->where('column_name', $column)
+            ->where('table_schema', 'public')->where('table_name', 'messages')->where('column_name', 'body')
             ->first();
 
         return (string) ($row->data_type ?? 'MISSING');
     }
 
-    private static function indexDefinition(string $index): string
+    private static function memberLookupIndexDefinition(): string
     {
-        return (string) (DB::table('pg_indexes')->where('schemaname', 'public')->where('indexname', $index)->value('indexdef') ?? '');
+        return (string) (DB::table('pg_indexes')->where('schemaname', 'public')->where('indexname', 'idx_conversation_members_user_conversation')->value('indexdef') ?? '');
     }
 
     /** @return list<string> */
-    private static function primaryKey(string $table): array
+    private static function membershipPrimaryKey(): array
     {
         $constraintNames = DB::table('information_schema.table_constraints')
             ->where('constraint_type', 'PRIMARY KEY')
             ->where('table_schema', 'public')
-            ->where('table_name', $table)
+            ->where('table_name', 'conversation_members')
             ->pluck('constraint_name');
 
         return DB::table('information_schema.key_column_usage')
             ->whereIn('constraint_name', $constraintNames)
             ->where('table_schema', 'public')
-            ->where('table_name', $table)
+            ->where('table_name', 'conversation_members')
             ->orderBy('ordinal_position')
             ->pluck('column_name')
             ->all();
@@ -228,14 +228,14 @@ final class ChatMigrationTest extends ChatTestCase
 
     private static function foreignKeyCount(string $table): int
     {
-        return (int) DB::table('information_schema.table_constraints')
+        return DB::table('information_schema.table_constraints')
             ->where('constraint_type', 'FOREIGN KEY')->where('table_schema', 'public')->where('table_name', $table)
             ->count();
     }
 
     private static function checkConstraintCount(string $table, string $name): int
     {
-        return (int) DB::table('information_schema.table_constraints')
+        return DB::table('information_schema.table_constraints')
             ->where('constraint_type', 'CHECK')->where('constraint_schema', 'public')
             ->where('table_name', $table)->where('constraint_name', $name)
             ->count();

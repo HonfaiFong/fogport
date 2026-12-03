@@ -19,7 +19,7 @@ final readonly class SeaController
      */
     public function index(Request $request): Response
     {
-        $seas = Sea::query()->ordered()->get();
+        $seas = Sea::query()->scopes('ordered')->get();
 
         return ApiResponse::ok($request, SeaPresenter::renderMany($seas));
     }

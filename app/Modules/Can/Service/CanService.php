@@ -16,6 +16,7 @@ use app\support\HmacSigner;
 use app\support\KeysetCursor;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use JsonException;
 use Ramsey\Uuid\Uuid;
@@ -139,7 +140,7 @@ final readonly class CanService
         }
         $limit = min(max($limit, 1), 50);
 
-        $query = Can::query()->inSea($seaId)->visibleTo($viewerId);
+        $query = Can::query()->scopes(['inSea' => [$seaId], 'visibleTo' => [$viewerId]]);
         // 双向拉黑过滤在库侧完成（对端集合一次批量读，已小写归一化；作者与本人同岛不受影响）
         $blockedPeers = $this->safety->getMutuallyBlockedUserIds($viewerId);
         if ($blockedPeers !== []) {
@@ -156,6 +157,7 @@ final readonly class CanService
 
         $rows = $query->orderByDesc('created_at')->orderByDesc('id')->limit($limit + 1)->get();
         $hasMore = $rows->count() > $limit;
+        /** @var Collection<int, Can> $page */
         $page = $rows->take($limit);
 
         return [

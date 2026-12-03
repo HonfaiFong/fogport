@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace tests\Feature\Safety;
 
-use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Service\TicketStore;
 use app\Modules\Safety\Service\BlockService;

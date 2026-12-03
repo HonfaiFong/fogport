@@ -6,6 +6,7 @@ namespace app\Modules\Chat\Model;
 
 use app\model\Model;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 
 /**
  * 私聊会话（conversations）。

@@ -32,7 +32,7 @@ final class SafetyMigrationTest extends SafetyTestCase
         $this->assertSame('NO', self::nullable('user_blocks', 'id'));
         $this->assertSame('NO', self::nullable('user_blocks', 'source_context'));
         $this->assertSame(0, self::foreignKeyCount('user_blocks'));
-        $this->assertSame(1, self::checkConstraintCount('user_blocks', 'ck_user_blocks_not_self'));
+        $this->assertSame(1, self::selfBlockConstraintCount());
 
         // reports
         $this->assertSame('NO', self::nullable('reports', 'target_user_id'));
@@ -156,10 +156,9 @@ final class SafetyMigrationTest extends SafetyTestCase
             ->where('table_name', $table)->where('constraint_type', 'FOREIGN KEY')->count();
     }
 
-    private static function checkConstraintCount(string $table, string $name): int
+    private static function selfBlockConstraintCount(): int
     {
-        /** @noinspection SqlNoDataSourceInspection PostgreSQL 由 docker compose 提供，IDE 侧不配置数据源。 */
-        return (int) DB::scalar("SELECT COUNT(*) FROM pg_constraint WHERE conrelid = ?::regclass AND conname = ? AND contype = 'c'", ["public.$table", $name]);
+        return (int) DB::scalar("SELECT COUNT(*) FROM pg_constraint WHERE conrelid = ?::regclass AND conname = ? AND contype = 'c'", ['public.user_blocks', 'ck_user_blocks_not_self']);
     }
 
     /** @return array<string, string> indexname => indexdef */

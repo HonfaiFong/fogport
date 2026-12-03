@@ -14,8 +14,11 @@ use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\Modules\Safety\Service\ReportService;
 use app\Modules\Safety\Service\TargetRegistry;
 use app\support\UuidV7;
+use ArrayObject;
 use Carbon\Carbon;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 use support\Container;
 use tests\Support\HttpKernel;
 use tests\Support\IdentityTestApp;
@@ -290,7 +293,7 @@ final class CanPoolTest extends CanTestCase
         $redis = IdentityTestApp::redis();
 
         // 采样构建期临时池峰值：批间修剪应使峰值受控（chunk=2，无批剪时 7 罐会涨到 7）
-        $state = new \ArrayObject(['max' => 0]);
+        $state = new ArrayObject(['max' => 0]);
         $pool = new readonly class($facade, $safety, 200, 604800, 5, 120, $state) extends CanPool {
             public function __construct(
                 IdentityFacadeInterface $identity,
@@ -299,7 +302,7 @@ final class CanPoolTest extends CanTestCase
                 int $seenTtlSeconds,
                 int $keepTop,
                 int $restoreWindowMinutes,
-                private readonly \ArrayObject $state,
+                private ArrayObject $state,
             ) {
                 parent::__construct($identity, $safety, $candidateBatch, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
             }
@@ -309,7 +312,7 @@ final class CanPoolTest extends CanTestCase
                 parent::writeTempMember($temp, $can);
                 $size = (int) IdentityTestApp::redis()->command('zCard', [$temp]);
                 if ($size > $this->state['max']) {
-                    $this->state['max'] = $size;
+                    $this->state->offsetSet('max', $size);
                 }
             }
         };
@@ -340,7 +343,7 @@ final class CanPoolTest extends CanTestCase
         $stale = UuidV7::generate();
         $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
 
-        $state = new \ArrayObject(['service' => $this->cans, 'author' => $alice['id'], 'fired' => false, 'new_can' => null]);
+        $state = new ArrayObject(['service' => $this->cans, 'author' => $alice['id'], 'fired' => false, 'new_can' => null]);
         $pool = new readonly class($facade, $safety, 200, 604800, 5, 120, $state) extends CanPool {
             public function __construct(
                 IdentityFacadeInterface $identity,
@@ -349,17 +352,17 @@ final class CanPoolTest extends CanTestCase
                 int $seenTtlSeconds,
                 int $keepTop,
                 int $restoreWindowMinutes,
-                private readonly \ArrayObject $state,
+                private ArrayObject $state,
             ) {
                 parent::__construct($identity, $safety, $candidateBatch, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
             }
 
-            protected function resyncRecent(int $seaId, \Carbon\CarbonImmutable $since): int
+            protected function resyncRecent(int $seaId, CarbonImmutable $since): int
             {
                 if (!$this->state['fired']) {
-                    $this->state['fired'] = true;
+                    $this->state->offsetSet('fired', true);
                     // 模拟重建期间（扫描结果为空之后）的并发发布
-                    $this->state['new_can'] = $this->state['service']->createCan($this->state['author'], 3, '空海重建期间发布', 'REAL', null)['id'];
+                    $this->state->offsetSet('new_can', $this->state['service']->createCan($this->state['author'], 3, '空海重建期间发布', 'REAL', null)['id']);
                 }
 
                 return parent::resyncRecent($seaId, $since);
@@ -390,14 +393,14 @@ final class CanPoolTest extends CanTestCase
         $pool = new readonly class($facade, $safety, 200, 604800, 5, 120) extends CanPool {
             protected function writeTempMember(string $temp, Can $can): void
             {
-                throw new \RuntimeException('注入的重建故障');
+                throw new RuntimeException('注入的重建故障');
             }
         };
 
         try {
             $pool->rebuildSea(1);
             $this->fail('注入故障必须使 rebuildSea 抛出');
-        } catch (\RuntimeException $e) {
+        } catch (RuntimeException $e) {
             $this->assertSame('注入的重建故障', $e->getMessage());
         }
 
@@ -417,16 +420,16 @@ final class CanPoolTest extends CanTestCase
         $facade = $this->facade;
         $safety = Container::get(SafetyFacadeInterface::class);
         // 可变状态盒（readonly 匿名类的可变注入点）：首笔临时写入时模拟一次并发发布
-        $state = new \ArrayObject(['service' => $this->cans, 'author' => $alice['id'], 'fired' => false, 'new_can' => null]);
+        $state = new ArrayObject(['service' => $this->cans, 'author' => $alice['id'], 'fired' => false, 'new_can' => null]);
         $pool = new readonly class($facade, $safety, 200, 604800, 5, 120, $state) extends CanPool {
             public function __construct(
-                \app\Modules\Identity\Facade\IdentityFacadeInterface $identity,
+                IdentityFacadeInterface $identity,
                 SafetyFacadeInterface $safety,
                 int $candidateBatch,
                 int $seenTtlSeconds,
                 int $keepTop,
                 int $restoreWindowMinutes,
-                private readonly \ArrayObject $state,
+                private ArrayObject $state,
             ) {
                 parent::__construct($identity, $safety, $candidateBatch, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
             }
@@ -434,9 +437,9 @@ final class CanPoolTest extends CanTestCase
             protected function writeTempMember(string $temp, Can $can): void
             {
                 if (!$this->state['fired']) {
-                    $this->state['fired'] = true;
+                    $this->state->offsetSet('fired', true);
                     // 模拟重建期间的并发发布：afterCommit 投影写的是 live 键，随后会被 RENAME 覆盖
-                    $this->state['new_can'] = $this->state['service']->createCan($this->state['author'], 1, '重建期间新罐', 'REAL', null)['id'];
+                    $this->state->offsetSet('new_can', $this->state['service']->createCan($this->state['author'], 1, '重建期间新罐', 'REAL', null)['id']);
                 }
                 parent::writeTempMember($temp, $can);
             }

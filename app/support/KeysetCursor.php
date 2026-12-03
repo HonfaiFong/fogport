@@ -8,6 +8,7 @@ use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use DateTimeImmutable;
 use DateTimeZone;
+use Exception;
 use JsonException;
 use Ramsey\Uuid\Uuid;
 
@@ -96,7 +97,7 @@ final class KeysetCursor
         }
         try {
             $moment = new DateTimeImmutable($time);
-        } catch (\Exception) {
+        } catch (Exception) {
             throw new BusinessException(ErrorCode::INVALID_PARAM, $errorMessage, 400);
         }
         // 假日期（2 月 31 日等）会被 DateTimeImmutable 静默归一化成真实日期：日期部分必须逐字符一致

@@ -28,19 +28,19 @@ final class CanMigrationTest extends CanTestCase
     {
         $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
         // 迁移只建表不播种：板块集合由部署配置写入
-        $this->assertSame(0, (int) DB::table('seas')->count());
+        $this->assertSame(0, DB::table('seas')->count());
 
         $this->assertSame(1, self::checkConstraintCount('seas', 'ck_seas_positive_id'));
         $this->assertSame(1, self::indexCount('uk_seas_slug'));
 
         // cans：同模块 sea 外键存在，author_user_id 是跨模块逻辑标识（零外键）；无 media_items
         $this->assertSame(1, self::foreignKeyCount('cans'));
-        $this->assertSame('NO', self::nullable('cans', 'author_user_id'));
+        $this->assertSame('NO', self::canColumnNullable('author_user_id'));
         $this->assertSame(0, self::columnCount('cans', 'media_items'));
-        $this->assertSame('YES', self::nullable('cans', 'updated_at'));
+        $this->assertSame('YES', self::canColumnNullable('updated_at'));
         $this->assertSame(1, self::checkConstraintCount('cans', 'ck_cans_visibility'));
         $this->assertSame(1, self::checkConstraintCount('cans', 'ck_cans_counts_non_negative'));
-        $indexes = self::indexes('cans');
+        $indexes = self::canIndexes();
         $this->assertStringEndsWith('USING btree (sea_id, created_at DESC, id DESC)', $indexes['idx_cans_sea_created'] ?? '');
 
         // can_participants：复合主键、唯一 scoped_token、身份互斥 CHECK、同模块 cans 外键；无 is_op
@@ -102,7 +102,7 @@ final class CanMigrationTest extends CanTestCase
             $this->addToAssertionCount(1);
         }
         DB::table('can_participants')->insert(['can_id' => $canId, 'user_id' => UuidV7::generate(), 'scoped_token' => 'fedcba9876543210', 'identity_mode' => 'PERSONA', 'persona_id' => UuidV7::generate()]);
-        $this->assertSame(2, (int) DB::table('can_participants')->count());
+        $this->assertSame(2, DB::table('can_participants')->count());
     }
 
     public function testCanTablesRollBackAndReplay(): void
@@ -117,13 +117,13 @@ final class CanMigrationTest extends CanTestCase
 
         self::migrate();
         $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
-        $this->assertSame(0, (int) DB::table('seas')->count(), '回放后仍不播种正式板块');
+        $this->assertSame(0, DB::table('seas')->count(), '回放后仍不播种正式板块');
     }
 
-    private static function nullable(string $table, string $column): string
+    private static function canColumnNullable(string $column): string
     {
         $row = DB::table('information_schema.columns')
-            ->where('table_schema', 'public')->where('table_name', $table)->where('column_name', $column)
+            ->where('table_schema', 'public')->where('table_name', 'cans')->where('column_name', $column)
             ->first();
 
         return $row === null ? 'MISSING' : (string) $row->is_nullable;
@@ -131,23 +131,23 @@ final class CanMigrationTest extends CanTestCase
 
     private static function foreignKeyCount(string $table): int
     {
-        return (int) DB::table('information_schema.table_constraints')
+        return DB::table('information_schema.table_constraints')
             ->where('constraint_type', 'FOREIGN KEY')->where('table_schema', 'public')->where('table_name', $table)
             ->count();
     }
 
     private static function checkConstraintCount(string $table, string $name): int
     {
-        return (int) DB::table('information_schema.table_constraints')
+        return DB::table('information_schema.table_constraints')
             ->where('constraint_type', 'CHECK')->where('constraint_schema', 'public')
             ->where('table_name', $table)->where('constraint_name', $name)
             ->count();
     }
 
     /** @return array<string, string> */
-    private static function indexes(string $table): array
+    private static function canIndexes(): array
     {
-        return DB::table('pg_indexes')->where('schemaname', 'public')->where('tablename', $table)
+        return DB::table('pg_indexes')->where('schemaname', 'public')->where('tablename', 'cans')
             ->pluck('indexdef', 'indexname')->all();
     }
 

@@ -90,7 +90,7 @@ final readonly class CanChatFacade implements CanChatFacadeInterface
     /** 依据目标罐头与作者读取其单帖身份（$participantCanId 为参加者记录的罐头域），组装解析结果；身份缺失（理论不可达）fail closed */
     private static function targetOf(string $sourceType, string $sourceId, string $authorUserId, string $participantCanId): ?CanChatTarget
     {
-        $participant = CanParticipant::query()->ofParticipant($participantCanId, $authorUserId)->first();
+        $participant = CanParticipant::query()->scopes(['ofParticipant' => [$participantCanId, $authorUserId]])->first();
         if ($participant === null) {
             return null;
         }

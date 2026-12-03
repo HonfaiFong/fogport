@@ -4,6 +4,14 @@ declare(strict_types=1);
 
 namespace tests\Feature\Chat;
 
+use app\Modules\Can\Facade\CanChatFacade;
+use app\Modules\Can\Facade\CanChatFacadeInterface;
+use app\Modules\Can\Service\CanPool;
+use app\Modules\Can\Service\CanService;
+use app\Modules\Safety\Facade\SafetyFacade;
+use app\Modules\Safety\Facade\SafetyFacadeInterface;
+use app\Modules\Safety\Service\DeviceFingerprintService;
+use app\Modules\Safety\Service\SensitiveWordFilter;
 use app\Modules\Chat\Service\ChatRealtimeService;
 use app\Modules\Chat\Service\ConversationService;
 use app\Modules\Chat\Service\MessageService;
@@ -62,22 +70,22 @@ abstract class ChatTestCase extends CanTestCase
     }
 
     /** 与组合根同构的 Safety 门面（测试内直连，绕开容器以贴近既有测试风格） */
-    protected function safetyFacade(): \app\Modules\Safety\Facade\SafetyFacadeInterface
+    protected function safetyFacade(): SafetyFacadeInterface
     {
-        return new \app\Modules\Safety\Facade\SafetyFacade(
+        return new SafetyFacade(
             $this->blocks,
-            \app\Modules\Safety\Service\SensitiveWordFilter::fromConfig(config('safety.sensitive_words')),
-            new \app\Modules\Safety\Service\DeviceFingerprintService(HttpKernel::FINGERPRINT_SECRET),
+            SensitiveWordFilter::fromConfig(config('safety.sensitive_words')),
+            new DeviceFingerprintService(HttpKernel::FINGERPRINT_SECRET),
         );
     }
 
-    protected function canChatFacade(): \app\Modules\Can\Facade\CanChatFacadeInterface
+    protected function canChatFacade(): CanChatFacadeInterface
     {
-        return new \app\Modules\Can\Facade\CanChatFacade(
-            new \app\Modules\Can\Service\CanService(
+        return new CanChatFacade(
+            new CanService(
                 IdentityTestApp::services()['facade'],
                 $this->safetyFacade(),
-                new \app\Modules\Can\Service\CanPool(
+                new CanPool(
                     IdentityTestApp::services()['facade'],
                     $this->safetyFacade(),
                     200,

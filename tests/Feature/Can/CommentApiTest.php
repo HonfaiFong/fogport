@@ -9,6 +9,7 @@ use app\Modules\Can\Model\Comment;
 use app\Modules\Can\Service\CommentModerationHandler;
 use app\support\UuidV7;
 use Illuminate\Support\Facades\DB;
+use Throwable;
 
 /**
  * 评论（真实 HTTP）：单帖身份锁定、引用规则、可见性与拉黑过滤、
@@ -71,7 +72,7 @@ final class CommentApiTest extends CanTestCase
         ] as $label => $payload) {
             $this->assertCommentPostError($bob, $canId, $payload, ErrorCode::CAN_IDENTITY_LOCKED, 409, $label);
         }
-        $this->assertSame(2, (int) DB::table('comments')->count(), '409 不写新行');
+        $this->assertSame(2, DB::table('comments')->count(), '409 不写新行');
         $this->assertSame(2, (int) DB::table('cans')->where('id', $canId)->value('reply_count'));
 
         // 楼主沿用发布身份评论：作者视图 is_op = true（楼主由 author_user_id 推导）
@@ -125,8 +126,8 @@ final class CommentApiTest extends CanTestCase
         $this->assertSame(409, $locked[0]['http_status']);
 
         // 落库收敛：楼主 OP 参与记录之外，bob 恰好一条参与记录；一条评论、计数 1
-        $this->assertSame(1, (int) DB::table('comments')->where('can_id', $canId)->count());
-        $this->assertSame(1, (int) DB::table('can_participants')->where('can_id', $canId)->where('user_id', $bob['id'])->count(), 'bob 恰好一条参与记录');
+        $this->assertSame(1, DB::table('comments')->where('can_id', $canId)->count());
+        $this->assertSame(1, DB::table('can_participants')->where('can_id', $canId)->where('user_id', $bob['id'])->count(), 'bob 恰好一条参与记录');
         $this->assertSame(1, (int) DB::table('cans')->where('id', $canId)->value('reply_count'));
     }
 
@@ -179,9 +180,9 @@ final class CommentApiTest extends CanTestCase
         $this->flushCanRateLimits([$alice['id'], $bob['id'], $carol['id']], 'comment');
 
         $first = $this->postJson($alice, "/v1/cans/$canId/comments", ['content' => '根', 'identity_mode' => 'REAL'], 201);
-        $second = $this->postJson($bob, "/v1/cans/$canId/comments", ['content' => '回复根', 'identity_mode' => 'REAL', 'reply_to_id' => $first['id']], 201);
+        $this->postJson($bob, "/v1/cans/$canId/comments", ['content' => '回复根', 'identity_mode' => 'REAL', 'reply_to_id' => $first['id']], 201);
         $carolComment = $this->postJson($carol, "/v1/cans/$canId/comments", ['content' => 'carol', 'identity_mode' => 'REAL'], 201);
-        $replyToCarol = $this->postJson($bob, "/v1/cans/$canId/comments", ['content' => '回复 carol', 'identity_mode' => 'REAL', 'reply_to_id' => $carolComment['id']], 201);
+        $this->postJson($bob, "/v1/cans/$canId/comments", ['content' => '回复 carol', 'identity_mode' => 'REAL', 'reply_to_id' => $carolComment['id']], 201);
 
         // FOLDED 占位：正文 / 作者 null，行仍在（走真实处置路径，reply_count 同步 -1）；DELETED 排除
         (new CommentModerationHandler())->applyAutoModeration($carolComment['id']);
@@ -311,7 +312,10 @@ final class CommentApiTest extends CanTestCase
         $this->assertSame(ErrorCode::RATE_LIMITED, $response->json()['code']);
     }
 
-    /** @return array{items: list<array>, next_cursor: ?string} */
+    /**
+     * @return array{items: list<array>, next_cursor: ?string}
+     * @throws Throwable
+     */
     private function commentList(array $viewer, string $canId, int $limit, ?string $cursor): array
     {
         $query = "limit=$limit" . ($cursor !== null ? "&cursor=$cursor" : '');

@@ -14,6 +14,7 @@ use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use stdClass;
 use support\Log;
@@ -85,7 +86,7 @@ final readonly class MessageService
 
             // 幂等先查再分配 seq（用户对锁内串行，无并发同键插入窗口）；重放无需资格复核
             $replayed = Message::query()
-                ->inConversation($membership->member->conversation_id)
+                ->scopes(['inConversation' => [$membership->member->conversation_id]])
                 ->where('sender_user_id', $userId)
                 ->where('client_msg_id', $clientMsgId)
                 ->first();
@@ -151,16 +152,16 @@ final readonly class MessageService
         }
         $limit = min(max($limit, 1), 50);
 
-        $query = Message::query()->inConversation($membership->member->conversation_id);
+        $query = Message::query()->scopes(['inConversation' => [$membership->member->conversation_id]]);
         if ($afterSeq !== null) {
             // seq 在会话内唯一，单列升序即全序；取 limit+1 判断后续是否还有
-            $rows = $query->afterSeq($afterSeq)->orderBy('seq')->limit($limit + 1)->get();
+            $rows = $query->scopes(['afterSeq' => [$afterSeq]])->orderBy('seq')->limit($limit + 1)->get();
             $hasMore = $rows->count() > $limit;
             $page = $rows->take($limit);
         } else {
             // 默认与 before_seq 同向取最新 / 更早一页，统一升序返回
             $rows = $query
-                ->when($beforeSeq !== null, static fn ($q) => $q->beforeSeq($beforeSeq))
+                ->when($beforeSeq !== null, static fn ($q) => $q->scopes(['beforeSeq' => [$beforeSeq]]))
                 ->orderByDesc('seq')
                 ->limit($limit + 1)
                 ->get();
@@ -172,8 +173,9 @@ final readonly class MessageService
         // peer / me 以最新数据渲染，避免定位时的旧快照与消息页错位。
         // 对端按已确认的 user_id 精确取行（鉴权目标与渲染目标同一人）；Eloquent except()
         // 按模型主键重建字典（本模型 primaryKey 为 null），不可用于区分双方
+        /** @var Collection<string, ConversationMember> $members */
         $members = ConversationMember::query()
-            ->ofConversation($membership->member->conversation_id)
+            ->scopes(['ofConversation' => [$membership->member->conversation_id]])
             ->join('conversations', 'conversations.id', '=', 'conversation_members.conversation_id')
             ->addSelect('conversation_members.*', 'conversations.last_seq')
             ->get()
@@ -236,16 +238,20 @@ final readonly class MessageService
 
             // 单调由条件更新原子保证：水位不前进时零写入
             ConversationMember::query()
-                ->ofConversation($membership->member->conversation_id)
-                ->ofUser($userId)
+                ->scopes([
+                    'ofConversation' => [$membership->member->conversation_id],
+                    'ofUser' => [$userId],
+                ])
                 ->where('last_read_seq', '<', $lastReadSeq)
                 ->update(['last_read_seq' => $lastReadSeq]);
         });
 
         // 返回实际状态：回退请求与并发推进后的真实水位
         $actual = (int) ConversationMember::query()
-            ->ofConversation($membership->member->conversation_id)
-            ->ofUser($userId)
+            ->scopes([
+                'ofConversation' => [$membership->member->conversation_id],
+                'ofUser' => [$userId],
+            ])
             ->value('last_read_seq');
 
         return ['last_read_seq' => (string) $actual];
@@ -258,7 +264,7 @@ final readonly class MessageService
      *
      * @return array{revealed: bool, revealed_at: ?string} 实际状态
      * @throws BusinessException 非成员 / 已拉黑 / 对端不活跃 404 / 发言资格 403
-     * @noinspection PhpUnhandledExceptionInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
+     * @throws Throwable 事务回滚后向全局异常处理器传播底层异常
      */
     public function reveal(string $userId, string $conversationId): array
     {
@@ -266,7 +272,6 @@ final readonly class MessageService
         $membership = $this->conversations->locateMembership($userId, $conversationId);
         $peerId = $membership->peer->user_id;
 
-        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         DB::transaction(function () use ($userId, $membership, $peerId): void {
             $this->safety->lockUserPair($userId, $peerId);
             if ($this->safety->isMutuallyBlocked($userId, $peerId)
@@ -292,8 +297,10 @@ final readonly class MessageService
                 self::REVEAL_PREVIEW,
             );
             ConversationMember::query()
-                ->ofConversation($membership->member->conversation_id)
-                ->ofUser($userId)
+                ->scopes([
+                    'ofConversation' => [$membership->member->conversation_id],
+                    'ofUser' => [$userId],
+                ])
                 ->update(['identity_revealed' => true, 'revealed_at' => CarbonImmutable::now()]);
 
             $this->dispatchRealtime(ChatRealtimeService::EVENT_PEER_REVEALED, $membership->member->conversation_id, $userId);
@@ -301,8 +308,10 @@ final readonly class MessageService
 
         // 返回实际状态（重复亮相也返回当前亮相状态与时间）
         $member = ConversationMember::query()
-            ->ofConversation($membership->member->conversation_id)
-            ->ofUser($userId)
+            ->scopes([
+                'ofConversation' => [$membership->member->conversation_id],
+                'ofUser' => [$userId],
+            ])
             ->first()
             ?? throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
 
@@ -316,8 +325,10 @@ final readonly class MessageService
     private function memberWithLastSeq(string $conversationId, string $userId): ConversationMember
     {
         return ConversationMember::query()
-            ->ofConversation($conversationId)
-            ->ofUser($userId)
+            ->scopes([
+                'ofConversation' => [$conversationId],
+                'ofUser' => [$userId],
+            ])
             ->join('conversations', 'conversations.id', '=', 'conversation_members.conversation_id')
             ->addSelect('conversation_members.*', 'conversations.last_seq')
             ->first()
@@ -380,7 +391,7 @@ final readonly class MessageService
                     return;
                 }
                 // consumer_fast 进程池关闭时不投递：无人消费的队列只会积压（与 config/process.php 同一开关）
-                if (!filter_var(env('QUEUE_FAST_ENABLED', false), FILTER_VALIDATE_BOOL)) {
+                if (!config('process.consumer_fast.enable')) {
                     return;
                 }
                 $job = ['event' => $event, 'conversation_id' => $conversationId];

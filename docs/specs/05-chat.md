@@ -41,7 +41,7 @@
 | `id` | 应用层 UUIDv7 |
 | `source_type` | `CAN` / `COMMENT` / `FLASH_MATCH` / `PROFILE`（CHECK）；前两者本期实现，指向 Can 的**跨模块逻辑标识（零外键）** |
 | `source_id` | 来源载体 ID（罐头或评论自身 ID，评论绝不落父罐 ID） |
-| `pair_key` | 唯一（`uk_conversations_pair_key`）：`{source_type}:{source_id}:{较小 user_id}|{较大 user_id}`——来源类型 + 来源 ID + 排序后的真实双方；不同来源独立，同来源同对用户幂等复用 |
+| `pair_key` | 唯一（`uk_conversations_pair_key`）：`{source_type}:{source_id}:{较小 user_id}\|{较大 user_id}`——来源类型 + 来源 ID + 排序后的真实双方；不同来源独立，同来源同对用户幂等复用 |
 | `last_seq` | BIGINT，从 0 开始，非负 CHECK；随消息写入单调推进（用户对锁内的联查读 + 会话 UPDATE 取写锁） |
 | `last_msg_preview` | 末条可见内容的必要截断预览（TEXT 截 120 字符；SYSTEM_REVEAL 用固定文案「亮出了真身」） |
 | `last_msg_at` | timestamptz；创建时刻即最近活动，随消息写入同事务推进 |

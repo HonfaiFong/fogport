@@ -66,7 +66,7 @@ final readonly class LikeService
         /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         DB::transaction(function () use ($userId, $canId): void {
             $can = $this->lockAccessibleCan($canId, $userId);
-            $deleted = CanLike::query()->ofCan($can->id)->where('user_id', $userId)->delete();
+            $deleted = CanLike::query()->scopes(['ofCan' => [$can->id]])->where('user_id', $userId)->delete();
             if ($deleted === 0) {
                 return;
             }

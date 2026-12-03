@@ -40,6 +40,7 @@ jobs:
 
       - name: Set up PHP and Composer
         uses: shivammathur/setup-php@v2
+        # noinspection UndefinedParamsPresent
         with:
           php-version: '8.3'
           extensions: pdo_pgsql, pgsql, redis, event, pcntl, sockets, bcmath
@@ -54,6 +55,7 @@ jobs:
 
       - name: Cache Composer downloads
         uses: actions/cache@v5
+        # noinspection UndefinedParamsPresent
         with:
           path: ${{ steps.composer-cache.outputs.dir }}
           key: ${{ runner.os }}-php-8.3-composer-${{ hashFiles('composer.lock') }}

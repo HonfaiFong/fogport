@@ -30,11 +30,11 @@ final readonly class ConversationTargetResolver implements TargetResolverInterfa
         if (!Conversation::query()->whereKey($conversationId)->exists()) {
             return null;
         }
-        if (!ConversationMember::query()->ofConversation($conversationId)->ofUser($actorUserId)->exists()) {
+        if (!ConversationMember::query()->scopes(['ofConversation' => [$conversationId], 'ofUser' => [$actorUserId]])->exists()) {
             return null;
         }
         $peer = ConversationMember::query()
-            ->ofConversation($conversationId)
+            ->scopes(['ofConversation' => [$conversationId]])
             ->where('user_id', '!=', $actorUserId)
             ->first();
 

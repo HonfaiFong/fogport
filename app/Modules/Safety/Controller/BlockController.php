@@ -8,6 +8,7 @@ use JsonException;
 use app\support\Http\Validator;
 use support\Request;
 use support\Response;
+use Throwable;
 
 /**
  * 穿透马甲拉黑：全部需要登录态，block 场景按用户限流。
@@ -59,6 +60,8 @@ final class BlockController
 
     /**
      * DELETE /v1/blocks/{blockId}
+     *
+     * @throws Throwable
      */
     public function destroy(Request $request, string $blockId): Response
     {

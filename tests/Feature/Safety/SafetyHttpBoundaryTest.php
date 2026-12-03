@@ -8,9 +8,11 @@ use app\exception\ErrorCode;
 use app\Modules\Safety\Service\TargetRegistry;
 use app\support\UuidV7;
 use Illuminate\Support\Facades\DB;
+use support\Container;
 use tests\Support\HttpKernel;
 use tests\Support\HttpResponse;
 use tests\Support\StubTargetResolver;
+use Throwable;
 
 /**
  * Safety 真实路由边界（HttpKernel 进程内分发）：严格 JSON、字段白名单、
@@ -28,7 +30,7 @@ final class SafetyHttpBoundaryTest extends SafetyTestCase
         parent::setUp();
         HttpKernel::boot();
         // 生产装配的 TargetRegistry 是进程内单例：注册桩供真实控制器使用，并保留引用供登记目标
-        $registry = \support\Container::get(TargetRegistry::class);
+        $registry = Container::get(TargetRegistry::class);
         $registry->registerResolver('CAN', $this->httpCanResolver = new StubTargetResolver('CAN'));
         $registry->registerResolver('COMMENT', new StubTargetResolver('COMMENT'));
         $registry->registerResolver('CONVERSATION', new StubTargetResolver('CONVERSATION'));

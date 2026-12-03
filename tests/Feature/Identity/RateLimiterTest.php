@@ -161,7 +161,10 @@ final class RateLimiterTest extends IdentityTestCase
         }
     }
 
-    /** @throws JsonException */
+    /**
+     * @throws JsonException
+     * @throws RandomException
+     */
     public function testConcurrentConnectionsRaceForTheLastSlotAtomically(): void
     {
         $scene = 'test-' . bin2hex(random_bytes(4));
@@ -220,9 +223,9 @@ final class RateLimiterTest extends IdentityTestCase
             {
             }
 
-            public function eval($script, $numberOfKeys, ...$arguments): mixed
+            public function eval(mixed ...$arguments): mixed
             {
-                return is_callable($this->scriptResult) ? ($this->scriptResult)() : $this->scriptResult;
+                return is_callable($this->scriptResult) ? ($this->scriptResult)(...$arguments) : $this->scriptResult;
             }
         };
     }

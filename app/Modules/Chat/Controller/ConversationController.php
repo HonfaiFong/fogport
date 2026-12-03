@@ -8,6 +8,7 @@ use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\support\ApiResponse;
 use app\support\Http\Validator;
+use JsonException;
 use support\Request;
 use support\Response;
 
@@ -31,6 +32,8 @@ final class ConversationController
 
     /**
      * POST /v1/conversations/from-content：新建 201，同来源同身份复用 200。
+     *
+     * @throws JsonException
      */
     public function store(Request $request): Response
     {
@@ -61,6 +64,8 @@ final class ConversationController
 
     /**
      * GET /v1/conversations?limit=&cursor=（按最近活动时间 keyset，新→旧）
+     *
+     * @throws JsonException
      */
     public function index(Request $request): Response
     {
