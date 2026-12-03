@@ -44,7 +44,6 @@ final class ChatApiTest extends ChatTestCase
         $conversation = DB::table('conversations')->where('id', $view['id'])->first();
         $this->assertSame('CAN', $conversation->source_type);
         $this->assertSame(0, (int) $conversation->last_seq);
-        $this->assertSame('ACTIVE', $conversation->status);
         $members = DB::table('conversation_members')->where('conversation_id', $view['id'])->orderBy('user_id')->get();
         $this->assertCount(2, $members);
         $initiatorRow = $members->firstWhere('user_id', $initiator['id']);

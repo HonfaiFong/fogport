@@ -113,7 +113,6 @@ final readonly class ConversationService
                 'last_msg_preview' => null,
                 // 创建时刻即最近活动：末条时间随消息写入同事务推进
                 'last_msg_at' => $now,
-                'status' => Conversation::STATUS_ACTIVE,
                 'created_at' => $now,
             ]);
             foreach (

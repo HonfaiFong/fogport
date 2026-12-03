@@ -235,7 +235,8 @@ final class ChatConcurrencyTest extends ChatTestCase
             $this->assertTrue($result['ok'], json_encode($result));
         }
         $this->assertSame(1, DB::table('messages')->count(), '发送先提交：消息保留');
-        $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
+        // 真实行为断言：拉黑提交后会话对双方不可达（授权直查 PG 真值，无状态镜像）
+        $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages", 404);
         $this->assertSame(1, DB::table('user_blocks')->count());
     }
 
@@ -258,7 +259,7 @@ final class ChatConcurrencyTest extends ChatTestCase
         $this->assertCount(1, $blocked, json_encode($results));
         $this->assertSame(ErrorCode::CONVERSATION_NOT_FOUND, reset($blocked)['code'], '拉黑先提交：发送 404');
         $this->assertSame(0, DB::table('messages')->count(), '发送零写入');
-        $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
+        $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages", 404);
     }
 
     public function testUnblockRestoreWinsAgainstConcurrentEvents(): void
@@ -276,7 +277,8 @@ final class ChatConcurrencyTest extends ChatTestCase
         foreach ($results as $result) {
             $this->assertArrayNotHasKey('error', $result, json_encode($result));
         }
-        $this->assertSame('ACTIVE', (string) DB::table('conversations')->where('id', $conversationId)->value('status'), '两个方向都解除后恢复');
+        // 真实行为断言：两个方向都解除后会话恢复可达
+        $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages");
         $this->assertSame(0, DB::table('user_blocks')->count());
     }
 

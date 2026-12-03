@@ -4,21 +4,18 @@ declare(strict_types=1);
 
 namespace tests\Feature\Chat;
 
-use app\Modules\Chat\Listener\SyncConversationStatusOnBlockRelation;
 use app\Modules\Safety\Service\BlockService;
 use app\Modules\Safety\Service\ReportService;
 use app\Modules\Safety\Service\TargetRegistry;
 use Illuminate\Support\Facades\DB;
-use PDO;
 use support\Container;
 
 /**
- * 拉黑与会话生命周期（真实 HTTP + 事件联动）：任一方向拉黑阻断会话并对双方隐藏、
- * 最后一个方向解除恢复原会话、拉黑后历史仍可举报（CONVERSATION 载体走生产注册表，
- * 只落库待人工复核）、blocked / unblocked 事件进入同一状态同步处理器——每次状态写
- * 都在用户对咨询锁的临界区内（独立连接在 UPDATE 边界拿不到锁），事件乱序 / 陈旧重放
- * 最终一致。HttpKernel 引导已注册生产 config/event.php 监听器，联动断言直接看落库状态；
- * 真实多进程共锁竞争见 ChatConcurrencyTest。
+ * 拉黑与会话生命周期（真实 HTTP）：任一方向拉黑阻断会话并对双方隐藏、
+ * 最后一个方向解除恢复原会话、拉黑后历史仍可举报（CONVERSATION 载体走生产
+ * 注册表，只落库待人工复核）。授权一律直查 Safety PG 真值（无本地状态镜像），
+ * 因此「拉黑即隐藏、解除即恢复」就是当前关系的直接反映；真实多进程共锁竞争
+ * 与提交顺序交错见 ChatConcurrencyTest。
  */
 final class ChatBlockTest extends ChatTestCase
 {
@@ -28,9 +25,8 @@ final class ChatBlockTest extends ChatTestCase
         $conversationId = $fixture['conversation']['id'];
         $this->sendViaHttp($fixture['author'], $conversationId, ['body' => ['text' => '拉黑前的消息']]);
 
-        // 拉黑（作者拉黑发起方）：会话对双方隐藏，成员端点统一 404，状态置为 CLOSED_BY_BLOCK
+        // 拉黑（作者拉黑发起方）：会话对双方隐藏，成员端点统一 404
         $block = $this->blocks->blockUsersInternal($fixture['author']['id'], $fixture['initiator']['id'], 'CAN', '一条罐头');
-        $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
         foreach ([$fixture['author'], $fixture['initiator']] as $member) {
             $items = $this->getJson($member, '/v1/conversations')['items'];
             $this->assertSame([], array_values(array_filter($items, static fn (array $item): bool => $item['id'] === $conversationId)));
@@ -40,9 +36,8 @@ final class ChatBlockTest extends ChatTestCase
             $this->postEmptyObject($member, "/v1/conversations/$conversationId/reveal", 404);
         }
 
-        // 解除拉黑：原会话恢复 ACTIVE，双方重新可见且历史完整
+        // 解除拉黑：双方重新可见且历史完整
         $this->blocks->unblock($fixture['author']['id'], $block['id']);
-        $this->assertSame('ACTIVE', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
         $messages = $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages");
         $this->assertSame('拉黑前的消息', $messages['items'][0]['body']['text']);
         $this->assertCount(1, $this->getJson($fixture['author'], '/v1/conversations')['items']);
@@ -56,99 +51,16 @@ final class ChatBlockTest extends ChatTestCase
         // 双向各自拉黑
         $blockByInitiator = $this->blocks->blockUsersInternal($fixture['initiator']['id'], $fixture['author']['id'], 'CAN', '一条罐头');
         $blockByAuthor = $this->blocks->blockUsersInternal($fixture['author']['id'], $fixture['initiator']['id'], 'CAN', '一条罐头');
-        $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
+        $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages", 404);
 
         // 只解除一边：会话仍被另一方向的拉黑阻断、保持隐藏
         $this->blocks->unblock($fixture['initiator']['id'], $blockByInitiator['id']);
-        $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
         $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages", 404);
+        $this->sendViaHttp($fixture['initiator'], $conversationId, [], 404);
 
         // 最后一个方向解除：恢复原会话
         $this->blocks->unblock($fixture['author']['id'], $blockByAuthor['id']);
-        $this->assertSame('ACTIVE', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
         $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages");
-    }
-
-    public function testStaleEventsReplayConvergeToCurrentRelationStatus(): void
-    {
-        // 正反陈旧事件重放取实际双方（无关用户对的会话不变已由锁审计用例覆盖）
-        $fixture = $this->makeConversation();
-        $conversationId = $fixture['conversation']['id'];
-        [$blocker, $blocked] = [$fixture['author']['id'], $fixture['initiator']['id']];
-        $block = $this->blocks->blockUsersInternal($blocker, $blocked, 'CAN', '一条罐头');
-        $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
-
-        // 重放陈旧的 unblocked 事件（解除并未发生）：据当前关系（仍拉黑）保持封闭、零写入
-        (new SyncConversationStatusOnBlockRelation())->handle([
-            'blocker_user_id' => $blocker,
-            'blocked_user_id' => $blocked,
-        ]);
-        $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
-
-        // 解除后重放陈旧的 blocked 事件：据当前关系（无拉黑）不重新封闭；活跃会话零写入
-        $this->blocks->unblock($blocker, $block['id']);
-        (new SyncConversationStatusOnBlockRelation())->handle([
-            'blocker_user_id' => $blocker,
-            'blocked_user_id' => $blocked,
-        ]);
-        (new SyncConversationStatusOnBlockRelation())->handle([
-            'blocker_user_id' => $blocker,
-            'blocked_user_id' => $blocked,
-        ]);
-        $this->assertSame('ACTIVE', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
-    }
-
-    /**
-     * 事件交错回归（锁审计法，与 /tmp 复现同源）：处理器每次写 conversations.status 的
-     * UPDATE 边界，用独立 PG 连接尝试拿同一把用户对咨询锁——两次都必须拿不到，
-     * 证明「读真值 → 条件写」整体在用户对锁的临界区内。旧监听器无锁：到达状态 UPDATE 时
-     * 锁必然可获，根因直接暴露（主线程 /tmp 复现用例已在旧代码上失败）。
-     * 同时断言目标用户对状态正确收敛，而无关用户对的会话不受影响（库内双方成员约束）。
-     */
-    public function testEveryStatusWriteHoldsTheUserPairLock(): void
-    {
-        $fixture = $this->makeConversation();
-        [$blocker, $blocked] = [$fixture['author']['id'], $fixture['initiator']['id']];
-        $conversationId = $fixture['conversation']['id'];
-        $other = $this->makeCanUser();
-        $otherConversation = $this->createConversationViaHttp($other, 'CAN', $fixture['can']['id']);
-
-        // 独立 PG 连接尝试拿同一把用户对锁（pg_try_advisory_xact_lock，同 hashtextextended 键）
-        $dbConfig = DB::connection()->getConfig();
-        $separate = new PDO(
-            "pgsql:host={$dbConfig['host']};port={$dbConfig['port']};dbname={$dbConfig['database']}",
-            $dbConfig['username'],
-            $dbConfig['password'],
-        );
-        $tryLock = $separate->prepare('select pg_try_advisory_xact_lock(hashtextextended(?, 0))');
-        $pair = [strtolower($blocker), strtolower($blocked)];
-        sort($pair, SORT_STRING);
-        $key = 'user-pair:' . implode('|', $pair);
-        $lockAvailability = [];
-
-        DB::connection()->beforeExecuting(function (string $sql) use ($key, $tryLock, &$lockAvailability): void {
-            if (str_starts_with($sql, 'update "conversations" set "status"')) {
-                $tryLock->execute([$key]);
-                $lockAvailability[] = (bool) $tryLock->fetchColumn();
-                $tryLock->closeCursor();
-            }
-        });
-
-        try {
-            $block = $this->blocks->blockUsersInternal($blocker, $blocked, 'CAN', '一条罐头');
-            $this->assertSame('CLOSED_BY_BLOCK', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
-            $this->assertSame('ACTIVE', (string) DB::table('conversations')->where('id', $otherConversation['id'])->value('status'), '无关用户对的会话不受影响');
-
-            $this->blocks->unblock($blocker, $block['id']);
-            $this->assertSame('ACTIVE', (string) DB::table('conversations')->where('id', $conversationId)->value('status'));
-            $this->assertSame('ACTIVE', (string) DB::table('conversations')->where('id', $otherConversation['id'])->value('status'));
-        } finally {
-            // 释放带审计钩子的测试连接（armed 语义不需要，本用例持续采样两次状态写）
-            DB::purge();
-        }
-
-        // 封闭与恢复两次状态写在 UPDATE 边界都必须持有用户对锁（独立连接拿不到）
-        $this->assertSame([false, false], $lockAvailability, '两次状态写都必须在用户对咨询锁的临界区内');
     }
 
     public function testConversationReportResolvesPeerEvenAfterBlockAndStaysPending(): void
@@ -216,7 +128,7 @@ final class ChatBlockTest extends ChatTestCase
     {
         // 用户对锁协议不改变旧语义：重复拉黑 409、自拉黑 400、注销清理双向
         [$alice, $bob] = [$this->makeCanUser()['id'], $this->makeCanUser()['id']];
-        $service = new BlockService(new TargetRegistry());
+        $service = new BlockService(new TargetRegistry([]));
         $service->blockUsersInternal($alice, $bob, 'CAN', '一条罐头');
         $this->assertBusinessError(
             fn () => $service->blockUsersInternal($alice, $bob, 'CAN', '一条罐头'),

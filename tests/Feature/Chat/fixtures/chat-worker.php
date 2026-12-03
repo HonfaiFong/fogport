@@ -16,7 +16,6 @@ declare(strict_types=1);
 require dirname(__DIR__, 4) . '/vendor/autoload.php';
 
 use app\exception\BusinessException;
-use app\Modules\Chat\Listener\SyncConversationStatusOnBlockRelation;
 use app\Modules\Safety\Service\BlockService;
 use app\Modules\Safety\Service\TargetRegistry;
 use app\Modules\Can\Facade\CanChatFacade;
@@ -30,23 +29,14 @@ use app\Modules\Safety\Service\DeviceFingerprintService;
 use app\Modules\Safety\Service\SensitiveWordFilter;
 use tests\Support\HttpKernel;
 use tests\Support\IdentityTestApp;
-use Webman\Event\Event;
 
 IdentityTestApp::boot();
-// 与 HttpKernel 同构的配置装载：日志写文件（stdout 保持纯 JSON）、容器可解析、
-// 拉黑联动监听器经 support\Container 现场解析 Facade
+// 与 HttpKernel 同构的配置装载：日志写文件（stdout 保持纯 JSON）、容器可解析
 Webman\Config::clear();
 Webman\Config::load(dirname(__DIR__, 4) . '/config', ['route']);
 $services = IdentityTestApp::services();
-// 工作进程不走 HttpKernel：手动挂上拉黑联动的生产监听器（两事件同一处理器），
-// 保证会话状态同步在并发 / 交错下同样发生
-$syncStatus = static function (array $event): void {
-    (new SyncConversationStatusOnBlockRelation())->handle($event);
-};
-Event::on('safety.user_blocked', $syncStatus);
-Event::on('safety.user_unblocked', $syncStatus);
 $safety = new SafetyFacade(
-    new BlockService(new TargetRegistry()),
+    new BlockService(new TargetRegistry([])),
     SensitiveWordFilter::fromConfig(['赌博']),
     new DeviceFingerprintService(HttpKernel::FINGERPRINT_SECRET),
 );
@@ -54,7 +44,7 @@ $canChat = new CanChatFacade(new CanService($services['facade'], $safety, new Ca
 $conversations = new ConversationService($services['facade'], $safety, $canChat);
 $messages = new MessageService($services['facade'], $safety, $conversations);
 $comments = new CommentService($services['facade'], $safety, new CanService($services['facade'], $safety, new CanPool($services['facade'], $safety, 200, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET), new CanPool($services['facade'], $safety, 200, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET);
-$blocks = new BlockService(new TargetRegistry());
+$blocks = new BlockService(new TargetRegistry([]));
 
 $input = json_decode((string) getenv('CHAT_WORKER_INPUT'), true, 512, JSON_THROW_ON_ERROR);
 $startAt = (float) getenv('CHAT_WORKER_START_AT');

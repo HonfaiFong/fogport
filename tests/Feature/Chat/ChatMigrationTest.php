@@ -30,10 +30,12 @@ final class ChatMigrationTest extends ChatTestCase
     {
         $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
 
-        // conversations：pair_key 唯一、last_seq 从 0 开始、状态 CHECK、来源是跨模块逻辑标识（零外键）
+        // conversations：pair_key 唯一、last_seq 从 0 开始、来源是跨模块逻辑标识（零外键）；
+        // status 镜像列已随 20261207010000 删除（授权直查 Safety 真值，无本地派生状态）
         $this->assertSame(1, self::indexCount('uk_conversations_pair_key'));
         $this->assertSame(1, self::checkConstraintCount('conversations', 'ck_conversations_source_type'));
-        $this->assertSame(1, self::checkConstraintCount('conversations', 'ck_conversations_status'));
+        $this->assertSame(0, self::checkConstraintCount('conversations', 'ck_conversations_status'));
+        $this->assertSame('MISSING', self::conversationColumnNullable('status'), 'status 列应已删除');
         $this->assertSame(1, self::checkConstraintCount('conversations', 'ck_conversations_last_seq_non_negative'));
         $this->assertSame('NO', self::conversationColumnNullable('last_seq'));
         $this->assertSame('0', (string) self::lastSeqDefault());
@@ -85,10 +87,9 @@ final class ChatMigrationTest extends ChatTestCase
             ]), "合法来源 $sourceType 必须可写入");
         }
 
-        // 非法来源 / 非法状态 / 负 last_seq / 重复 pair_key 都被约束拒绝
+        // 非法来源 / 负 last_seq / 重复 pair_key 都被约束拒绝（status 列已不存在，写入即报未知列）
         foreach ([
             'bad source_type' => ['source_type' => 'USER'],
-            'bad status' => ['status' => 'CLOSED'],
             'negative last_seq' => ['last_seq' => -1],
             'duplicate pair_key' => ['pair_key' => $firstPairKey],
         ] as $label => $overrides) {
@@ -176,6 +177,22 @@ final class ChatMigrationTest extends ChatTestCase
         $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
     }
 
+    /** 回退顺序契约：旧版本回退前先 rollback 恢复 status 列，再回到头部重新删除 */
+    public function testStatusColumnDropRestoresOnRollbackAndDropsAgainOnReplay(): void
+    {
+        // 回退到建表迁移：down() 以 DEFAULT 'ACTIVE' 补回列与 CHECK（不回填 CLOSED_BY_BLOCK，
+        // 旧代码授权同样直查真值，回退期间无行为差异）
+        self::rollbackTo(20261206010000);
+        $this->assertSame('NO', self::conversationColumnNullable('status'));
+        $this->assertSame(1, self::checkConstraintCount('conversations', 'ck_conversations_status'));
+        $this->assertSame("'ACTIVE'::character varying", (string) self::columnDefault('conversations', 'status'));
+
+        // 重新推进到头部：列再次删除
+        self::migrate();
+        $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
+        $this->assertSame('MISSING', self::conversationColumnNullable('status'));
+    }
+
     private static function conversationColumnNullable(string $column): string
     {
         $row = DB::table('information_schema.columns')
@@ -187,8 +204,13 @@ final class ChatMigrationTest extends ChatTestCase
 
     private static function lastSeqDefault(): ?string
     {
+        return self::columnDefault('conversations', 'last_seq');
+    }
+
+    private static function columnDefault(string $table, string $column): ?string
+    {
         $row = DB::table('information_schema.columns')
-            ->where('table_schema', 'public')->where('table_name', 'conversations')->where('column_name', 'last_seq')
+            ->where('table_schema', 'public')->where('table_name', $table)->where('column_name', $column)
             ->first();
 
         return $row?->column_default;

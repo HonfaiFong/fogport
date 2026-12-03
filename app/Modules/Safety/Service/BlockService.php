@@ -18,7 +18,6 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Ramsey\Uuid\Uuid;
 use Throwable;
-use Webman\Event\Event;
 
 /**
  * 穿透马甲拉黑：写入、列表、解除、注销清理与双向判定。
@@ -26,9 +25,10 @@ use Webman\Event\Event;
  * 并发约定：同一真实用户对的拉黑写入与解除拉黑，和 Chat 的建聊 / 发送 / 亮相 / 已读
  * 共用一把 PG 事务咨询锁（lockUserPair，键为排序后的用户对，与载体 pair_key 域区分），
  * 在 DB::transaction() 事务体开头获取，事务提交或回滚时自动释放；重复拉黑靠复合主键
- * 唯一约束兜底 409。事件一律 DB::afterCommit()；事务内禁止任何 Redis I/O。
+ * 唯一约束兜底 409。事务内禁止任何 Redis I/O。
  * 判定直查 PostgreSQL（PostgreSQL 的 UUID 比较不区分大小写，入参一律先小写归一化，
  * 保证大写形式访问与全小写等价）：无缓存层，读写同源，不存在缓存一致性问题。
+ * 授权（建聊 / 发送等）一律在锁内查本表真值，不依赖任何派生镜像状态。
  * 本服务无状态（不持连接），容器装配 singleton。
  */
 final readonly class BlockService
@@ -38,7 +38,7 @@ final readonly class BlockService
     }
 
     /**
-     * 穿透马甲拉黑：解析目标 → 禁自拉黑 → 幂等写入 → 提交后广播事件。
+     * 穿透马甲拉黑：解析目标 → 禁自拉黑 → 幂等写入。
      *
      * @return array BlockPresenter 白名单视图
      * @throws BusinessException 载体无效 400 / 目标不存在 404 / 自拉黑 30003 / 重复拉黑 30002
@@ -68,9 +68,9 @@ final readonly class BlockService
             $block = DB::transaction(function () use ($blockerUserId, $blockedUserId, $sourceType, $displayLabel): UserBlock {
                 // 与 Chat 建聊 / 发送共用同一把用户对咨询锁，串行拉黑与会话写路径（提交或回滚自动释放）
                 self::lockUserPair($blockerUserId, $blockedUserId);
-                $id = UuidV7::generate();
-                $block = UserBlock::query()->create([
-                    'id' => $id,
+
+                return UserBlock::query()->create([
+                    'id' => UuidV7::generate(),
                     'blocker_user_id' => $blockerUserId,
                     'blocked_user_id' => $blockedUserId,
                     'source_context' => [
@@ -79,16 +79,6 @@ final readonly class BlockService
                     ],
                     'created_at' => CarbonImmutable::now(),
                 ]);
-
-                DB::afterCommit(function () use ($blockerUserId, $blockedUserId, $id): void {
-                    Event::emit('safety.user_blocked', [
-                        'blocker_user_id' => $blockerUserId,
-                        'blocked_user_id' => $blockedUserId,
-                        'block_id' => $id,
-                    ]);
-                });
-
-                return $block;
             });
         } catch (UniqueConstraintViolationException) {
             throw new BusinessException(ErrorCode::ALREADY_BLOCKED, '', 409);
@@ -142,7 +132,7 @@ final readonly class BlockService
 
     /**
      * 解除拉黑：先非锁定读取定位用户对（取得锁键），拿用户对锁后用单条带本人条件与 ID 的
-     * Eloquent DELETE 删除（影响行数为 0 即已被并发解除，按原口径 404）；提交后广播事件。
+     * Eloquent DELETE 删除（影响行数为 0 即已被并发解除，按原口径 404）。
      *
      * @throws BusinessException 非法 UUID / 不存在 / 非本人 404
      * @throws Throwable 事务回滚后向全局异常处理器传播底层异常
@@ -162,14 +152,6 @@ final readonly class BlockService
             if (UserBlock::query()->scopes(['blockedBy' => [$actorUserId]])->whereKey($blockId)->delete() === 0) {
                 throw new BusinessException(ErrorCode::NOT_FOUND, '拉黑记录不存在', 404);
             }
-
-            DB::afterCommit(function () use ($actorUserId, $blockedUserId, $blockId): void {
-                Event::emit('safety.user_unblocked', [
-                    'blocker_user_id' => $actorUserId,
-                    'blocked_user_id' => $blockedUserId,
-                    'block_id' => $blockId,
-                ]);
-            });
         });
     }
 
