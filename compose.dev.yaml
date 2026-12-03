@@ -1,0 +1,28 @@
+# 本地开发叠加（显式 -f 合并：docker compose -f compose.yaml -f compose.dev.yaml）。
+#
+# - 应用目录 bind mount 支持热改代码；宿主 vendor 被 named volume vendor:/app/vendor 遮蔽，
+#   首次 up 时由镜像内的 vendor 拷贝填充——全新 checkout 无需宿主 composer install 即可启动。
+#   依赖变更后在容器内执行 composer install，或 docker compose down -v 后重建该卷；
+# - HTTP / WS / PG / Redis 调试端口全部绑定 127.0.0.1，只暴露给本机；
+# - 开发 .env 以 bind mount 进入容器，Worker 启动时按 Dotenv 读取（.env 优先于进程环境）。
+services:
+  app:
+    volumes:
+      - ./:/app
+      - vendor:/app/vendor
+      - composer-cache:/root/.composer/cache
+    ports:
+      - "127.0.0.1:${APP_HTTP_PORT:-8787}:8787"
+      - "127.0.0.1:${APP_WS_PORT:-8788}:8788"
+
+  postgres:
+    ports:
+      - "127.0.0.1:${DB_HOST_PORT:-15432}:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-16379}:6379"
+
+volumes:
+  vendor:
+  composer-cache:

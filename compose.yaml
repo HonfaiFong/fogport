@@ -1,21 +1,22 @@
 name: fogport
 
+# 基线（两种环境共用）：
+# - 应用代码与锁定依赖全部烘焙进镜像（见 docker/php/Dockerfile），服务不挂载宿主目录；
+# - PostgreSQL / Redis 不发布任何宿主端口；HTTP/WS 的发布只在 compose.dev.yaml（本机调试，
+#   绑定 127.0.0.1）或 compose.prod.yaml（反代回环）中出现；
+# - 凭据一律来自环境变量且不带开发默认值：${VAR:?} 在未设置时直接报错，
+#   开发环境用仓库根 .env（cp .env.example .env），生产环境用部署目录的 .env（不进 Git）。
+# Compose 不会自动加载 compose.dev.yaml / compose.prod.yaml（只有名为 compose.override.yaml
+# 的文件会被隐式合并），必须显式 -f 组合，命令见 README。
 services:
   app:
     build:
-      context: ./docker/php
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: docker/php/Dockerfile
     image: fogport-php:8.3
-    container_name: fogport-app
     working_dir: /app
-    volumes:
-      - ./:/app
-      - composer-cache:/root/.composer/cache
     environment:
       TZ: Asia/Shanghai
-    ports:
-      - "${APP_HTTP_PORT:-8787}:8787"
-      - "${APP_WS_PORT:-8788}:8788"
     depends_on:
       postgres:
         condition: service_healthy
@@ -30,19 +31,16 @@ services:
 
   postgres:
     image: postgres:16-alpine
-    container_name: fogport-postgres
     environment:
-      POSTGRES_DB: "${DB_DATABASE:-fogport}"
-      POSTGRES_USER: "${DB_USERNAME:-fogport}"
-      POSTGRES_PASSWORD: "${DB_PASSWORD:-fogport_dev_pwd}"
+      POSTGRES_DB: "${DB_DATABASE:?在 .env 设置 DB_DATABASE}"
+      POSTGRES_USER: "${DB_USERNAME:?在 .env 设置 DB_USERNAME}"
+      POSTGRES_PASSWORD: "${DB_PASSWORD:?在 .env 设置 DB_PASSWORD}"
       # UUIDv7 由应用层生成，数据库仅提供 uuid 类型与 JSONB
       TZ: Asia/Shanghai
-    ports:
-      - "${DB_HOST_PORT:-15432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-fogport} -d ${DB_DATABASE:-fogport}"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME} -d ${DB_DATABASE}"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -51,16 +49,13 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: fogport-redis
-    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-fogport_dev_pwd}"]
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?在 .env 设置 REDIS_PASSWORD}"]
     environment:
       TZ: Asia/Shanghai
-    ports:
-      - "${REDIS_HOST_PORT:-16379}:6379"
     volumes:
       - redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-fogport_dev_pwd}", "--no-auth-warning", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a '${REDIS_PASSWORD}' --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -68,12 +63,11 @@ services:
       - fogport
 
 # 说明：对象存储（RustFS，S3 兼容）由独立设备提供，不在本地 compose 中启动。
-# 应用通过 .env 中的 RUSTFS_* 变量连接远端地址，见 config/storage.php。
+# 应用通过环境变量中的 RUSTFS_* 连接远端地址，见 config/storage.php 与 .env.example。
 
 volumes:
   postgres-data:
   redis-data:
-  composer-cache:
 
 networks:
   fogport:

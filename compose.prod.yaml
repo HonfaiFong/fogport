@@ -1,0 +1,44 @@
+# 生产叠加（显式 -f 合并：docker compose -f compose.yaml -f compose.prod.yaml）。
+#
+# 与基线的差异：
+# - 应用不再 bind mount 任何宿主目录，代码与 vendor 全部来自镜像；
+# - HTTP / WS 仅绑定 127.0.0.1，由部署机上的反向代理（nginx 等）对公网提供服务；
+# - PostgreSQL / Redis 保持不发布端口（基线如此），仅限 compose 网络内访问；
+# - 增加 migrate 一次性服务：app 依赖其成功退出，保证 Worker 接收流量前迁移已完成，
+#   且整个部署只有一个迁移执行者，多个 Worker 不会争相迁移（Phinx 幂等，重复执行安全）；
+# - 容器环境统一来自部署目录的 .env（cp .env.example .env 后填生产值；该文件不进 Git、
+#   不进镜像），compose 插值与 env_file 用同一份文件，避免两处配置漂移；
+# - APP_ENV=production 时启动守卫（app\bootstrap\ProductionGuard）会拒绝空密钥、开发占位值、
+#   开启的 APP_DEBUG 与 Monitor 进程，见 docs/specs/01-identity.md 7.2。
+#
+# 首次部署 / 种子 / 故障恢复（在 up 之前或之后按需执行）：
+#   docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman seas:seed
+#   docker compose -f compose.yaml -f compose.prod.yaml run --rm --no-deps app php webman can:rebuild-pool
+services:
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+    image: fogport-php:8.3
+    working_dir: /app
+    command: ["php", "webman", "migrate"]
+    env_file:
+      - path: .env
+        required: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - fogport
+
+  app:
+    env_file:
+      - path: .env
+        required: true
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${APP_HTTP_PORT:-8787}:8787"
+      - "127.0.0.1:${APP_WS_PORT:-8788}:8788"
