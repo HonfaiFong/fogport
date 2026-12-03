@@ -29,16 +29,25 @@ docker compose -f compose.yaml -f compose.dev.yaml exec app php webman seas:seed
 ```bash
 # 部署目录放生产 .env（不进 Git、不进镜像）。up 时 migrate 一次性服务先完成迁移，
 # app 等 migrate 成功退出后才启动——迁移永远先于 Worker 接收流量，且只有一个执行者。
+# 生产叠加显式固定 APP_ENV=production（优先级高于 .env 里的开发值）：启动守卫在
+# 主进程 fork 之前校验，无效配置以非零退出；Monitor 自动关闭。
 docker compose -f compose.yaml -f compose.prod.yaml up -d --build
 
-# 首次部署导入正式板块（--file 指向按 seas 种子结构整理的核准运营配置）：
-docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman seas:seed --file=/path/to/seas.php
+# 首次部署导入正式板块：核准配置文件放在镜像构建上下文之外，只读挂载进一次性容器，
+# --file 传容器内路径（开发样例不带 --file；直接执行会导入 dev 种子）：
+docker compose -f compose.yaml -f compose.prod.yaml run --rm \
+  -v /secure/path/seas.php:/seas.php:ro \
+  migrate php webman seas:seed --file=/seas.php
 ```
 
-- `APP_ENV=production` 触发启动守卫：空/占位密钥、开启的 `APP_DEBUG` 一律拒绝启动，Monitor 自动关闭（见 `docs/specs/01-identity.md` 7.2）。
+- `APP_ENV=production` 触发启动守卫：空/占位密钥、开启的 `APP_DEBUG` 一律拒绝启动（`start.php` 在 fork 前预检、Worker bootstrap 与 CLI 复核三道同源校验），Monitor 自动关闭（见 `docs/specs/01-identity.md` 7.2）。
+- 关键环境（`APP_ENV` / 密钥 / DB / Redis / WS 与队列开关）由三个服务共用的同一组 Compose 插值提供（`compose.yaml` 的 `x-app-env` 与 prod 叠加同步维护）；`env_file` 只兜底三方登录、RustFS 等低风险可选变量。含特殊字符的 Redis 密码经容器环境变量在运行时展开，不进入 shell 字符串。
 - PostgreSQL / Redis 不发布宿主端口；HTTP/WS 只绑定 `127.0.0.1`，由部署机上的反向代理对公网服务（记得配 `IDENTITY_TRUSTED_PROXIES`）。
 - Compose **不会**自动加载 `compose.dev.yaml` / `compose.prod.yaml`（只有名为 `compose.override.yaml` 的文件会被隐式合并）——不要创建 override 文件，始终显式 `-f`。
 - 进程数按需调整：`HTTP_WORKER_COUNT`（默认 4）、`QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）。
+
+**回退顺序（涉及 `20261207010000_modify_conversations_drop_status` 等删列迁移时必须按序执行）**：
+先停新版本 Worker，用**包含该迁移文件**的镜像执行 `run --rm migrate php webman migrate:rollback -t 20261206010000` 恢复 `conversations.status` 列（`DEFAULT 'ACTIVE'` + CHECK，集成测试已验证恢复与重放），确认 `migrate:status` 已回到目标版本后，再启动旧版本应用。直接用旧镜像启动会因缺迁移文件无法回滚。
 
 ## 目录结构
 

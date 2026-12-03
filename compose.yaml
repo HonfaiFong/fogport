@@ -4,10 +4,57 @@ name: fogport
 # - 应用代码与锁定依赖全部烘焙进镜像（见 docker/php/Dockerfile），服务不挂载宿主目录；
 # - PostgreSQL / Redis 不发布任何宿主端口；HTTP/WS 的发布只在 compose.dev.yaml（本机调试，
 #   绑定 127.0.0.1）或 compose.prod.yaml（反代回环）中出现；
-# - 凭据一律来自环境变量且不带开发默认值：${VAR:?} 在未设置时直接报错，
-#   开发环境用仓库根 .env（cp .env.example .env），生产环境用部署目录的 .env（不进 Git）。
+# - 凭据一律来自 Compose 插值且不带开发默认值：${VAR:?} 在未设置时直接报错。
+#   三个服务共用同一组插值（x-app-env / postgres / redis 都从同一份部署 .env 或
+#   shell 环境取值），不存在「postgres 用插值、app 用 env_file 文件值」的分叉；
+#   app 另挂 env_file 兜底低风险可选变量（三方登录、RustFS），映射键以 environment 为准。
+# - 含特殊字符的密码不进入 compose/shell 字符串：Redis 密码经容器环境变量在运行时
+#   展开（--requirepass "$REDIS_PASSWORD"，健康检查同源），shell 不对展开值二次解析。
 # Compose 不会自动加载 compose.dev.yaml / compose.prod.yaml（只有名为 compose.override.yaml
 # 的文件会被隐式合并），必须显式 -f 组合，命令见 README。
+
+# 与 compose.prod.yaml 的 migrate 服务保持同步（跨文件不能共享 YAML 锚点）。
+x-app-env: &app-env
+  TZ: Asia/Shanghai
+  APP_ENV: ${APP_ENV:-local}
+  APP_DEBUG: ${APP_DEBUG:-false}
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-}
+  SCOPED_TOKEN_SECRET: ${SCOPED_TOKEN_SECRET:-}
+  IDENTITY_BAN_MARKER_SECRET: ${IDENTITY_BAN_MARKER_SECRET:-}
+  SAFETY_FINGERPRINT_SECRET: ${SAFETY_FINGERPRINT_SECRET:-}
+  IDENTITY_TRUSTED_PROXIES: ${IDENTITY_TRUSTED_PROXIES:-}
+  IDENTITY_WECHAT_ENABLED: ${IDENTITY_WECHAT_ENABLED:-false}
+  WECHAT_APP_ID: ${WECHAT_APP_ID:-}
+  WECHAT_APP_SECRET: ${WECHAT_APP_SECRET:-}
+  IDENTITY_QQ_ENABLED: ${IDENTITY_QQ_ENABLED:-false}
+  QQ_APP_ID: ${QQ_APP_ID:-}
+  WS_ENABLED: ${WS_ENABLED:-true}
+  WS_LISTEN: ${WS_LISTEN:-websocket://0.0.0.0:8788}
+  PUSH_API_LISTEN: ${PUSH_API_LISTEN:-http://127.0.0.1:3232}
+  PUSH_APP_KEY: ${PUSH_APP_KEY:-}
+  PUSH_APP_SECRET: ${PUSH_APP_SECRET:-}
+  QUEUE_FAST_ENABLED: ${QUEUE_FAST_ENABLED:-false}
+  QUEUE_SLOW_ENABLED: ${QUEUE_SLOW_ENABLED:-false}
+  HTTP_WORKER_COUNT: ${HTTP_WORKER_COUNT:-4}
+  QUEUE_FAST_CONSUMER_COUNT: ${QUEUE_FAST_CONSUMER_COUNT:-1}
+  QUEUE_SLOW_CONSUMER_COUNT: ${QUEUE_SLOW_CONSUMER_COUNT:-1}
+  DB_HOST: ${DB_HOST:?在 .env 设置 DB_HOST}
+  DB_PORT: ${DB_PORT:-5432}
+  DB_DATABASE: ${DB_DATABASE:?在 .env 设置 DB_DATABASE}
+  DB_USERNAME: ${DB_USERNAME:?在 .env 设置 DB_USERNAME}
+  DB_PASSWORD: ${DB_PASSWORD:?在 .env 设置 DB_PASSWORD}
+  REDIS_HOST: ${REDIS_HOST:?在 .env 设置 REDIS_HOST}
+  REDIS_PORT: ${REDIS_PORT:-6379}
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?在 .env 设置 REDIS_PASSWORD}
+  REDIS_DB: ${REDIS_DB:-0}
+  RUSTFS_ENDPOINT: ${RUSTFS_ENDPOINT:-}
+  RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-}
+  RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-}
+  RUSTFS_BUCKET: ${RUSTFS_BUCKET:-}
+  RUSTFS_REGION: ${RUSTFS_REGION:-us-east-1}
+  RUSTFS_USE_PATH_STYLE: ${RUSTFS_USE_PATH_STYLE:-true}
+  RUSTFS_PUBLIC_ENDPOINT: ${RUSTFS_PUBLIC_ENDPOINT:-}
+
 services:
   app:
     build:
@@ -15,8 +62,12 @@ services:
       dockerfile: docker/php/Dockerfile
     image: fogport-php:8.3
     working_dir: /app
-    environment:
-      TZ: Asia/Shanghai
+    environment: *app-env
+    env_file:
+      # 兜底可选变量（三方登录凭据、RustFS）。与 environment 同名时 environment 优先，
+      # 因此关键变量永远来自与 postgres / redis 相同的一组插值
+      - path: .env
+        required: false
     depends_on:
       postgres:
         condition: service_healthy
@@ -40,7 +91,8 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME} -d ${DB_DATABASE}"]
+      # 运行时展开容器环境变量：值不经 compose/shell 二次解析，特殊字符安全
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -49,13 +101,15 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?在 .env 设置 REDIS_PASSWORD}"]
+    # 密码经容器环境变量在运行时展开（shell 不对展开值二次解析，含引号/空格的密码安全）
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
     environment:
       TZ: Asia/Shanghai
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?在 .env 设置 REDIS_PASSWORD}"
     volumes:
       - redis-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a '${REDIS_PASSWORD}' --no-auth-warning ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 20

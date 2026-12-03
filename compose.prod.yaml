@@ -2,17 +2,21 @@
 #
 # 与基线的差异：
 # - 应用不再 bind mount 任何宿主目录，代码与 vendor 全部来自镜像；
+# - **显式固定 APP_ENV=production**（environment 优先级高于 env_file / 部署 .env 里的
+#   开发值）：启动守卫与 Monitor 开关按生产语义生效，杜绝「生产叠加跑出开发进程」；
 # - HTTP / WS 仅绑定 127.0.0.1，由部署机上的反向代理（nginx 等）对公网提供服务；
 # - PostgreSQL / Redis 保持不发布端口（基线如此），仅限 compose 网络内访问；
 # - 增加 migrate 一次性服务：app 依赖其成功退出，保证 Worker 接收流量前迁移已完成，
 #   且整个部署只有一个迁移执行者，多个 Worker 不会争相迁移（Phinx 幂等，重复执行安全）；
-# - 容器环境统一来自部署目录的 .env（cp .env.example .env 后填生产值；该文件不进 Git、
-#   不进镜像），compose 插值与 env_file 用同一份文件，避免两处配置漂移；
-# - APP_ENV=production 时启动守卫（app\bootstrap\ProductionGuard）会拒绝空密钥、开发占位值、
-#   开启的 APP_DEBUG 与 Monitor 进程，见 docs/specs/01-identity.md 7.2。
+# - 容器关键环境与基线 x-app-env 同源（同一份部署 .env / shell 插值；跨文件不能共享
+#   YAML 锚点，修改基线 x-app-env 时必须同步这里）；APP_ENV 在此被固定为 production。
 #
-# 首次部署 / 种子 / 故障恢复（在 up 之前或之后按需执行）：
-#   docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman seas:seed
+# 首次部署导入正式板块（核准文件放在镜像构建上下文之外，只读挂载进一次性容器）：
+#   docker compose -f compose.yaml -f compose.prod.yaml run --rm \
+#     -v /secure/path/seas.php:/seas.php:ro \
+#     migrate php webman seas:seed --file=/seas.php
+#
+# 故障恢复（整池丢失时）：
 #   docker compose -f compose.yaml -f compose.prod.yaml run --rm --no-deps app php webman can:rebuild-pool
 services:
   migrate:
@@ -22,9 +26,30 @@ services:
     image: fogport-php:8.3
     working_dir: /app
     command: ["php", "webman", "migrate"]
-    env_file:
-      - path: .env
-        required: true
+    environment:
+      TZ: Asia/Shanghai
+      # 生产叠加的显式锚点：守卫与 Phinx 都按生产语义校验（与基线 x-app-env 同源同步）
+      APP_ENV: production
+      APP_DEBUG: ${APP_DEBUG:-false}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-}
+      SCOPED_TOKEN_SECRET: ${SCOPED_TOKEN_SECRET:-}
+      IDENTITY_BAN_MARKER_SECRET: ${IDENTITY_BAN_MARKER_SECRET:-}
+      SAFETY_FINGERPRINT_SECRET: ${SAFETY_FINGERPRINT_SECRET:-}
+      IDENTITY_TRUSTED_PROXIES: ${IDENTITY_TRUSTED_PROXIES:-}
+      DB_HOST: ${DB_HOST:?在 .env 设置 DB_HOST}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_DATABASE: ${DB_DATABASE:?在 .env 设置 DB_DATABASE}
+      DB_USERNAME: ${DB_USERNAME:?在 .env 设置 DB_USERNAME}
+      DB_PASSWORD: ${DB_PASSWORD:?在 .env 设置 DB_PASSWORD}
+      REDIS_HOST: ${REDIS_HOST:?在 .env 设置 REDIS_HOST}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?在 .env 设置 REDIS_PASSWORD}
+      REDIS_DB: ${REDIS_DB:-0}
+      # 守卫按进程统一校验（CLI 同样生效）：WS 启用时 PUSH 密钥必须非空，
+      # 因此 migrate 与 app 携带同一组 WS/PUSH 插值（与基线 x-app-env 同源）
+      WS_ENABLED: ${WS_ENABLED:-true}
+      PUSH_APP_KEY: ${PUSH_APP_KEY:-}
+      PUSH_APP_SECRET: ${PUSH_APP_SECRET:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -33,9 +58,10 @@ services:
       - fogport
 
   app:
-    env_file:
-      - path: .env
-        required: true
+    environment:
+      # environment 优先级高于 env_file / 部署 .env：无论部署文件写什么，本叠加的
+      # app 与 migrate 都按生产模式启动（守卫生效、Monitor 关闭）
+      APP_ENV: production
     depends_on:
       migrate:
         condition: service_completed_successfully
