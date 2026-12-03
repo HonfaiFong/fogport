@@ -11,7 +11,6 @@ use app\Modules\Can\Controller\SeaController;
 use app\Modules\Can\Facade\CanChatFacadeInterface;
 use app\Modules\Can\Service\CanPool;
 use app\Modules\Can\Service\CanService;
-use app\Modules\Can\Service\CommentModerationHandler;
 use app\Modules\Can\Service\CommentService;
 use app\Modules\Can\Service\LikeService;
 use app\Modules\Chat\Controller\PushAuthController;
@@ -93,7 +92,6 @@ final class ContainerTest extends TestCase
         CanService::class,
         CommentService::class,
         LikeService::class,
-        CommentModerationHandler::class,
         CanChatFacadeInterface::class,
         ConversationService::class,
         MessageService::class,

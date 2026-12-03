@@ -78,7 +78,8 @@ $container->singleton(RealtimePusher::class);
 $container->singleton(BlockService::class);
 $container->singleton(ModerationService::class);
 $container->singleton(LikeService::class);
-$container->singleton(CommentModerationHandler::class);
+// CommentModerationHandler 只由 TargetRegistry 固定映射构造（生产无其它消费者），
+// 不重复注册单例——保留一个装配点
 
 // Safety 注册表：载体映射在装配期固定（CAN / COMMENT 由 Can 模块提供真实解析与处置，
 // 闭包惰性解析服务，装配期不实例化，避免 Safety ↔ Can 构造环；CONVERSATION 由 Chat
