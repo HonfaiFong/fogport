@@ -6,8 +6,10 @@
  * 环境读取优先级与业务 Worker 完全一致（见 docs/specs/01-identity.md 7.2）：
  * 1. 有 .env 时用 vlucas/phpdotenv 以 createUnsafeMutable 加载——.env 覆盖进程环境变量，
  *    与 webman 每个 Worker 启动时的行为相同；
- * 2. 之后统一从 $_ENV / $_SERVER 读值——这与业务侧 illuminate 的 env() 同源，
- *    保证「迁移连的库」与「业务连的库」一定是同一个（tests/Unit/PhinxConfigTest.php 有对照测试）。
+ * 2. 之后统一从 $_ENV / $_SERVER 读值，并按 illuminate env() 的同一组字符串转换
+ *    （'null' → null、'true' → true、'false' → false、'empty' → ''）归一化——
+ *    与业务侧 config/database.php 的取值规则完全同源，保证「迁移连的库」与
+ *    「业务连的库」一定是同一个（tests/Unit/PhinxConfigTest.php 有双向对照测试）。
  */
 
 use Dotenv\Dotenv;
@@ -21,8 +23,17 @@ if (class_exists(Dotenv::class) && is_file($envFile)) {
     }
 }
 
+/**
+ * 与 illuminate 的 env() 相同的字符串转换规则（共享实现见 app/support/EnvValue.php）。
+ * 未经转换的原始值（如字符串 'null'）会与应用侧解析出的 NULL 分叉。
+ */
 $env = static function (string $key, $default = null) {
-    return $_ENV[$key] ?? $_SERVER[$key] ?? $default;
+    $raw = $_ENV[$key] ?? $_SERVER[$key] ?? null;
+    if ($raw === null) {
+        return $default;
+    }
+
+    return app\support\EnvValue::convert($raw);
 };
 
 return [
