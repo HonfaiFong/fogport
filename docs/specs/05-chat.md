@@ -24,7 +24,7 @@
 | 闪聊（`POST /flash-match`，FLASH_MATCH 来源） | 待闪聊里程碑 |
 | 图片 / 语音消息（IMAGE / VOICE 与 `media_items`） | 待媒体里程碑 |
 | 站内通知与离线 Push（`push-high` 队列与 Notification 模块） | 待 Notification 里程碑 |
-| 会话已关（CLOSED）独立于拉黑的业务状态 | 当前 status 仅由拉黑联动维护 |
+| 会话已关（CLOSED）独立于拉黑的业务状态 | 待决。历史 `status` 镜像列已删除（只服务过拉黑联动） |
 
 ## 2. 数据模型
 
@@ -45,7 +45,7 @@
 | `last_seq` | BIGINT，从 0 开始，非负 CHECK；随消息写入单调推进（用户对锁内的联查读 + 会话 UPDATE 取写锁） |
 | `last_msg_preview` | 末条可见内容的必要截断预览（TEXT 截 120 字符；SYSTEM_REVEAL 用固定文案「亮出了真身」） |
 | `last_msg_at` | timestamptz；创建时刻即最近活动，随消息写入同事务推进 |
-| `status` | `ACTIVE` / `CLOSED_BY_BLOCK`（CHECK）；只由拉黑联动监听器维护，**授权判定不依赖它**（一律查 Safety PG 真值） |
+| 授权真值 | 无本地状态列：拉黑 / 活跃判定一律在锁内直查 Safety PG 真值（`isMutuallyBlocked` / `isUserActive`）；历史 `status (ACTIVE/CLOSED_BY_BLOCK)` 镜像列已随迁移 `20261207010000` 删除 |
 | `created_at` | timestamptz |
 
 索引：无额外索引；列表按 `(last_msg_at DESC, id DESC)` keyset 排序，行数由成员域约束。
@@ -142,20 +142,18 @@ INSERT，`last_msg_at` 按模型日期格式显式序列化保留微秒；任一
 同一事务写 SYSTEM_REVEAL 与成员亮相状态——真实并发重复亮相恰好一条系统消息；发送按锁内
 当前亮相状态裁决发言模式（已亮相以真身发言，未亮相以初始分身发言）；已读只需用户对锁保护
 关系，轻量读 `last_seq` 裁决未来水位，条件更新推进单行。授权复核一律查 Safety PG 真值
-（`isMutuallyBlocked`），不依赖可能滞后的 status 镜像；任一方向拉黑的会话对双方隐藏，
+（`isMutuallyBlocked`，无派生镜像状态）；任一方向拉黑的会话对双方隐藏，
 成员端点统一 404。
 
-## 6. 拉黑联动（提交后事件）
+## 6. 拉黑授权（直查真值）
 
-| 事件 | Chat 监听 | 语义 |
-| --- | --- | --- |
-| `safety.user_blocked` | `SyncConversationStatusOnBlockRelation`（两事件同一处理器） | 短事务：用户对咨询锁 → 锁内读双向拉黑真值算出目标状态 → 一条条件 UPDATE（`whereIn` 本人成员域子查询 + `whereExists` 对端成员，库内双方约束，只翻状态不符的行）。交错 / 陈旧事件按当前真值收敛（旧 close 读真值与写状态被锁串行化，真实解除不会留下脏 CLOSED） |
-| `safety.user_unblocked` | 同上 | 双向已无任何拉黑关系即目标 ACTIVE——最后一个方向解除才恢复原会话，双向先后解除天然支持；授权仍查 Safety PG 真值，不读 user_blocks 表 |
+会话的拉黑授权（列表隐藏、成员端点 404、发送拒绝）由各写读路径在同一用户对锁内直查
+Safety PG 真值，不派生镜像状态，也没有拉黑联动事件（历史 `safety.user_blocked` /
+`safety.user_unblocked` 联动已随 `status` 镜像列删除而移除）。
 
-监听器每次事件现场经容器解析 Facade，失败只记 warning（事务外）不影响拉黑事务结果；单条
-条件 UPDATE 保证状态迁移原子。Safety 侧 `blockUsersInternal` / `unblock` 同样先取用户对锁
-（unblock 先非锁定读取定位用户对锁键，锁内单条带本人条件与 ID 的 Eloquent DELETE，影响行数
-为 0 按原口径 404），拉黑写入靠复合主键唯一约束兜底 409。
+Safety 侧 `blockUsersInternal` / `unblock` 先取用户对锁（unblock 先非锁定读取定位用户对
+锁键，锁内单条带本人条件与 ID 的 Eloquent DELETE，影响行数为 0 按原口径 404），拉黑写入
+靠复合主键唯一约束兜底 409；授权方在锁内读到的是已提交的当前关系。
 
 ## 7. Safety CONVERSATION 载体
 
@@ -174,7 +172,7 @@ INSERT，`last_msg_at` 按模型日期格式显式序列化保留微秒；任一
 - 消费：`app/queue/redis/fast/ChatRealtimeConsumer`（consumer_fast 进程池）→ `ChatRealtimeService`。
   消息形状守卫先于归一化（conversation_id / actor 必须是字符串，数组等非法类型静默丢弃）；
   消费时按会话的两个成员行现场裁决目标（**不接受任务自带目标**，伪造 targets 不能重定向），
-  授权查现行 PG 拉黑关系（不依赖可能滞后的 status），亮相者必须是会话成员，回环调用前逐个
+  授权查现行 PG 拉黑关系（无派生镜像状态），亮相者必须是会话成员，回环调用前逐个
   复核账号资格；非法载荷与不存在会话静默丢弃，单目标推送失败只记 warning。
 - 帧合约：`RealtimePusher::pushToUser(member, event, [])` → 私有频道 `private-user-{user_id}`，
   载荷 `{type, ts, data:{}}`。`CHAT_SYNC_REQUIRED` 推会话双方，`PEER_REVEALED` 只推对端；

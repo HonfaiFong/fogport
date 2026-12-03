@@ -160,7 +160,7 @@ fogport/
 * **`Can`**：可依赖 `Identity`（校验分身归属、调用脱敏渲染）、`Safety`（内容初筛、过滤双向拉黑）。
 * **`Chat`**：可依赖 `Identity`、`Safety`、`Can`（通过罐头/评论 ID 反查底层目标用户与分身标识）。
 * **`Notification`**：仅监听 `webman/event` 事件，只读 `Identity` 的设备推送 Token。
-* **反向联动**：按提交后事件契约处理，例如 `safety.user_blocked` 由 `Chat` 监听并按当前关系封闭活跃私聊（已随文字私聊落地，详见[Chat 规范](docs/specs/05-chat.md)）。[Facade 与事件规范](docs/specs/00-conventions.md)
+* **反向联动**：按提交后事件契约处理（清单见 [00-conventions](docs/specs/00-conventions.md)）；拉黑授权由 Chat / Can 在锁内直查 Safety PG 真值（无派生镜像状态），踢线与捞罐池投影等联动走各自事件。
 
 ### 3.3 Webman 底座 + Laravel 风格业务逻辑规范
 
@@ -267,7 +267,7 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | **Can** | `can_participants` | `PK(can_id, user_id)`, `scoped_token (CHAR 16)`, `identity_mode`, `persona_id`；楼主由 `cans.author_user_id` 匹配推导，不落冗余标记 |
 | **Can** | `comments` | `id`, `can_id`, `author_user_id`（复合外键 → can_participants，身份与帖同源）, `reply_to_id`（同罐自引用外键）, `content`, `status (1正常/2折叠/3删除)`, `created_at` |
 | **Can** | `can_likes` | `PK(can_id, user_id)`, `created_at`；`can_id` 同模块外键指向 `cans` |
-| **Chat** | `conversations` | `id`, `source_type (CAN/COMMENT/FLASH_MATCH/PROFILE)`, `source_id`, `pair_key (UNIQUE)`, `last_seq (BIGINT)`, `last_msg_preview`, `last_msg_at`, `status (ACTIVE/CLOSED_BY_BLOCK)` |
+| **Chat** | `conversations` | `id`, `source_type (CAN/COMMENT/FLASH_MATCH/PROFILE)`, `source_id`, `pair_key (UNIQUE)`, `last_seq (BIGINT)`, `last_msg_preview`, `last_msg_at`；授权直查 Safety PG 真值，无本地状态列 |
 | **Chat** | `conversation_members` | `PK(conversation_id, user_id)`, `initial_mode`, `persona_id`, `identity_revealed (bool)`, `revealed_at`, `last_read_seq (BIGINT)` |
 | **Chat** | `messages` | `id`, `conversation_id`, `seq (BIGINT)`, `sender_user_id`, `msg_type (TEXT/IMAGE/VOICE/SYSTEM_REVEAL)`, `body (JSONB)`, `client_msg_id`, `created_at`；`UNIQUE(conversation_id, seq)`，`UNIQUE(conversation_id, sender_user_id, client_msg_id)` |
 | **Safety** | `user_blocks` | `PK(blocker_user_id, blocked_user_id)`, `source_context`, `created_at` + 反向联合索引 |
@@ -285,7 +285,6 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | --- | --- | --- | --- |
 | `fogport:auth:ticket:{kind}:{nonce}` | String (JSON) | [Identity 票据](docs/specs/01-identity.md#4-一次性票据redis) | 第三方登录、注册、重新验证与注销的一次性票据 |
 | `fogport:rl:sliding:{scene}:{key}` | ZSET | 滑动窗口 | 第三方登录、发帖、举报、闪聊分级限流（Member=每次请求的随机标识，Score=Redis TIME 的 Unix 毫秒；拒绝不占名额不续期） |
-| `fogport:cron:lock:prune_sessions` | String | 10 min | 会话清理任务互斥 |
 | `fogport:sea:pool:{sea_id}` | ZSET | 定时修剪 | 情绪之海捞罐池（Member=`can_id`，Score=`created Unix 秒 + 零回复红利 14400` 或 `-min(1800×reply_count, 21600)`，只收公开罐头） |
 | `fogport:user:seen:{user_id}` | Set | 7 days | 记录用户已捞过的 `can_id` 去重；只有实际认领新罐时续期 |
 | `fogport:flash:queue:{tag}` | ZSET | 实时清理 | 闪聊即时匹配等待池（Member=`user_id:persona_id`，Score=入队时间戳） |

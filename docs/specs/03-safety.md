@@ -83,7 +83,7 @@
 - **无缓存层**：判定与过滤一律直查 PostgreSQL（经 `UserBlock` Eloquent 表达），读写同源、提交即可见，不存在缓存一致性窗口；历史版本遗留的 `fogport:block:rel:{user_id}` Redis 键不再被读写，无需迁移或清理。
 - **读路径**：`isMutuallyBlocked(a, b)` 走 `between` scope 单目标 exists——`a→b` 命中复合主键 `(blocker_user_id, blocked_user_id)`、`b→a` 命中反向联合索引 `idx_user_blocks_blocked_blocker`；`getMutuallyBlockedUserIds(userId)` 与 `filterAllowedUserIds(viewer, candidates)` 共用一次 `involving` 双向并集读，得到对端集合后内存过滤，输出保留候选原值与原序。
 - **UUID 归一化**：PostgreSQL 的 UUID 比较不区分大小写，但 PHP 侧比较与锁键字节区分——判定入参、关联输出一律 `strtolower`，大写形式访问与全小写等价（`a === b` 按小写比较后恒 false）。
-- **一致性**：写入（拉黑）、解除、注销清理不再有缓存失效动作；拉黑 / 解除提交后广播 `safety.user_blocked` / `safety.user_unblocked` 事件供跨模块联动。
+- **一致性**：写入（拉黑）、解除、注销清理不再有缓存失效动作；授权方（Chat / Can）在同一用户对锁内直查本表真值，不派生镜像状态，也没有拉黑联动事件。
 - **用户对锁协议**：拉黑写入与解除拉黑在各自事务体开头取与 Chat 共用的 PG 事务咨询锁
   `lockUserPair()`（键为排序后的用户对，与载体 pair_key 来源域区分）；解除拉黑先非锁定读取
   定位用户对（锁键），拿锁后复核本人记录再删，存续与归属的裁决都在锁内。详见 [Chat 并发约定](05-chat.md#5-锁协议与事务边界chat--safety-共用)。
@@ -174,8 +174,6 @@
 
 | 事件 | 载荷 | 说明 |
 | --- | --- | --- |
-| `safety.user_blocked` | `{blocker_user_id, blocked_user_id, block_id}` | Chat 监听据当前 PG 关系封闭该用户对的活跃私聊（任一方向仍有拉黑才封闭，陈旧事件不重新封闭） |
-| `safety.user_unblocked` | `{blocker_user_id, blocked_user_id, block_id}` | Chat 监听据当前 PG 关系在最后一个方向解除时恢复原会话（双向已无拉黑才恢复） |
 | `safety.content_auto_moderated` | `{target_type, target_id, action}` | Can 监听移出捞罐池 / 刷新可见性（待 Can 实现） |
 
 监听事件：

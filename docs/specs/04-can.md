@@ -158,8 +158,9 @@
 
 ## 5. Safety 联动（CAN / COMMENT 载体）
 
-- `TargetRegistry` 的 CAN / COMMENT 解析器与处置器在组合根 `config/container.php` 注册；
-  解析器经闭包惰性取 `CanService` / `SafetyFacadeInterface`，装配期不实例化，避免 Safety ↔ Can 构造环。
+- `TargetRegistry` 为装配期固定映射（无运行期注册入口）：CAN / COMMENT 解析器与处置器在组合根
+  `config/container.php` 以惰性闭包注入 `CanService` / `SafetyFacadeInterface`，装配期不实例化，
+  避免 Safety ↔ Can 构造环。
 - 解析复用 `resolveVisibleCan()` 与评论可见性口径：举报 / 穿透拉黑不可见目标（PRIVATE、已删除、折叠、
   拉黑作者）统一 404，与详情 / 列表完全同口径；`display_label` 固定「一条罐头」/「一条评论」（脱敏）。
 - 处置器在原举报事务内以带前置条件的原子更新执行状态迁移：CAN `PUBLIC → SHADOW_HIDDEN`、
