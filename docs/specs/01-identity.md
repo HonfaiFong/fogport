@@ -276,7 +276,7 @@ Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、�
 
 ### 7.1 `config/identity.php` 读取的环境变量
 
-只有 8 个环境变量走 `.env`（密钥 / 凭据与部署环境差异），其余（协议版本、分身上限、票据与 Token TTL、限流阈值、上游超时、会话清理参数）都是 `config/identity.php` 及 `SessionCleanupService` 内的固定值，调整直接改代码。
+只有 8 个环境变量走 `.env`（密钥 / 凭据与部署环境差异），其余（协议版本、分身上限、票据与 Token TTL、限流阈值、上游超时、会话清理参数）都是 `config/identity.php` 及 `TokenService::pruneStaleSessions()` 内的固定值，调整直接改代码。
 
 | 变量 | 说明 |
 | --- | --- |
@@ -286,7 +286,7 @@ Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、�
 | `IDENTITY_WECHAT_ENABLED` + `WECHAT_APP_ID` + `WECHAT_APP_SECRET` | 微信开放平台「移动应用」 |
 | `IDENTITY_QQ_ENABLED` + `QQ_APP_ID` | QQ 互联「移动应用」 |
 
-会话清理不需要环境变量：每天 04:15 由 Crontab 进程执行，批量 1000、吊销会话保留 7 天、过期会话保留 1 天、单次最多 50 批（`SessionCleanupService` 内置，测试可经可选参数覆盖小批量）。`allow_reauth` 平台开关已随本次精简移除，读取不到时按开放处理（见 4.4）。
+会话清理不需要环境变量：每天 04:15 由 Crontab 进程执行，批量 1000、吊销会话保留 7 天、过期会话保留 1 天、单次最多 50 批（`TokenService` 内置，测试可经可选参数覆盖小批量；单机 Crontab 直调，无分布式锁，同库单活调度）。`allow_reauth` 平台开关已随本次精简移除，读取不到时按开放处理（见 4.4）。
 
 `config/app.php` 另外读取 `APP_DEBUG`（见 7.2）。示例见 `.env.example`：密钥类变量都是空值加说明，不提供任何可直接使用的占位密钥。
 
