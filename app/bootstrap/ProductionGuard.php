@@ -9,6 +9,14 @@ use Webman\Bootstrap;
 use Workerman\Worker;
 
 /**
+ * 生产守卫拒绝启动的专用异常：消息只含字段级清单，确认不含任何配置值
+ * （密钥只出现变量名与规则描述），start.php 预检据此决定可否原样输出。
+ */
+final class ProductionGuardException extends RuntimeException
+{
+}
+
+/**
  * 生产启动守卫（每个 Worker 进程启动时执行，APP_ENV=production 才生效）。
  *
  * 拒绝把「空密钥 / 开发占位值 / 开启的调试开关」带上生产：
@@ -21,7 +29,7 @@ use Workerman\Worker;
  * 违反任意一条即在 Worker 启动时抛出异常，进程带完整清单退出——宁可拒绝启动，
  * 不可带弱密钥上线。Monitor 进程的关闭在 config/process.php 按同一 APP_ENV 处理。
  */
-final class ProductionGuard implements Bootstrap
+class ProductionGuard implements Bootstrap
 {
     /** .env.example 中明确标注的开发占位值；生产出现任何一个即拒绝启动 */
     private const DEV_PLACEHOLDERS = [
@@ -51,7 +59,7 @@ final class ProductionGuard implements Bootstrap
         ]);
 
         if ($violations !== []) {
-            throw new RuntimeException(
+            throw new ProductionGuardException(
                 "生产启动守卫拒绝启动（APP_ENV=production）：\n- " . implode("\n- ", $violations)
             );
         }
