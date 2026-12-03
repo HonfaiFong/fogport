@@ -32,9 +32,28 @@ RUN pecl install redis \
 
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 
-COPY php.ini /usr/local/etc/php/conf.d/zz-app.ini
+COPY docker/php/php.ini /usr/local/etc/php/conf.d/zz-app.ini
 
 WORKDIR /app
+
+# 先装锁定版本的运行依赖，再拷贝应用代码：
+# 1. composer.json/lock 不变时该层走构建缓存，依赖变更不触发整层代码拷贝；
+# 2. --no-scripts 跳过 webman 的 post-package-install 钩子——这些钩子会把上游骨架的
+#    start.php / windows.php / webman 写进镜像并覆盖仓库版本，入口文件一律以仓库为准
+#    （本地开发执行 composer install 后若入口被改写，用 git restore --worktree -- start.php webman windows.php 恢复）；
+# 3. --no-dev 仍保留 webman/console（已在 require）：php webman migrate / migrate:status /
+#    can:rebuild-pool 必须在生产镜像内可用；宿主 vendor 已被根 .dockerignore 排除，
+#    镜像 vendor 完全来自本层，不依赖构建机状态；
+# 4. 此时尚未拷入应用代码（composer.json 的 classmap 含 support/Setup.php），
+#    autoload 留到应用代码就位后统一 dump。
+COPY composer.json composer.lock ./
+RUN composer install --no-dev --prefer-dist --no-interaction --no-progress --no-autoloader --no-scripts
+
+# 应用代码与入口最后拷贝，覆盖依赖安装期间可能落下的任何文件；vendor 目录在 .dockerignore 中排除，
+# 上一层的运行依赖原样保留。
+COPY . .
+
+RUN composer dump-autoload --optimize --no-dev
 
 EXPOSE 8787 8788
 
