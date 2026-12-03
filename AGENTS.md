@@ -1,0 +1,54 @@
+# Fogport AGENTS.md
+
+后端是 **Webman 2.x（Workerman Event 常驻内存）+ 独立 Illuminate 组件 + PostgreSQL 16 + Redis 7** 的模块化单体。总纲见 [PROJECT_SPEC.md](PROJECT_SPEC.md)，跨模块契约见 [docs/specs/00-conventions.md](docs/specs/00-conventions.md)。本文件是 AI 开发的最小操作规范。
+
+## 入口与生命周期
+
+- 真实入口只有两个：`start.php`（Worker 进程树）与 `webman`（CLI：migrate / migrate:status / can:rebuild-pool / seas:seed）。`windows.php` 仅供 Windows。
+- **Composer 安装钩子会覆盖入口**：webman-framework / webman/console 的 `Install.php` 在每次 `composer install|update` 后把上游骨架的 `start.php`、`windows.php`、`webman` 写回工作区（抹掉本地注释、`Config::load` 改 `Config::reload`）。本地重装依赖后执行：
+  `git restore --worktree -- start.php webman windows.php`（CI 已有同样步骤；镜像构建用 `--no-scripts` 跳过钩子）。
+- 常驻内存：进程启动时经 `config/bootstrap.php` 引导（ProductionGuard → Database），请求态只存在于 `$request`；`app.controller_reuse=false`，控制器每请求经容器 `make()` 重建。**禁止**在静态属性/单例缓存 userId 等请求态，禁止在单例里缓存 `Redis::connection()` / DB 连接。
+- 容器装配只有两类（`config/container.php`，与 Facade 根容器同实例）：无状态 → `singleton`，持连接或请求态 → `bind`；标量依赖写显式闭包，全类依赖交给自动装配。
+
+## 模块边界
+
+- 模块间只走 `Facade` 接口 + 提交后事件（`webman/event`，`config/event.php` 注册），禁止跨模块 `use` 对方 Model 或读写对方表。依赖方向：Identity ← Safety ← {Can, Chat}。
+- **同模块内**合理使用 Eloquent 的 `where` / Local Scope / Query Builder / 参数化查询；并发关键路径（行锁、唯一冲突捕获、主键分批删除）保持显式模型查询，不封装进 Scope。
+- PostgreSQL 是唯一事实来源；Redis 只有派生索引（捞罐池 ZSET、seen Set、票据、限流），全部可从 PG 或 TTL 自然恢复——整池丢失用 `php webman can:rebuild-pool` 重建，seen Set 不由 ZSET 重建恢复。
+
+## 迁移与种子
+
+- Phinx：`php webman migrate` / `migrate:rollback` / `migrate:status`；`phinx.php` 与 `config/database.php` 读同一份环境（有对照测试 `tests/Unit/PhinxConfigTest.php`）。**已合并迁移不改不删**，变更一律新建迁移。
+- 已合并的历史迁移保持原样；新部署的板块初始化用 `php webman seas:seed`（幂等；id/slug 冲突时整体报错，从不覆盖现有数据）。默认种子是开发样例（`database/seeds/dev_seas.php`，id 9001+ / dev- 前缀），生产用 `--file=<运营配置>` 导入。
+
+## 运行环境
+
+```bash
+# 开发（显式 -f，compose 不会自动加载这些文件；compose.override.yaml 才会被隐式合并，勿建该文件）
+cp .env.example .env
+docker compose -f compose.yaml -f compose.dev.yaml up -d --build
+docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate
+
+# 生产（部署目录放生产 .env；PG/Redis 不发宿主端口；HTTP/WS 只绑 127.0.0.1 供反代）
+docker compose -f compose.yaml -f compose.prod.yaml up -d --build   # migrate 一次性服务先行完成迁移
+```
+
+- 开发挂载了 named volume `vendor:/app/vendor`：全新 checkout 直接 up 可启动（vendor 从镜像拷入）；改依赖后进容器跑 `composer install` 或 `docker compose -f compose.yaml -f compose.dev.yaml down -v` 重建卷。
+- 生产：`APP_ENV=production` 触发启动守卫（拒绝空/占位密钥、APP_DEBUG、并关闭 Monitor）；进程数 `HTTP_WORKER_COUNT`（默认 4）、`QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）。
+- 验收/测试一律用隔离的 Compose 项目与测试卷（`-p <隔离名>`），禁止触碰现有容器、卷与共享库。
+
+## 测试
+
+```bash
+# 完整套件需真实 PG/Redis，只认 IDENTITY_TEST_DB_* / IDENTITY_TEST_REDIS_*（库名必须含 test），未配置时整类跳过：
+docker run --rm --network <隔离网络> -e IDENTITY_TEST_DB_HOST=<pg> -e IDENTITY_TEST_DB_PORT=5432 \
+  -e IDENTITY_TEST_DB_DATABASE=fogport_test -e IDENTITY_TEST_DB_USERNAME=<user> -e IDENTITY_TEST_DB_PASSWORD=<pwd> \
+  -e IDENTITY_TEST_REDIS_HOST=<redis> -e IDENTITY_TEST_REDIS_PORT=6379 \
+  -v "$PWD:/app" -w /app fogport-php:8.3 vendor/bin/phpunit
+```
+
+## 改动纪律
+
+- 不全量格式化无关文件；不批量重写 Scope 或历史文档；无关文件不动。
+- 读到不确定的产品契约不加默认值、兜底或预测功能；有决定需求提出来，标注待决。
+- 提交用中文 Conventional Commits，按独立契约小批次提交，每批可验证。

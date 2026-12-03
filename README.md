@@ -2,25 +2,43 @@
 
 树洞型匿名社交后端（类「一罐」App），Webman + PostgreSQL + Redis 模块化单体。
 
-## 快速开始
+## 快速开始（本地开发）
 
 ```bash
-# 1. 准备环境变量
-cp .env.example .env      # 按需修改；.env 不提交
+# 1. 准备环境变量（compose 与应用共用这一份；.env 不提交）
+cp .env.example .env      # 按需修改
 # 启动前在 .env 设置至少 32 字节的随机 JWT_ACCESS_SECRET，可用 openssl rand -hex 32 生成。
-
 # 启用 WebSocket 时设置独立随机的 PUSH_APP_KEY 与 PUSH_APP_SECRET。
 
-# 2. 启动（首次会构建 PHP 镜像并编译扩展）
-docker compose up -d --build
+# 2. 启动（首次会构建 PHP 镜像并编译扩展；显式 -f，compose 不会自动加载 dev 叠加）
+docker compose -f compose.yaml -f compose.dev.yaml up -d --build
 
-# 3. 执行数据库迁移
-docker exec fogport-app php webman migrate
+# 3. 初始化板块（开发样例海，幂等）并执行迁移
+docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate
+docker compose -f compose.yaml -f compose.dev.yaml exec app php webman seas:seed
 ```
 
 访问 <http://127.0.0.1:8787/> 应返回 `404`（业务路由都在 `/v1` 下，根路径无内容，属正常）。
 
 已实现的接口见 `docs/specs/01-identity.md`（第三方登录 / 注册 / 刷新 / 退出 / `/me` / 绑定 / 注销）。第三方平台默认关闭（`IDENTITY_WECHAT_ENABLED` / `IDENTITY_QQ_ENABLED`），未开启时对应入口返回 `404`。
+
+**开发挂载说明**：dev 叠加把仓库 bind mount 到 `/app`，并用 named volume `vendor:/app/vendor` 遮蔽宿主 vendor——全新 checkout 直接 up 即可启动（vendor 首次由镜像拷入）。改动 `composer.json` 后在容器内执行 `composer install`，或 `docker compose -f compose.yaml -f compose.dev.yaml down -v` 重建卷。**Composer 安装钩子会覆盖入口文件**（webman-framework/console 的 Install 钩子会把上游骨架写回 `start.php`/`windows.php`/`webman`），本地重装依赖后执行 `git restore --worktree -- start.php webman windows.php`。
+
+## 生产部署
+
+```bash
+# 部署目录放生产 .env（不进 Git、不进镜像）。up 时 migrate 一次性服务先完成迁移，
+# app 等 migrate 成功退出后才启动——迁移永远先于 Worker 接收流量，且只有一个执行者。
+docker compose -f compose.yaml -f compose.prod.yaml up -d --build
+
+# 首次部署导入正式板块（--file 指向按 seas 种子结构整理的核准运营配置）：
+docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman seas:seed --file=/path/to/seas.php
+```
+
+- `APP_ENV=production` 触发启动守卫：空/占位密钥、开启的 `APP_DEBUG` 一律拒绝启动，Monitor 自动关闭（见 `docs/specs/01-identity.md` 7.2）。
+- PostgreSQL / Redis 不发布宿主端口；HTTP/WS 只绑定 `127.0.0.1`，由部署机上的反向代理对公网服务（记得配 `IDENTITY_TRUSTED_PROXIES`）。
+- Compose **不会**自动加载 `compose.dev.yaml` / `compose.prod.yaml`（只有名为 `compose.override.yaml` 的文件会被隐式合并）——不要创建 override 文件，始终显式 `-f`。
+- 进程数按需调整：`HTTP_WORKER_COUNT`（默认 4）、`QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）。
 
 ## 目录结构
 
@@ -37,11 +55,14 @@ app/
 
 database/
 ├── migrations/       # Phinx 迁移文件
-└── seeds/            # 种子数据
+└── seeds/            # 种子数据（dev_seas.php 开发样例海；生产用 seas:seed --file 导入核准配置）
 
 config/               # webman 配置（database / redis / storage / process / event 等）
-docker/php/           # PHP 镜像定义
-phinx.php             # Phinx 迁移配置（连接参数复用 .env）
+docker/php/           # PHP 镜像定义（build context 为仓库根，排除规则见根 .dockerignore）
+compose.yaml          # Compose 基线（不发宿主端口，凭据必填）
+compose.dev.yaml      # 开发叠加：bind mount + vendor 卷 + 127.0.0.1 调试端口
+compose.prod.yaml     # 生产叠加：migrate 一次性服务 + 反代回环端口
+phinx.php             # Phinx 迁移配置（与应用同一份环境来源，见 tests/Unit/PhinxConfigTest.php）
 ```
 
 ## 数据库迁移
@@ -49,11 +70,14 @@ phinx.php             # Phinx 迁移配置（连接参数复用 .env）
 使用 Phinx（[webman 官方推荐方案](https://webman.workerman.net/doc/zh-cn/db/migration.html)），已封装为 webman 命令：
 
 ```bash
-docker exec fogport-app php webman migrate                      # 执行全部未执行迁移
-docker exec fogport-app php webman migrate -t 20261121010000    # 迁移到指定版本
-docker exec fogport-app php webman migrate:rollback             # 回滚最近一批
-docker exec fogport-app php webman migrate:rollback -t 0        # 回滚全部
-docker exec fogport-app php webman migrate:status               # 查看状态
+# 开发：
+docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate                      # 执行全部未执行迁移
+docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate -t 20261121010000    # 迁移到指定版本
+docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate:rollback             # 回滚最近一批
+docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate:rollback -t 0        # 回滚全部
+docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate:status               # 查看状态
+# 生产（镜像内已含 CLI 运行依赖；migrate 服务在每次 up 时先行执行）：
+docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman migrate:status
 ```
 
 **注意**：迁移文件一经合并不得修改，变更需新建迁移文件。
@@ -71,7 +95,7 @@ docker exec fogport-app php webman migrate:status               # 查看状态
 
 ## 进程模型
 
-`php start.php start` 拉起 5 类进程（队列消费拆为双进程池），统一使用 Event 事件循环：
+`php start.php start` 拉起 5 类进程（队列消费拆为双进程池），统一使用 Event 事件循环。进程数可经环境变量调整：HTTP `HTTP_WORKER_COUNT`（默认 4）、快/慢消费者 `QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）；WS 与 Crontab 固定 1：
 
 | 进程 | 事件循环 | 职责 |
 | --- | --- | --- |
@@ -79,8 +103,8 @@ docker exec fogport-app php webman migrate:status               # 查看状态
 | `plugin.webman.push.server` | event | 单进程 WS 长连接（8788），内部 HTTP 推送接口仅绑定回环地址 |
 | `consumer_fast` | event | 消费 `push-high` 队列：离线推送，秒级送达 |
 | `consumer_slow` | event | 消费 `moderation-normal` / `cleanup-low` 队列：三方内容机审、RustFS 媒体清理 |
-| `crontab` | event | 定时修剪捞罐池、清理闪聊队列 |
-| `monitor` | event | 开发期文件热重载 |
+| `crontab` | event | 定时清理失效会话、修剪捞罐池 |
+| `monitor` | event | 开发期文件热重载（`APP_ENV=production` 自动关闭） |
 
 ## 技术要点
 

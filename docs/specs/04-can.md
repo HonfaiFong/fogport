@@ -36,7 +36,7 @@
 | `20261205010000` | `CreateComments` | 新建 `comments` |
 | `20261205020000` | `CreateCanLikes` | 新建 `can_likes` |
 
-板块集合与文案是产品决策数据：**迁移不播种正式海**，由部署时按产品配置写入；集成测试使用隔离 fixture 自建。
+板块集合与文案是产品决策数据：**迁移不播种正式海**，由部署时按产品配置写入；集成测试使用隔离 fixture 自建。新部署用 `php webman seas:seed` 初始化（幂等，只插入不覆盖：与既有 id/slug 冲突或字段不一致时整体报错退出）。默认种子 `database/seeds/dev_seas.php` 是带开发标识的本地样例（id 9001+、slug `dev-` 前缀）；生产把核准的运营配置另存为同结构 PHP 文件后 `--file=<路径>` 导入。
 
 `seas`：
 

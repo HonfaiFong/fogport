@@ -55,6 +55,7 @@ Can 模块的并发约定（发言写路径锁顺序 `users` → `personas` → 
 ## 运行时
 
 - Webman 与单机 `webman/push` 统一使用 `Workerman\Events\Event`，慢 I/O 由独立队列进程池处理。实时推送的内部 HTTP API 仅绑定 `127.0.0.1`。[实时通信规范](02-realtime.md)
+- 进程数可经环境变量调整（留空用默认值，须为正整数）：HTTP `HTTP_WORKER_COUNT`（默认 4）、快/慢消费者 `QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）；WS 与 Crontab 固定 1。`APP_ENV=production` 时启动守卫拒绝弱密钥/调试开关并关闭 Monitor 进程（[部署约束](01-identity.md#72-部署约束)）。Compose 编排基线与各环境叠加命令见仓库根 `compose*.yaml` 与 README。
 
 ## Redis 键
 

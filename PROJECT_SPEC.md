@@ -40,13 +40,13 @@
 
 ### 2.2 Webman 多进程拓扑（`config/process.php`）
 
-同一仓库执行 `php start.php start`，按配置运行以下 5 类进程。
+同一仓库执行 `php start.php start`，按配置运行以下 5 类进程。进程数可经环境变量调整（留空用默认值，须为正整数）：HTTP `HTTP_WORKER_COUNT`（默认 4）、快/慢队列消费者 `QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）；WS 与 Crontab 固定 1。
 
 1. **HTTP Worker**：处理全部 REST API、本地 PG 事务、签发 RustFS 预签名链接与私有频道订阅签名。
 2. **WebSocket Worker**：由 `webman/push` 单机进程校验订阅签名、维护在线连接，并通过回环 HTTP API 提供频道状态查询与事件发布。[实时通信规范](docs/specs/02-realtime.md)
 3. **队列消费进程池**（双池隔离，详见 2.4）：`consumer_fast` 消费 `push-high` 做离线 Push；`consumer_slow` 消费 `moderation-normal` / `cleanup-low` 做三方内容机审与废弃媒体清理。
 4. **Crontab 定时进程**：定期清理失效会话；每小时修剪捞罐池（每海保留最高 5000 分）并恢复近期变更投影；闪聊超时清理待 Chat 里程碑。
-5. **Monitor 文件监控进程**：开发期检测代码变更并热重载，生产环境不启用文件监控。
+5. **Monitor 文件监控进程**：开发期检测代码变更并热重载，`APP_ENV=production` 时关闭（见 7.2 部署约束与启动守卫）。
 
 ### 2.3 统一 Event 事件循环
 
@@ -54,15 +54,15 @@
 
 | 进程 | 职责 |
 | --- | --- |
-| `webman` | HTTP 业务接口 |
+| `webman`（`HTTP_WORKER_COUNT`，默认 4） | HTTP 业务接口 |
 | `plugin.webman.push.server`（1 进程） | WebSocket 长连接与回环推送 API |
-| `consumer_fast`（4 进程） | 消费 `push-high` 执行离线推送 |
-| `consumer_slow`（4 进程，默认关闭） | 独立消费 `moderation-normal` 和 `cleanup-low`，隔离慢 I/O |
-| `crontab` / `monitor` | 定时任务与文件监控 |
+| `consumer_fast`（`QUEUE_FAST_CONSUMER_COUNT`，默认 1） | 消费 `push-high` 执行离线推送 |
+| `consumer_slow`（`QUEUE_SLOW_CONSUMER_COUNT`，默认 1，默认关闭） | 独立消费 `moderation-normal` 和 `cleanup-low`，隔离慢 I/O |
+| `crontab` / `monitor` | 定时任务与文件监控（Monitor 生产关闭） |
 
 - 镜像内 `event.so` 须在 `sockets` 之后加载，并保留运行时所需的 libevent 库。镜像配置见 `docker/php/Dockerfile`。
 - 禁用 Webman Session，请求态须放入复用前会清理的 `$request->context`。登录态由双 Token 承载。[Identity 会话规范](docs/specs/01-identity.md#3-站内双-token)
-- Worker 的 `.env` 优先级和生产 `APP_DEBUG` 设置见[部署约束](docs/specs/01-identity.md#72-部署约束)。
+- Worker 的 `.env` 优先级、`APP_ENV=production` 启动守卫与生产 `APP_DEBUG` 设置见[部署约束](docs/specs/01-identity.md#72-部署约束)。
 
 ### 2.4 队列双层隔离策略（防队头阻塞）
 
@@ -127,15 +127,18 @@ fogport/
 │       └── Admin/               # [模块6] 人工复核 Shadowban 队列、确认封号与解封、内容恢复
 ├── database/
 │   ├── migrations/              # Phinx 迁移文件（PHP，非 SQL）
-│   └── seeds/                   # 种子数据
-├── docker/php/                  # PHP 镜像定义（Dockerfile / php.ini）
+│   └── seeds/                   # 种子数据（dev_seas.php 为开发样例海；生产用 seas:seed --file 导入核准配置）
+├── docker/php/                  # PHP 镜像定义（Dockerfile / php.ini；build context 为仓库根，见根 .dockerignore）
 ├── docs/specs/                  # 跨模块契约与模块规范
 ├── tests/
 │   ├── bootstrap.php            # PHPUnit 引导（仅 autoload + .env，不启动内核）
 │   ├── Unit/                    # 重点覆盖：AuthorPresenter 防掉马断言、捞罐算分、敏感词
 │   └── Feature/                 # 重点覆盖：端到端核心业务闭环测试
-├── compose.yaml                 # 本地开发环境：app + postgres:16 + redis:7（RustFS 由独立设备提供）
-├── phinx.php                    # Phinx 迁移配置（连接参数复用 .env）
+├── compose.yaml                 # Compose 基线（app+postgres+redis；不发宿主端口，凭据走 ${VAR:?}）
+├── compose.dev.yaml             # 开发叠加：bind mount + vendor 卷 + 127.0.0.1 调试端口
+├── compose.prod.yaml            # 生产叠加：migrate 一次性服务先行，HTTP/WS 仅绑 127.0.0.1 供反代
+├── AGENTS.md                    # AI 开发最小操作规范（入口/钩子/装配/测试/运维命令）
+├── phinx.php                    # Phinx 迁移配置（与业务同一份 .env / 进程环境）
 ├── phpunit.xml                  # PHPUnit 配置（Unit / Feature 两个测试套件）
 ├── webman                       # webman 命令行入口
 ├── PROJECT_SPEC.md              # 本文档
