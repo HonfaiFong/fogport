@@ -3,28 +3,26 @@
 /**
  * Phinx 数据库迁移配置（webman 官方推荐方案）。
  *
- * 连接参数统一从 .env 读取，与 config/database.php 保持同一份来源，
- * 避免出现「迁移连 A 库、业务连 B 库」的不一致。
+ * 环境读取优先级与业务 Worker 完全一致（见 docs/specs/01-identity.md 7.2）：
+ * 1. 有 .env 时用 vlucas/phpdotenv 以 createUnsafeMutable 加载——.env 覆盖进程环境变量，
+ *    与 webman 每个 Worker 启动时的行为相同；
+ * 2. 之后统一从 $_ENV / $_SERVER 读值——这与业务侧 illuminate 的 env() 同源，
+ *    保证「迁移连的库」与「业务连的库」一定是同一个（tests/Unit/PhinxConfigTest.php 有对照测试）。
  */
 
-// 直接解析 .env，因为 Phinx 以独立 CLI 进程运行，不经过 webman 的 Dotenv 引导
-$env = static function (string $key, $default = null) {
-    $envFile = __DIR__ . '/.env';
-    static $vars = null;
-    if ($vars === null) {
-        $vars = [];
-        if (is_file($envFile)) {
-            foreach (file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {
-                $line = trim($line);
-                if ($line === '' || str_starts_with($line, '#') || !str_contains($line, '=')) {
-                    continue;
-                }
-                [$k, $v] = explode('=', $line, 2);
-                $vars[trim($k)] = trim(trim($v), "\"'");
-            }
-        }
+use Dotenv\Dotenv;
+
+$envFile = __DIR__ . '/.env';
+if (class_exists(Dotenv::class) && is_file($envFile)) {
+    if (method_exists(Dotenv::class, 'createUnsafeMutable')) {
+        Dotenv::createUnsafeMutable(__DIR__)->load();
+    } else {
+        Dotenv::createMutable(__DIR__)->load();
     }
-    return $vars[$key] ?? $default;
+}
+
+$env = static function (string $key, $default = null) {
+    return $_ENV[$key] ?? $_SERVER[$key] ?? $default;
 };
 
 return [
