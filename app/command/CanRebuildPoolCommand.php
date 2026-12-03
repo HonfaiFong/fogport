@@ -35,7 +35,8 @@ class CanRebuildPoolCommand extends Command
     protected function configure(): void
     {
         $this->addOption('sea', null, InputOption::VALUE_REQUIRED, '只重建指定海 ID（缺省重建全部海）');
-        $this->addOption('chunk', null, InputOption::VALUE_REQUIRED, '每批处理的罐头数（1~5000）', '500');
+        // 单一来源：与 config/can.php 的 rebuild_chunk 同源，CLI 只是覆盖入口
+        $this->addOption('chunk', null, InputOption::VALUE_REQUIRED, '每批处理的罐头数（1~5000），默认取 config/can.php 的 rebuild_chunk', (string) config('can.pool.rebuild_chunk', 500));
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
