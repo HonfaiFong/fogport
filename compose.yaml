@@ -8,8 +8,10 @@ name: fogport
 #   三个服务共用同一组插值（x-app-env / postgres / redis 都从同一份部署 .env 或
 #   shell 环境取值），不存在「postgres 用插值、app 用 env_file 文件值」的分叉；
 #   app 另挂 env_file 兜底低风险可选变量（三方登录、RustFS），映射键以 environment 为准。
-# - 含特殊字符的密码不进入 compose/shell 字符串：Redis 密码经容器环境变量在运行时
-#   展开（--requirepass "$REDIS_PASSWORD"，健康检查同源），shell 不对展开值二次解析。
+# - 含特殊字符的密码不经过 shell：Redis 密码由 Compose 插值直传 redis-server 的
+#   argv（无 shell 参与，任意字节原样），命令首参保持 redis-server 以保留官方镜像
+#   入口的自动降权（PID 1 以 redis 用户运行）；健康检查经 REDISCLI_AUTH 容器环境
+#   提供凭据，不出现 -a 拼接。
 # Compose 不会自动加载 compose.dev.yaml / compose.prod.yaml（只有名为 compose.override.yaml
 # 的文件会被隐式合并），必须显式 -f 组合，命令见 README。
 
@@ -101,15 +103,17 @@ services:
 
   redis:
     image: redis:7-alpine
-    # 密码经容器环境变量在运行时展开（shell 不对展开值二次解析，含引号/空格的密码安全）
-    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    # 直传参数形式：命令首参保持 redis-server，官方镜像入口据此完成数据目录归属处理
+    # 与自动降权（PID 1 以 redis 用户运行）；密码由 Compose 插值进入 argv，无 shell 解析
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?在 .env 设置 REDIS_PASSWORD}"]
     environment:
       TZ: Asia/Shanghai
-      REDIS_PASSWORD: "${REDIS_PASSWORD:?在 .env 设置 REDIS_PASSWORD}"
+      # redis-cli 原生读取的认证环境变量：健康检查不拼接 -a，密码保持原样
+      REDISCLI_AUTH: "${REDIS_PASSWORD:?在 .env 设置 REDIS_PASSWORD}"
     volumes:
       - redis-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 20

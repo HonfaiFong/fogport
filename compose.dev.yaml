@@ -4,11 +4,15 @@
 #   首次 up 时由镜像内的 vendor 拷贝填充——全新 checkout 无需宿主 composer install 即可启动。
 #   依赖变更后在容器内执行 composer install，或 docker compose down -v 后重建该卷；
 # - HTTP / WS / PG / Redis 调试端口全部绑定 127.0.0.1，只暴露给本机；
-# - 开发 .env 以 bind mount 进入容器，Worker 启动时按 Dotenv 读取（.env 优先于进程环境）。
+# - 容器内 /app/.env 被占位空文件替换（docker/php/env.empty）：bind mount 仓库会带入宿主
+#   .env，而 Worker 的 Dotenv（Mutable）会让文件覆盖进程环境——那会与 postgres / redis
+#   初始化所用的 Compose 插值（宿主 shell 优先）分叉。占位后 app / migrate / PG / Redis
+#   全部使用同一组插值来源，合成冲突场景下实际目标一致（见 README 开发说明）。
 services:
   app:
     volumes:
       - ./:/app
+      - ./docker/php/env.empty:/app/.env:ro
       - vendor:/app/vendor
       - composer-cache:/root/.composer/cache
     ports:

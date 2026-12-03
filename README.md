@@ -22,7 +22,7 @@ docker compose -f compose.yaml -f compose.dev.yaml exec app php webman seas:seed
 
 已实现的接口见 `docs/specs/01-identity.md`（第三方登录 / 注册 / 刷新 / 退出 / `/me` / 绑定 / 注销）。第三方平台默认关闭（`IDENTITY_WECHAT_ENABLED` / `IDENTITY_QQ_ENABLED`），未开启时对应入口返回 `404`。
 
-**开发挂载说明**：dev 叠加把仓库 bind mount 到 `/app`，并用 named volume `vendor:/app/vendor` 遮蔽宿主 vendor——全新 checkout 直接 up 即可启动（vendor 首次由镜像拷入）。改动 `composer.json` 后在容器内执行 `composer install`，或 `docker compose -f compose.yaml -f compose.dev.yaml down -v` 重建卷。**Composer 安装钩子会覆盖入口文件**（webman-framework/console 的 Install 钩子会把上游骨架写回 `start.php`/`windows.php`/`webman`），本地重装依赖后执行 `git restore --worktree -- start.php webman windows.php`。
+**开发挂载说明**：dev 叠加把仓库 bind mount 到 `/app`，并用 named volume `vendor:/app/vendor` 遮蔽宿主 vendor——全新 checkout 直接 up 即可启动（vendor 首次由镜像拷入）。改动 `composer.json` 后在容器内执行 `composer install`，或 `docker compose -f compose.yaml -f compose.dev.yaml down -v` 重建卷。**Composer 安装钩子会覆盖入口文件**（webman-framework/console 的 Install 钩子会把上游骨架写回 `start.php`/`windows.php`/`webman`），本地重装依赖后执行 `git restore --worktree -- start.php webman windows.php`。容器内 `/app/.env` 被占位空文件替换（`docker/php/env.empty`）：`.env` 的值已由 Compose 注入进程环境，与 postgres / redis 初始化共用同一组插值（宿主 shell 的覆盖对三者一致生效），避免「PG 用宿主值、应用用文件值」分叉；编辑 `.env` 后需重新 `up` 使插值生效。
 
 ## 生产部署
 
