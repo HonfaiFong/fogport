@@ -5,6 +5,11 @@ declare(strict_types=1);
 namespace tests\Feature\Safety;
 
 use app\exception\ErrorCode;
+use app\Modules\Identity\Contract\UserBlockCheckerInterface;
+use app\Modules\Safety\Facade\SafetyFacadeInterface;
+use app\Modules\Safety\Service\BlockService;
+use app\Modules\Safety\Service\ModerationService;
+use app\Modules\Safety\Service\ReportService;
 use app\Modules\Safety\Service\TargetRegistry;
 use app\support\UuidV7;
 use Illuminate\Support\Facades\DB;
@@ -29,11 +34,28 @@ final class SafetyHttpBoundaryTest extends SafetyTestCase
     {
         parent::setUp();
         HttpKernel::boot();
-        // 生产装配的 TargetRegistry 是进程内单例：注册桩供真实控制器使用，并保留引用供登记目标
-        $registry = Container::get(TargetRegistry::class);
-        $registry->registerResolver('CAN', $this->httpCanResolver = new StubTargetResolver('CAN'));
-        $registry->registerResolver('COMMENT', new StubTargetResolver('COMMENT'));
-        $registry->registerResolver('CONVERSATION', new StubTargetResolver('CONVERSATION'));
+        // 生产装配的 TargetRegistry 是进程内单例：以同构的桩映射整体替换绑定（注册表无运行期注册入口），
+        // 保留 CAN 桩引用供登记目标。注册表无变更入口，因此还要重置已缓存它引用的单例
+        // （BlockService / ReportService 等），让 HTTP 路径按新映射重建。
+        $container = Container::getInstance();
+        $this->httpCanResolver = new StubTargetResolver('CAN');
+        $container->forgetInstance(TargetRegistry::class);
+        $container->instance(TargetRegistry::class, new TargetRegistry([
+            'CAN' => $this->httpCanResolver,
+            'COMMENT' => new StubTargetResolver('COMMENT'),
+            'CONVERSATION' => new StubTargetResolver('CONVERSATION'),
+        ]));
+        foreach ([BlockService::class, ReportService::class, ModerationService::class, SafetyFacadeInterface::class, UserBlockCheckerInterface::class] as $cached) {
+            $container->forgetInstance($cached);
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        // 恢复生产装配绑定，避免影响同进程后续测试
+        Container::getInstance()->forgetInstance(TargetRegistry::class);
+        require config_path('container.php');
+        parent::tearDown();
     }
 
     /** @throws Throwable */

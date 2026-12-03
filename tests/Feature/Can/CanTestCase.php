@@ -30,7 +30,7 @@ abstract class CanTestCase extends IdentityTestCase
         parent::setUp();
         HttpKernel::boot();
         $this->personas = IdentityTestApp::services()['personas'];
-        $this->blocks = new BlockService(new TargetRegistry());
+        $this->blocks = new BlockService(new TargetRegistry([]));
     }
 
     /** 走真实 HTTP 发布一个罐头（默认 REAL / PUBLIC），返回响应 data */

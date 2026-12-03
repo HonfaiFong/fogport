@@ -12,41 +12,38 @@ use app\Modules\Safety\Contract\TargetResolverInterface;
 use app\Modules\Safety\DTO\ResolvedTarget;
 
 /**
- * 载体（拉黑 / 举报目标）解析器与处置器注册表。
+ * 载体（拉黑 / 举报目标）解析器与处置器的固定映射表。
  *
  * 拉黑载体严格限制为 CAN / COMMENT / CONVERSATION：USER 类型公开主页不存在拉黑入口，
- * 在这里与入口校验双重拒绝。Can / Chat 模块在各自的组合根注册实现；
- * 未注册的载体按「目标不存在」404 处理，不区分未注册与已删除。
+ * 在这里与入口校验双重拒绝。映射在组合根（config/container.php）装配期一次性给定：
+ * Can / Chat 模块以惰性闭包提供真实解析（避免 Safety ↔ Can 构造环），构造时即校验
+ * 载体白名单——配置错误在 Worker 启动时暴露而不是等第一次请求。
  *
- * 本类无状态（注册发生在进程启动 / 装配期），进程内单例复用。
+ * 没有运行期注册入口：进程生命周期内映射不可变，未注册的载体按「目标不存在」404
+ * 处理，不区分未注册与已删除。测试替身以同样的构造参数装配（见 tests/Support）。
+ *
+ * 本类无状态（映射在装配期固定），进程内单例复用。
  */
 final class TargetRegistry
 {
     /** 只允许的拉黑 / 举报载体；绝对禁止 USER */
     public const array ALLOWED_TYPES = ['CAN', 'COMMENT', 'CONVERSATION'];
 
-    /** @var array<string, TargetResolverInterface> */
-    private array $resolvers = [];
-
-    /** @var array<string, ReportModerationHandlerInterface> */
-    private array $handlers = [];
-
     /**
-     * @throws InvalidArgumentException 载体类型不在白名单内（含 USER）
+     * @param array<string, TargetResolverInterface> $resolvers 载体 → 解析器（可传惰性解析闭包包装的实现）
+     * @param array<string, ReportModerationHandlerInterface> $handlers 载体 → 自动处置器（可缺省：无自动处置）
+     * @throws InvalidArgumentException 键不在载体白名单内（含 USER）
      */
-    public function registerResolver(string $targetType, TargetResolverInterface $resolver): void
-    {
-        self::assertAllowed($targetType);
-        $this->resolvers[$targetType] = $resolver;
-    }
-
-    /**
-     * @throws InvalidArgumentException 载体类型不在白名单内（含 USER）
-     */
-    public function registerHandler(string $targetType, ReportModerationHandlerInterface $handler): void
-    {
-        self::assertAllowed($targetType);
-        $this->handlers[$targetType] = $handler;
+    public function __construct(
+        private readonly array $resolvers,
+        private readonly array $handlers = [],
+    ) {
+        foreach (array_keys($resolvers) as $targetType) {
+            self::assertAllowed($targetType);
+        }
+        foreach (array_keys($handlers) as $targetType) {
+            self::assertAllowed($targetType);
+        }
     }
 
     /**

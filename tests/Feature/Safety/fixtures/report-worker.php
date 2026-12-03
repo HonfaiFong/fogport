@@ -34,36 +34,37 @@ while (microtime(true) < $startAt) {
 // 进程内的 CAN 桩：只解析当前测试目标（targetId → 底层真实用户）。
 // 键按小写登记：模拟 PostgreSQL 对 UUID 不区分大小写的匹配（ReportService 已把入参归一化为小写）
 $targets = [strtolower($input['target_id']) => $input['target_user_id']];
-$registry = new TargetRegistry();
-$registry->registerResolver('CAN', new readonly class($targets) implements TargetResolverInterface {
-    public function __construct(private array $targets)
-    {
-    }
+$registry = new TargetRegistry(
+    ['CAN' => new readonly class($targets) implements TargetResolverInterface {
+        public function __construct(private array $targets)
+        {
+        }
 
-    public function resolve(string $targetId, string $actorUserId): ?ResolvedTarget
-    {
-        $owner = $this->targets[$targetId] ?? null;
+        public function resolve(string $targetId, string $actorUserId): ?ResolvedTarget
+        {
+            $owner = $this->targets[$targetId] ?? null;
 
-        return $owner === null ? null : new ResolvedTarget($owner, 'CAN', $targetId, '并发测试罐头');
-    }
-});
-$registry->registerHandler('CAN', new readonly class($markFile) implements ReportModerationHandlerInterface {
-    public function __construct(private string $markFile)
-    {
-    }
+            return $owner === null ? null : new ResolvedTarget($owner, 'CAN', $targetId, '并发测试罐头');
+        }
+    }],
+    ['CAN' => new readonly class($markFile) implements ReportModerationHandlerInterface {
+        public function __construct(private string $markFile)
+        {
+        }
 
-    public function supportsAutoModeration(): bool
-    {
-        return true;
-    }
+        public function supportsAutoModeration(): bool
+        {
+            return true;
+        }
 
-    public function applyAutoModeration(string $targetId): ?string
-    {
-        file_put_contents($this->markFile, $targetId . "\n", FILE_APPEND | LOCK_EX);
+        public function applyAutoModeration(string $targetId): ?string
+        {
+            file_put_contents($this->markFile, $targetId . "\n", FILE_APPEND | LOCK_EX);
 
-        return 'SHADOW_HIDDEN';
-    }
-});
+            return 'SHADOW_HIDDEN';
+        }
+    }],
+);
 
 try {
     $result = (new ReportService($registry, $services['facade'], 100))

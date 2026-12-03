@@ -44,7 +44,7 @@ abstract class ChatTestCase extends CanTestCase
         $safety = $this->safetyFacade();
         $canChat = $this->canChatFacade();
         $this->personas = $services['personas'];
-        $this->blocks = new BlockService(new TargetRegistry());
+        $this->blocks = new BlockService(new TargetRegistry([]));
         $this->conversations = new ConversationService($services['facade'], $safety, $canChat);
         $this->messages = new MessageService($services['facade'], $safety, $this->conversations);
         // 队列插件键不随 TRUNCATE 清理：每个用例自清，防跨用例串扰

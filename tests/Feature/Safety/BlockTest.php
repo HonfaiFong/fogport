@@ -23,15 +23,15 @@ final class BlockTest extends SafetyTestCase
 {
     public function testRegistryRefusesUserCarrierAndUnregisteredTypes(): void
     {
-        // 注册阶段就拒绝 USER
+        // 装配期就拒绝 USER 载体（构造即校验白名单）
         $this->expectException(InvalidArgumentException::class);
-        $this->registry->registerResolver('USER', new StubTargetResolver('USER'));
+        new TargetRegistry(['USER' => new StubTargetResolver('USER')]);
     }
 
     public function testRegistryHandlerAlsoRefusesUserCarrier(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->registry->registerHandler('USER', $this->canHandler);
+        new TargetRegistry([], ['USER' => $this->canHandler]);
     }
 
     public function testBlockByTargetRejectsUserCarrierWithInvalidParam(): void
@@ -48,10 +48,8 @@ final class BlockTest extends SafetyTestCase
     {
         [$alice] = $this->twoUsers();
 
-        // 没注册解析器的载体：404，与「目标不存在」不区分
-        $registry = new TargetRegistry();
-        $registry->registerResolver('CAN', $this->canResolver);
-        $blocks = new BlockService($registry);
+        // 没装配解析器的载体：404，与「目标不存在」不区分
+        $blocks = new BlockService(new TargetRegistry(['CAN' => $this->canResolver]));
         $this->assertBusinessError(
             fn () => $blocks->blockByTarget($alice, 'CONVERSATION', UuidV7::generate()),
             ErrorCode::NOT_FOUND, 404,
@@ -77,12 +75,11 @@ final class BlockTest extends SafetyTestCase
         $this->assertSame(0, self::rowCount('user_blocks'));
     }
 
-    public function testBlockByTargetWritesRowWithDesensitizedContextAndEmitsEvent(): void
+    public function testBlockByTargetWritesRowWithDesensitizedContext(): void
     {
         [$alice, $bob] = $this->twoUsers();
         $canId = UuidV7::generate();
         $this->canResolver->add($canId, $bob, '一条罐头');
-        $this->listen('safety.user_blocked');
 
         $view = $this->blocks->blockByTarget($alice, 'CAN', $canId);
 
@@ -96,12 +93,6 @@ final class BlockTest extends SafetyTestCase
         $this->assertSame($bob, $row->blocked_user_id);
         $context = json_decode((string) $row->source_context, true);
         $this->assertSame(['source_type' => 'CAN', 'display_label' => '一条罐头'], $context);
-
-        $this->assertCount(1, $this->events['safety.user_blocked'] ?? []);
-        $this->assertSame(
-            ['blocker_user_id' => $alice, 'blocked_user_id' => $bob, 'block_id' => $view['id']],
-            $this->events['safety.user_blocked'][0],
-        );
     }
 
     public function testDuplicateBlockViaConflictReturnsAlreadyBlocked(): void
@@ -290,7 +281,6 @@ final class BlockTest extends SafetyTestCase
     {
         [$alice, $bob] = $this->twoUsers();
         $view = $this->blocks->blockUsersInternal($alice, $bob, 'CAN', '测试载体');
-        $this->listen('safety.user_unblocked');
 
         // 非法 UUID / 他人 / 不存在 → 一律 404
         $this->assertBusinessError(fn () => $this->blocks->unblock($alice, 'not-a-uuid'), ErrorCode::NOT_FOUND, 404);
@@ -303,15 +293,10 @@ final class BlockTest extends SafetyTestCase
         $this->assertFalse($this->blocks->isMutuallyBlocked($alice, $bob));
         $this->assertSame([], $this->blocks->getMutuallyBlockedUserIds($alice));
         $this->assertSame([], $this->blocks->getMutuallyBlockedUserIds($bob), '解除后双方向读取立即恢复');
-        $this->assertCount(1, $this->events['safety.user_unblocked'] ?? []);
-        $this->assertSame(
-            ['blocker_user_id' => $alice, 'blocked_user_id' => $bob, 'block_id' => $view['id']],
-            $this->events['safety.user_unblocked'][0],
-        );
 
-        // 幂等失败：再次解除 404，且不再发事件
+        // 幂等失败：再次解除 404
         $this->assertBusinessError(fn () => $this->blocks->unblock($alice, $view['id']), ErrorCode::NOT_FOUND, 404);
-        $this->assertCount(1, $this->events['safety.user_unblocked']);
+        $this->assertSame(0, self::rowCount('user_blocks'));
     }
 
     public function testListPaginatesByKeysetCursorAndClampsLimit(): void

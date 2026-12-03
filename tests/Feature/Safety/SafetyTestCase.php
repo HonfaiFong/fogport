@@ -49,11 +49,7 @@ abstract class SafetyTestCase extends IdentityTestCase
         // 加载真实 config（含 safety）并注册生产事件监听（如 identity.user_deleted 的清理监听器）
         HttpKernel::boot();
 
-        $this->registry = new TargetRegistry();
-        $this->blocks = new BlockService($this->registry);
-        $this->reports = new ReportService($this->registry, $this->facade, (int) config('safety.auto_moderation_threshold'));
-        $this->fingerprints = new DeviceFingerprintService(HttpKernel::FINGERPRINT_SECRET);
-
+        // 三载体的桩先建好再一次性装配进固定映射注册表（无运行期注册入口）
         $this->canResolver = new StubTargetResolver(Report::TARGET_CAN);
         $this->commentResolver = new StubTargetResolver(Report::TARGET_COMMENT);
         $this->conversationResolver = new StubTargetResolver(Report::TARGET_CONVERSATION);
@@ -61,7 +57,21 @@ abstract class SafetyTestCase extends IdentityTestCase
         $this->commentHandler = new StubModerationHandler(Report::TARGET_COMMENT);
         $this->conversationHandler = new StubModerationHandler(Report::TARGET_CONVERSATION);
         $this->conversationHandler->auto = false;
-        $this->registerStubTargets();
+        $this->registry = new TargetRegistry(
+            [
+                Report::TARGET_CAN => $this->canResolver,
+                Report::TARGET_COMMENT => $this->commentResolver,
+                Report::TARGET_CONVERSATION => $this->conversationResolver,
+            ],
+            [
+                Report::TARGET_CAN => $this->canHandler,
+                Report::TARGET_COMMENT => $this->commentHandler,
+                Report::TARGET_CONVERSATION => $this->conversationHandler,
+            ],
+        );
+        $this->blocks = new BlockService($this->registry);
+        $this->reports = new ReportService($this->registry, $this->facade, (int) config('safety.auto_moderation_threshold'));
+        $this->fingerprints = new DeviceFingerprintService(HttpKernel::FINGERPRINT_SECRET);
 
         $this->events = [];
         $this->listenerIds = [];
@@ -76,17 +86,6 @@ abstract class SafetyTestCase extends IdentityTestCase
         }
         $this->listenerIds = [];
         parent::tearDown();
-    }
-
-    /** 把三个载体的解析器与处置器注册进桩注册表 */
-    protected function registerStubTargets(): void
-    {
-        $this->registry->registerResolver(Report::TARGET_CAN, $this->canResolver);
-        $this->registry->registerResolver(Report::TARGET_COMMENT, $this->commentResolver);
-        $this->registry->registerResolver(Report::TARGET_CONVERSATION, $this->conversationResolver);
-        $this->registry->registerHandler(Report::TARGET_CAN, $this->canHandler);
-        $this->registry->registerHandler(Report::TARGET_COMMENT, $this->commentHandler);
-        $this->registry->registerHandler(Report::TARGET_CONVERSATION, $this->conversationHandler);
     }
 
     /** 捕获指定事件（登记到进程事件表，tearDown 注销） */
