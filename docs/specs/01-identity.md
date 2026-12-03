@@ -26,7 +26,7 @@
 | `avatar_key` 读写 | 未开放。`PATCH /me` 拒绝 `avatar_key`，出站也不输出；对象存储链路能验证归属后再开放 |
 | 昵称 / 头像来源 | 不拉取第三方昵称头像。昵称默认「雾港用户」，默认头像由客户端内置 |
 | 账号合并 | 不做。同一第三方身份只能属于一个账号：绑定到其他账号的身份返回 409；注册撞上同一身份时复用已建立的账号（见 4.1） |
-| 注销时清理 Can / Chat 数据 | 未实现。这些模块尚无数据。设计清理流程时须遵守[跨模块数据边界](00-conventions.md#模块边界与-facade) |
+| 注销时清理 Can / Chat 数据 | **待决，未实施**。Can / Chat / 点赞 / 举报等记录当前全部保留（见 4.3 注销保留矩阵）；未获产品决定前不实施任何跨模块批量删除或级联 |
 | QQ 重新验证的强度 | 见 4.4。服务端只能验证 `access_token` 有效，不能证明用户刚在平台重新授权 |
 
 ## 2. 数据模型
@@ -139,9 +139,38 @@ Claims 只有 `iss / aud / sub / sid / iat / exp`。`firebase/php-jwt` 只校验
 
 ### 4.3 注销
 
-- 已登录：先 `POST /auth/reauth/{provider} {challenge, 凭据, action: "delete"}` 拿到声明为注销的 `reauth_ticket`，再 `DELETE /me {reauth_ticket}` → 204。为绑定签发的票据不能用于注销。`DELETE FROM users` 由外键级联在同一事务内清理分身、绑定、设备推送关联与全部会话。事务提交后发布 `identity.user_deleted`（`{user_id}`），Safety 监听清理双向拉黑关系；其他模块的反向联动按[提交后事件清单](00-conventions.md#提交后事件)扩展。
-- 被封禁（无法登录）：`POST /auth/social/challenges {purpose: "delete"}` → `POST /auth/deletion/requests {provider, challenge, 凭据}` → `deletion_ticket` → `POST /auth/deletion/confirm {deletion_ticket}` → 204。只对封禁账号发放，全程不签发会话。
+**入口与复核**
+
+- 已登录：先 `POST /auth/reauth/{provider} {challenge, 凭据, action: "delete"}` 拿到声明为注销的 `reauth_ticket`，再 `DELETE /me {reauth_ticket}` → 204。为绑定签发的票据不能用于注销。票据先于删除事务消费；删除事务在 `users` 行锁后按与绑定相同的复核顺序复核**账号资格与会话仍有效**（`assertNotBanned` → `lockActiveSession`）——票据消费与拿锁之间会话被退出 / 全端吊销时按现有 401 `TOKEN_REVOKED` 语义拒绝，账号 / 会话 / 绑定不被删除、不发注销事件；账号刚被封禁时按 403 `ACCOUNT_BANNED` 拒绝（此后走封禁注销入口）。`DELETE FROM users` 由外键级联在同一事务内清理分身、绑定、设备推送关联与全部会话。事务提交后发布 `identity.user_deleted`（`{user_id}`），Safety 监听清理双向拉黑关系。
+- 被封禁（无法登录）：`POST /auth/social/challenges {purpose: "delete"}` → `POST /auth/deletion/requests {provider, challenge, 凭据}` → `deletion_ticket` → `POST /auth/deletion/confirm {deletion_ticket}` → 204。只对封禁账号发放，全程不签发会话，**删除事务内不做会话复核**（没有会话）。解封后已签发的注销票据是否继续有效是待决产品项；在此之前票据本身不校验账号状态。
 - 正常账号注销后，同一外部身份可领取注册票据并显式注册取得新 UUID。封禁账号注销时先保留现有生效标记并补齐缺失或已过期的标记，再级联删除账号数据。生效标记会阻止领取注册票据、提交旧票据和绑定到其他账号。
+
+**注销保留矩阵（当前行为，跨模块数据保留是现行契约）**
+
+Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、推送设备、会话）。Can / Chat / Safety 的表对 `users` 零外键，**注销不删除任何内容记录**；作者身份经 `AuthorPresenter` 兜底渲染为「已注销用户」（真身 `user_id` 出站为 `null`，分身资料取软删/缺失兜底，`avatar_code` / `mood_tag` 为 `null`）。
+
+| 记录 | 保留 | 展示 / 计数 | 后续交互（当前行为） |
+| --- | --- | --- | --- |
+| 罐头 `cans` | 保留 | 列表 / 详情 / 捞罐池继续可见，作者显示「已注销用户」 | 拉黑关系清理后仍可被他人捞取、评论、点赞 |
+| 评论 `comments` | 保留（participants 行保留） | 正常 / 折叠状态不变，作者显示「已注销用户」 | 可继续被引用（同罐 scoped_token 不变）与回复 |
+| 点赞 `can_likes` | 保留 | `like_count` 不变 | 已注销用户不可能再产生新点赞（会话已删） |
+| 私聊 `conversations` / `messages` | 保留 | 会话列表对端显示「已注销用户」，历史消息可读 | 发送仍可入库但永无对端；**拉黑关系被 Safety 清理后，可从已注销作者的罐头/评论重新发起私聊**（授权查 PG 真值，拉黑已不存在） |
+| 捞罐池投影 | 保留 | ZSET 分值随打分公式自然衰减，由定时修剪收敛 | 罐头若被硬删，`projectById` 无法得到 `sea_id`，必须单独 ZREM（见待决矩阵） |
+| 举报 `reports` | 保留 | 举报与处置记录按举报留存契约归档 | 不因注销回滚 |
+| 双向拉黑 `user_blocks` | **删除**（`identity.user_deleted` 提交后 Safety 清理） | 不再展示 | 拉黑隔离随之消失——这是「历史聊天可重现」的根因，见下 |
+
+**待决矩阵（未获产品决定前不实施；不作为默认行为）**
+
+| 待决项 | 影响与建议方向 |
+| --- | --- |
+| 公开罐头是否继续入池与可交互 | 若选择下架：注销时或展示时过滤作者已删除的罐头；入池移除需要按 `sea_id` 逐条 ZREM（硬删路径拿不到 `sea_id`，需注销时先查再删或维护投影） |
+| 评论引用与折叠历史 | 若选择隐藏评论：列表出站过滤 `author_user_id` 已删除的行会改变分页游标语义，建议展示层过滤而非删除 |
+| 点赞计数 | 若选择清零：跨模块事务（Can 表 + 计数列），需锁父罐行；建议保留计数（当前行为） |
+| Chat 历史 | 若选择强一致清理：删除会话 / 消息要覆盖存量、锁顺序（用户对咨询锁 → 会话行）与并发新写入（发送中的会话行锁、提交后投影），并把「从注销作者内容重新发起私聊」一并堵住（fromContent 增加目标用户存在性校验即可，无需工作流引擎） |
+| 举报归档与删除时间点 | 建议保留全部举报记录至法定期限（现行），删除动作与举报审计解耦 |
+| 封禁票据解封后是否有效 | 若决定「解封即作废未用票据」：票据消费时回查账号状态即可；当前按票据自身 TTL（300s）处理 |
+
+若未来把强一致清理纳入注销事务，必须同步验证：存量数据规模与分批、锁顺序（`users` → 用户对咨询锁 → 各模块行）、注销与并发写入的交错（复用现有公开边界与用户对锁协议），以及 Redis 投影（池 / seen / 会话水位）的提交后一致性——不需要工作流引擎。
 
 ### 4.4 重新验证策略与 QQ 凭据强度
 
