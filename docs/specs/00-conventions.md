@@ -26,7 +26,7 @@ Safety 模块的并发约定：
 
 | 表 | 约定 |
 | --- | --- |
-| `user_blocks` | 写入不加行锁，靠复合主键唯一约束兜底：Eloquent `create()` 捕获 `UniqueConstraintViolationException` 映射为 409（已拉黑幂等）。双向拉黑判定直查 PostgreSQL（无缓存层）；提交后广播 `safety.user_blocked` / `safety.user_unblocked` 事件 |
+| `user_blocks` | 同一真实用户对与 Chat 共用 PG 事务咨询锁 `DbLock::advisoryXactLock("user-pair:{较小 id}|{较大 id}")`（`SafetyFacadeInterface::lockUserPair()`，与载体 pair_key 的来源域区分）：拉黑写入（复合主键唯一约束兜底 409）、解除拉黑（先非锁定读取定位用户对，拿锁后复核本人记录再删）与 Chat 的建聊 / 发送 / 亮相 / 已读在同一锁协议内串行；双向拉黑判定直查 PostgreSQL（无缓存层）；提交后广播 `safety.user_blocked` / `safety.user_unblocked` 事件。Chat 侧锁顺序：用户对咨询锁 → 发起方 `users` → `personas` → `cans` / `conversations` 行锁 → 写成员 / 消息（详见 [Chat 并发约定](05-chat.md#5-锁协议与事务边界chat--safety-共用)） |
 | `reports` | 举报与异步机审在 `DB::transaction()` 事务体开头调用 `app\support\DbLock::advisoryXactLock("{target_type}:{target_id}")`（PostgreSQL 事务级咨询锁，事务提交或回滚时自动释放；`target_id` 经 HTTP / 队列入口验证并小写归一化，锁键不因大小写分裂），串行同一目标的举报写入、阈值判定与异步机审（`ModerationService` 共用同一锁键），多进程并发下自动处置精确触发一次；重复举报靠 `(reporter_id, target_type, target_id)` 唯一约束兜底为 409 |
 
 Can 模块的并发约定（发言写路径锁顺序 `users` → `personas` → `cans` → `can_participants` / `comments` / `can_likes`）：
@@ -48,8 +48,8 @@ Can 模块的并发约定（发言写路径锁顺序 `users` → `personas` → 
 | `identity.session_revoked` | `{user_id, sid, reason}` | Identity 单会话退出 |
 | `identity.user_sessions_revoked` | `{user_id, sid: null, reason}` | Identity 全端退出、封禁、注销 |
 | `identity.user_deleted` | `{user_id}` | Identity 账号注销提交后；Safety 监听清理双向拉黑 |
-| `safety.user_blocked` | `{blocker_user_id, blocked_user_id, block_id}` | Safety 拉黑提交后；Chat 监听关闭活跃私聊（待 Chat） |
-| `safety.user_unblocked` | `{blocker_user_id, blocked_user_id, block_id}` | Safety 解除拉黑提交后 |
+| `safety.user_blocked` | `{blocker_user_id, blocked_user_id, block_id}` | Safety 拉黑提交后；Chat 监听据当前关系封闭该用户对的活跃私聊 |
+| `safety.user_unblocked` | `{blocker_user_id, blocked_user_id, block_id}` | Safety 解除拉黑提交后；Chat 监听据当前关系在最后一个方向解除时恢复原会话 |
 | `safety.content_auto_moderated` | `{target_type, target_id, action}` | Safety 举报达阈值自动处置提交后；Can 监听移出捞罐池（待 Can） |
 
 ## 运行时

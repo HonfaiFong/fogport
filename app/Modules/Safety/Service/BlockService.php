@@ -8,6 +8,7 @@ use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Safety\Model\UserBlock;
 use app\Modules\Safety\Presenter\BlockPresenter;
+use app\support\DbLock;
 use app\support\KeysetCursor;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
@@ -20,8 +21,10 @@ use Webman\Event\Event;
 /**
  * 穿透马甲拉黑：写入、列表、解除、注销清理与双向判定。
  *
- * 并发约定：写入走 Eloquent 模型创建，复合主键冲突由 UniqueConstraintViolationException 映射为 409。
- * 事件一律 DB::afterCommit()；事务内禁止任何 Redis I/O。
+ * 并发约定：同一真实用户对的拉黑写入与解除拉黑，和 Chat 的建聊 / 发送 / 亮相 / 已读
+ * 共用一把 PG 事务咨询锁（lockUserPair，键为排序后的用户对，与载体 pair_key 域区分），
+ * 在 DB::transaction() 事务体开头获取，事务提交或回滚时自动释放；重复拉黑靠复合主键
+ * 唯一约束兜底 409。事件一律 DB::afterCommit()；事务内禁止任何 Redis I/O。
  * 判定直查 PostgreSQL（PostgreSQL 的 UUID 比较不区分大小写，入参一律先小写归一化，
  * 保证大写形式访问与全小写等价）：无缓存层，读写同源，不存在缓存一致性问题。
  * 本服务无状态（不持连接），容器装配 singleton。
@@ -49,15 +52,11 @@ final readonly class BlockService
         return $this->blockUsersInternal($actorUserId, $resolved->targetUserId, $resolved->sourceType, $resolved->displayLabel);
     }
 
-    /**
-     * 直接写入一条拉黑关系（内部写入与测试入口）。载体解析语义由调用方负责。
-     *
-     * @return array BlockPresenter 白名单视图
-     * @throws BusinessException 自拉黑 30003 / 重复拉黑 30002
-     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
-     */
+    /** 直接写入一条拉黑关系（内部写入与测试入口）。载体解析语义由调用方负责。 */
     public function blockUsersInternal(string $blockerUserId, string $blockedUserId, string $sourceType, string $displayLabel): array
     {
+        $blockerUserId = strtolower($blockerUserId);
+        $blockedUserId = strtolower($blockedUserId);
         if ($blockerUserId === $blockedUserId) {
             throw new BusinessException(ErrorCode::CANNOT_BLOCK_SELF, '不能拉黑自己', 400);
         }
@@ -65,6 +64,8 @@ final readonly class BlockService
         try {
             /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
             $block = DB::transaction(function () use ($blockerUserId, $blockedUserId, $sourceType, $displayLabel): UserBlock {
+                // 与 Chat 建聊 / 发送共用同一把用户对咨询锁，串行拉黑与会话写路径（提交或回滚自动释放）
+                self::lockUserPair($blockerUserId, $blockedUserId);
                 $id = UuidV7::generate();
                 $block = UserBlock::query()->create([
                     'id' => $id,
@@ -92,6 +93,17 @@ final readonly class BlockService
         }
 
         return BlockPresenter::render($block);
+    }
+
+    /**
+     * 同一真实用户对的 PG 事务咨询锁：Chat 与 Safety 共用的锁协议入口。
+     * 键为排序后的用户对（小写），与拉黑 / 会话的载体 pair_key 来源域区分。
+     * 必须在 DB::transaction() 事务体内调用，随事务结束自动释放。
+     */
+    public function lockUserPair(string $userA, string $userB): void
+    {
+        [$min, $max] = self::orderedPair($userA, $userB);
+        DbLock::advisoryXactLock("user-pair:$min|$max");
     }
 
     /**
@@ -126,23 +138,28 @@ final readonly class BlockService
     }
 
     /**
-     * 解除拉黑：只认发起者本人的记录，按 id 删除；提交后广播事件。
+     * 解除拉黑：先非锁定读取定位用户对（取得锁键），拿用户对锁后用单条带本人条件与 ID 的
+     * Eloquent DELETE 删除（影响行数为 0 即已被并发解除，按原口径 404）；提交后广播事件。
      *
      * @throws BusinessException 非法 UUID / 不存在 / 非本人 404
-     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
+     * @noinspection PhpUnhandledExceptionInspection Illuminate 事务自动回滚后，异常交给全局异常处理器。
      */
     public function unblock(string $actorUserId, string $blockId): void
     {
         if (strlen($blockId) !== 36 || !Uuid::isValid($blockId)) {
             throw new BusinessException(ErrorCode::NOT_FOUND, '拉黑记录不存在', 404);
         }
+        $actorUserId = strtolower($actorUserId);
+        // 非锁定预读只为定位用户对（锁键）；记录的存续与归属由锁内的条件 DELETE 复核
+        $blockedUserId = UserBlock::query()->blockedBy($actorUserId)->whereKey($blockId)->value('blocked_user_id')
+            ?? throw new BusinessException(ErrorCode::NOT_FOUND, '拉黑记录不存在', 404);
 
-        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
-        DB::transaction(function () use ($actorUserId, $blockId): void {
-            $block = UserBlock::query()->blockedBy($actorUserId)->whereKey($blockId)->lockForUpdate()->first()
-                ?? throw new BusinessException(ErrorCode::NOT_FOUND, '拉黑记录不存在', 404);
-            $blockedUserId = $block->blocked_user_id;
-            $block->delete();
+        /** @noinspection PhpUnhandledExceptionInspection Illuminate 事务自动回滚后，异常交给全局异常处理器。 */
+        DB::transaction(function () use ($actorUserId, $blockedUserId, $blockId): void {
+            self::lockUserPair($actorUserId, $blockedUserId);
+            if (UserBlock::query()->blockedBy($actorUserId)->whereKey($blockId)->delete() === 0) {
+                throw new BusinessException(ErrorCode::NOT_FOUND, '拉黑记录不存在', 404);
+            }
 
             DB::afterCommit(function () use ($actorUserId, $blockedUserId, $blockId): void {
                 Event::emit('safety.user_unblocked', [
@@ -199,6 +216,14 @@ final readonly class BlockService
             $candidateIds,
             static fn (string $candidate): bool => !isset($blocked[strtolower($candidate)]),
         ));
+    }
+
+    /** 用户对归一化为 [小, 大]：锁键与配对比较统一按小写字节序 */
+    private static function orderedPair(string $userA, string $userB): array
+    {
+        [$userA, $userB] = [strtolower($userA), strtolower($userB)];
+
+        return strcasecmp($userA, $userB) <= 0 ? [$userA, $userB] : [$userB, $userA];
     }
 
     /**

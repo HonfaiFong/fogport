@@ -58,6 +58,8 @@ final class ErrorCode
     public const int SEQ_CONFLICT = 50003;
     // 50004 原为建连票据错误，编号保留。
     public const int FLASH_QUEUE_EMPTY = 50005;
+    /** 重复建聊时所选初始身份与会话既有成员身份不一致（409） */
+    public const int CONVERSATION_IDENTITY_LOCKED = 50006;
 
     // ===== Notification 6xxxx =====
     public const int PUSH_TOKEN_INVALID = 60001;

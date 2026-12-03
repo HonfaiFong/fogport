@@ -157,7 +157,7 @@ fogport/
 * **`Can`**：可依赖 `Identity`（校验分身归属、调用脱敏渲染）、`Safety`（内容初筛、过滤双向拉黑）。
 * **`Chat`**：可依赖 `Identity`、`Safety`、`Can`（通过罐头/评论 ID 反查底层目标用户与分身标识）。
 * **`Notification`**：仅监听 `webman/event` 事件，只读 `Identity` 的设备推送 Token。
-* **反向联动**：按提交后事件契约处理，例如规划中的 `safety.user_blocked` 由 `Chat` 监听并关闭活跃私聊。[Facade 与事件规范](docs/specs/00-conventions.md)
+* **反向联动**：按提交后事件契约处理，例如 `safety.user_blocked` 由 `Chat` 监听并按当前关系封闭活跃私聊（已随文字私聊落地，详见[Chat 规范](docs/specs/05-chat.md)）。[Facade 与事件规范](docs/specs/00-conventions.md)
 
 ### 3.3 Webman 底座 + Laravel 风格业务逻辑规范
 

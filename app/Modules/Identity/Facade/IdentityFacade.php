@@ -104,6 +104,34 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
         );
     }
 
+    public function renderConversationPeersBatch(array $specs): array
+    {
+        // 亮相成员批量读真身；未亮相分身成员批量读分身（含软删除：历史按删除前资料展示）
+        $userIds = [];
+        $personaIds = [];
+        foreach ($specs as $spec) {
+            if ($spec['revealed']) {
+                $userIds[] = strtolower($spec['user_id']);
+            } elseif (self::isUuid((string) ($spec['persona_id'] ?? ''))) {
+                $personaIds[] = strtolower((string) $spec['persona_id']);
+            }
+        }
+
+        $users = $userIds === [] ? [] : User::query()
+            ->whereKey(array_unique($userIds))->get(['id', 'nickname', 'is_guardian'])->keyBy('id');
+        $personas = $personaIds === [] ? [] : Persona::query()
+            ->whereKey(array_unique($personaIds))->get(['id', 'alias_name', 'avatar_code', 'mood_tag'])->keyBy('id');
+
+        return array_map(
+            fn (array $spec): array => AuthorPresenter::renderConversationPeer(
+                $spec['revealed'],
+                $users[strtolower($spec['user_id'])] ?? null,
+                $personas[strtolower((string) ($spec['persona_id'] ?? ''))] ?? null,
+            ),
+            $specs,
+        );
+    }
+
     public function assertCanSpeak(string $userId): void
     {
         $user = User::query()->find($userId) ?? self::userNotFound();

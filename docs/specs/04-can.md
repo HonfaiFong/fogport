@@ -165,7 +165,8 @@
 - 处置器在原举报事务内以带前置条件的原子更新执行状态迁移：CAN `PUBLIC → SHADOW_HIDDEN`、
   COMMENT `NORMAL → FOLDED`（先锁父罐再动评论，折叠时同事务原子递减 `reply_count`）；
   目标状态不符时返回 null，举报保留有效状态等待人工复核。
-- `CONVERSATION` 载体仍由 Chat 里程碑注册（当前按「目标不存在」404）。
+- `CONVERSATION` 载体解析器已由 Chat 模块在组合根注册（会话存在且举报者是成员即解析出底层
+  对端，不做拉黑过滤——拉黑后历史仍可举报；无自动处置器，见 [Chat](05-chat.md#7-safety-conversation-载体)）。
 
 ## 6. 配置与限流（`config/can.php`）
 

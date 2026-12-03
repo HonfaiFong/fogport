@@ -8,6 +8,7 @@
  * 避免模块之间直接依赖。
  */
 use app\Modules\Can\Listener\ProjectPoolOnContentModerated;
+use app\Modules\Chat\Listener\SyncConversationStatusOnBlockRelation;
 use app\Modules\Safety\Listener\CleanupBlocksOnUserDeleted;
 use app\support\Realtime\KickListener;
 
@@ -18,8 +19,8 @@ return [
     'identity.user_deleted' => [CleanupBlocksOnUserDeleted::class, 'handle'],
     // Can 监听众包自动处置提交后维护捞罐池：CAN 暗隐藏移出池，COMMENT 折叠重算父罐投影
     'safety.content_auto_moderated' => [ProjectPoolOnContentModerated::class, 'handle'],
-    // 待对应模块实现后启用：
-    // 'safety.user_blocked' => [
-    //     [app\Modules\Chat\Listener\CloseConversationOnBlock::class, 'handle'],
-    // ],
+    // Chat 监听拉黑联动：两个事件进入同一处理器，用户对锁内据当前真值收敛会话状态
+    //（任一方向拉黑封闭、最后方向解除恢复，事件乱序 / 陈旧重放最终一致）
+    'safety.user_blocked' => [SyncConversationStatusOnBlockRelation::class, 'handle'],
+    'safety.user_unblocked' => [SyncConversationStatusOnBlockRelation::class, 'handle'],
 ];

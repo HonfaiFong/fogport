@@ -26,6 +26,13 @@ interface SafetyFacadeInterface
     /** 敏感词初筛：命中抛 400 CONTENT_BLOCKED，文案固定不回显命中词 */
     public function assertTextSafe(string $text): void;
 
+    /**
+     * 同一真实用户对的 PG 事务咨询锁（Chat 与 Safety 共用的锁协议，键与载体 pair_key 域区分）：
+     * 必须在 DB::transaction() 事务体开头调用，事务提交或回滚时自动释放。
+     * 拉黑 / 解除拉黑与 Chat 的建聊、发送、亮相、已读共用这把锁串行同一用户对。
+     */
+    public function lockUserPair(string $userA, string $userB): void;
+
     /** 设备是否命中生效封禁（未解封且未过期；expires_at 为 NULL 表示永久） */
     public function isDeviceBanned(string $deviceId): bool;
 

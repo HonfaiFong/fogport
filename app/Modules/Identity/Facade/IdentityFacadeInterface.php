@@ -24,6 +24,16 @@ interface IdentityFacadeInterface
      */
     public function renderAuthorsBatch(array $specs): array;
 
+    /**
+     * 会话对端批量渲染（输入键与顺序保留）：revealed 为 true 渲染真身白名单，
+     * 否则渲染分身白名单（只含 mode/display_name/avatar_code/mood_tag，
+     * 绝不携带底层 user_id / persona_id / 跨场景标识）。
+     *
+     * @param array<array-key, array{revealed: bool, user_id: string, persona_id?: string|null}> $specs
+     * @return array<array-key, array>
+     */
+    public function renderConversationPeersBatch(array $specs): array;
+
     public function assertCanSpeak(string $userId): void;
 
     /** 正常和禁言账号均可登录；已注销或被封禁的账号返回 false。 */

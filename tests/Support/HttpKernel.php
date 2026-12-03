@@ -87,6 +87,8 @@ final class HttpKernel
             'PUSH_API_LISTEN' => self::PUSH_API_LISTEN,
             'PUSH_APP_KEY' => self::PUSH_APP_KEY,
             'PUSH_APP_SECRET' => self::PUSH_APP_SECRET,
+            // 模拟 consumer_fast 已启用的部署：实时提醒投递的积压开关按此环境变量裁决
+            'QUEUE_FAST_ENABLED' => 'true',
         ]);
 
         InterceptLogs::default();

@@ -55,8 +55,8 @@ abstract class IdentityTestCase extends TestCase
         parent::setUp();
         IdentityTestApp::boot();
         static::migrate();
-        // 封禁标记、Safety 与 Can 的表都故意不关联 users（跨模块零外键），必须独立清空。
-        DB::statement('TRUNCATE TABLE users, banned_identity_markers, user_blocks, reports, banned_fingerprints, seas, cans, can_participants, comments, can_likes CASCADE');
+        // 封禁标记、Safety、Can 与 Chat 的表都故意不关联 users（跨模块零外键），必须独立清空。
+        DB::statement('TRUNCATE TABLE users, banned_identity_markers, user_blocks, reports, banned_fingerprints, seas, cans, can_participants, comments, can_likes, conversations, conversation_members, messages CASCADE');
 
         $services = IdentityTestApp::services();
         [

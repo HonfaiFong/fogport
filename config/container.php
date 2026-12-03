@@ -10,6 +10,8 @@
  * 控制器在 app.controller_reuse=false 下每请求经 make() 重建，构造函数依赖由本容器自动装配。
  */
 
+use app\Modules\Can\Facade\CanChatFacade;
+use app\Modules\Can\Facade\CanChatFacadeInterface;
 use app\Modules\Can\Service\CanModerationHandler;
 use app\Modules\Can\Service\CanPool;
 use app\Modules\Can\Service\CanService;
@@ -18,6 +20,10 @@ use app\Modules\Can\Service\CommentModerationHandler;
 use app\Modules\Can\Service\CommentService;
 use app\Modules\Can\Service\CommentTargetResolver;
 use app\Modules\Can\Service\LikeService;
+use app\Modules\Chat\Service\ChatRealtimeService;
+use app\Modules\Chat\Service\ConversationService;
+use app\Modules\Chat\Service\ConversationTargetResolver;
+use app\Modules\Chat\Service\MessageService;
 use app\Modules\Identity\Contract\UserBlockCheckerInterface;
 use app\Modules\Identity\Facade\IdentityFacade;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
@@ -59,7 +65,8 @@ $container->singleton(IdentityFacadeInterface::class, IdentityFacade::class);
 $container->singleton(TargetRegistry::class, static function (Container $container): TargetRegistry {
     $registry = new TargetRegistry();
     // CAN / COMMENT 载体由 Can 模块提供真实解析与处置：闭包惰性解析服务，装配期不实例化，
-    // 避免 Safety ↔ Can 构造环；未注册的 CONVERSATION 载体仍按「目标不存在」404。
+    // 避免 Safety ↔ Can 构造环；CONVERSATION 载体由 Chat 提供解析（只落库待人工复核，
+    // 无自动处置器）。未注册的载体仍按「目标不存在」404。
     $registry->registerResolver('CAN', new CanTargetResolver(
         static fn (): CanService => $container->get(CanService::class),
     ));
@@ -69,6 +76,7 @@ $container->singleton(TargetRegistry::class, static function (Container $contain
         static fn (): SafetyFacadeInterface => $container->get(SafetyFacadeInterface::class),
     ));
     $registry->registerHandler('COMMENT', new CommentModerationHandler());
+    $registry->registerResolver('CONVERSATION', new ConversationTargetResolver());
 
     return $registry;
 });
@@ -125,6 +133,25 @@ $container->singleton(CommentService::class, static function (Container $contain
 });
 $container->singleton(LikeService::class);
 $container->singleton(CommentModerationHandler::class);
+// Chat 无状态服务：CanChatFacade（复用 Can 可见性唯一实现）、会话 / 消息读写与实时提醒
+$container->singleton(CanChatFacadeInterface::class, static function (Container $container): CanChatFacade {
+    return new CanChatFacade($container[CanService::class]);
+});
+$container->singleton(ConversationService::class, static function (Container $container): ConversationService {
+    return new ConversationService(
+        $container[IdentityFacadeInterface::class],
+        $container[SafetyFacadeInterface::class],
+        $container[CanChatFacadeInterface::class],
+    );
+});
+$container->singleton(MessageService::class, static function (Container $container): MessageService {
+    return new MessageService(
+        $container[IdentityFacadeInterface::class],
+        $container[SafetyFacadeInterface::class],
+        $container[ConversationService::class],
+    );
+});
+$container->singleton(ChatRealtimeService::class);
 
 // ---- 请求级绑定：每次解析现取现用，不跨请求持有连接 ----
 // Redis::connection() 每次解析时从连接池获取当前请求可用的连接，严禁在单例里缓存返回值。

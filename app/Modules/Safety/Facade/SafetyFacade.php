@@ -42,6 +42,11 @@ final readonly class SafetyFacade implements SafetyFacadeInterface
         $this->sensitiveWords->assertTextSafe($text);
     }
 
+    public function lockUserPair(string $userA, string $userB): void
+    {
+        $this->blocks->lockUserPair($userA, $userB);
+    }
+
     public function isDeviceBanned(string $deviceId): bool
     {
         return $this->fingerprints->isDeviceBanned($deviceId);
