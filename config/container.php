@@ -116,6 +116,7 @@ $container->singleton(CanPool::class, static function (Container $container): Ca
         $container[IdentityFacadeInterface::class],
         $container[SafetyFacadeInterface::class],
         (int) ($pool['candidate_batch'] ?? 200),
+        (int) ($pool['candidate_batches'] ?? 3),
         (int) ($pool['seen_ttl_seconds'] ?? 604800),
         (int) ($pool['keep_top'] ?? 5000),
         (int) ($pool['restore_window_minutes'] ?? 120),

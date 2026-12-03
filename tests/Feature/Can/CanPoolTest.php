@@ -47,8 +47,8 @@ final class CanPoolTest extends CanTestCase
         $facade = $this->facade;
         $safety = Container::get(SafetyFacadeInterface::class);
         $secret = HttpKernel::SCOPED_TOKEN_SECRET;
-        // 小参数便于断言：候选 200 / seen TTL 7 天 / 每海保留 5 条 / 恢复窗口 120 分钟
-        $this->pool = new CanPool($facade, $safety, 200, 604800, 5, 120);
+        // 小参数便于断言：每批候选 200 / 最多 3 批 / seen TTL 7 天 / 每海保留 5 条 / 恢复窗口 120 分钟
+        $this->pool = new CanPool($facade, $safety, 200, 3, 604800, 5, 120);
         $this->cans = new CanService($facade, $safety, $this->pool, $secret);
         $this->comments = new CommentService($facade, $safety, $this->cans, $this->pool, $secret);
         $this->reports = new ReportService(Container::get(TargetRegistry::class), $facade, (int) config('safety.auto_moderation_threshold'));
@@ -176,6 +176,117 @@ final class CanPoolTest extends CanTestCase
         $this->assertNotNull($this->pool->pick($carol['id'], 1), '不同用户各自去重');
     }
 
+
+    /** 小容量池（每批 2、最多 3 批，总扫描预算 6）便于逐批断言 */
+    private function smallPool(): CanPool
+    {
+        return new CanPool(
+            $this->facade,
+            Container::get(SafetyFacadeInterface::class),
+            2,
+            3,
+            604800,
+            5,
+            120,
+        );
+    }
+
+    /** 首批全部已捞过（seen）时在总预算内推进下一批，而不是按耗尽返回 */
+    public function testPickAdvancesToNextBatchWhenFirstBatchIsFullySeen(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool();
+        $a = $this->cans->createCan($author['id'], 1, '最旧', 'REAL', null)['id'];
+        $b = $this->cans->createCan($author['id'], 1, '次新', 'REAL', null)['id'];
+        $c = $this->cans->createCan($author['id'], 1, '最新', 'REAL', null)['id'];
+
+        // 分数从新到旧递减：第一批 = {c, b}，第二批 = {a}
+        $first = $pool->pick($reader['id'], 1);
+        $second = $pool->pick($reader['id'], 1);
+        $this->assertNotNull($first);
+        $this->assertNotNull($second);
+        $this->assertEqualsCanonicalizing([$b, $c], [$first['id'], $second['id']], '前两捞消费完第一批');
+
+        $third = $pool->pick($reader['id'], 1);
+        $this->assertNotNull($third, '第一批全部已 seen 时必须推进到第二批');
+        $this->assertSame($a, $third['id'], '第三捞拿到第二批候选');
+
+        // 滑动 TTL：认领续期后整集合仍在 7 天窗口内
+        $ttl = (int) IdentityTestApp::redis()->command('ttl', [CanPool::seenKey($reader['id'])]);
+        $this->assertGreaterThan(0, $ttl);
+        $this->assertLessThanOrEqual(604800, $ttl);
+    }
+
+    /** 首批全部被 PG 过滤（拉黑作者）时推进下一批；被过滤的候选不进 seen */
+    public function testPickAdvancesWhenFirstBatchIsFullyFilteredByPg(): void
+    {
+        $author = $this->makeCanUser();
+        $blocked = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool();
+        $redis = IdentityTestApp::redis();
+
+        // 合法罐最旧（分数最低，落第二批）；两个拉黑作者的罐更新（霸占第一批）
+        $good = $this->cans->createCan($author['id'], 1, '合法罐', 'REAL', null)['id'];
+        $this->cans->createCan($blocked['id'], 1, '黑名单罐一', 'REAL', null);
+        $this->cans->createCan($blocked['id'], 1, '黑名单罐二', 'REAL', null);
+        $this->blocks->blockUsersInternal($reader['id'], $blocked['id'], 'CAN', '一条罐头');
+
+        $item = $pool->pick($reader['id'], 1);
+        $this->assertNotNull($item, '首批全被 PG 过滤后必须推进到下一批');
+        $this->assertSame($good, $item['id']);
+        $this->assertSame([$good], (array) $redis->command('sMembers', [CanPool::seenKey($reader['id'])]), '被过滤的候选不会写进 seen');
+    }
+
+    /** 总扫描预算（每批 2 × 最多 3 批 = 6）：池尾第 7 罐即使完全合法也不进入本次搜索 */
+    public function testPickNeverScansBeyondTotalBudget(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool();
+        $ids = [];
+        for ($i = 0; $i < 7; $i++) {
+            $ids[] = $this->cans->createCan($author['id'], 1, "预算罐 $i", 'REAL', null)['id'];
+        }
+
+        $picked = [];
+        while (($item = $pool->pick($reader['id'], 1)) !== null) {
+            $picked[] = $item['id'];
+            $this->assertLessThanOrEqual(6, count($picked), '预算耗尽后必须返回 null');
+        }
+
+        $this->assertCount(6, $picked, '总预算 = 2×3 = 6');
+        // 第 7 罐 = 最早创建（分数最低、池尾）：从未进入候选，也未进 seen
+        $this->assertEqualsCanonicalizing(array_slice(array_reverse($ids), 0, 6), $picked, '捞到的正是池顶 6 罐');
+        $redis = IdentityTestApp::redis();
+        $seen = (array) $redis->command('sMembers', [CanPool::seenKey($reader['id'])]);
+        $this->assertEqualsCanonicalizing($picked, array_values($seen), '已捞集合与实际投递一致');
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $ids[0]]), '池尾第 7 罐在池中且完全合法——只是预算把它排除');
+        $this->assertNotContains($ids[0], $seen, '第 7 罐未被认领');
+    }
+
+    /** 连续捞取耗尽：部分批（池小于批容量）也稳定收敛为 null，不出现空结果振荡 */
+    public function testConsecutivePicksExhaustThenStablyReturnNull(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool();
+        for ($i = 0; $i < 3; $i++) {
+            $this->cans->createCan($author['id'], 1, "耗尽罐 $i", 'REAL', null);
+        }
+
+        for ($i = 0; $i < 3; $i++) {
+            $this->assertNotNull($pool->pick($reader['id'], 1), "第 " . ($i + 1) . ' 捞应有结果');
+        }
+        $this->assertNull($pool->pick($reader['id'], 1), '真实耗尽返回 null');
+        $this->assertNull($pool->pick($reader['id'], 1), '连续耗尽保持 null（无振荡）');
+
+        // 空池同样稳定 null（边界：zRevRange 直接为空）
+        $this->makeSea(9);
+        $this->assertNull($pool->pick($reader['id'], 9), '空池返回 null');
+    }
+
     public function testConcurrentPicksClaimDistinctCansForSameUser(): void
     {
         $alice = $this->makeCanUser();
@@ -294,17 +405,18 @@ final class CanPoolTest extends CanTestCase
 
         // 采样构建期临时池峰值：批间修剪应使峰值受控（chunk=2，无批剪时 7 罐会涨到 7）
         $state = new ArrayObject(['max' => 0]);
-        $pool = new readonly class($facade, $safety, 200, 604800, 5, 120, $state) extends CanPool {
+        $pool = new readonly class($facade, $safety, 200, 3, 604800, 5, 120, $state) extends CanPool {
             public function __construct(
                 IdentityFacadeInterface $identity,
                 SafetyFacadeInterface $safety,
                 int $candidateBatch,
+                int $candidateBatches,
                 int $seenTtlSeconds,
                 int $keepTop,
                 int $restoreWindowMinutes,
                 private ArrayObject $state,
             ) {
-                parent::__construct($identity, $safety, $candidateBatch, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
+                parent::__construct($identity, $safety, $candidateBatch, $candidateBatches, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
             }
 
             protected function writeTempMember(string $temp, Can $can): void
@@ -344,17 +456,18 @@ final class CanPoolTest extends CanTestCase
         $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
 
         $state = new ArrayObject(['service' => $this->cans, 'author' => $alice['id'], 'fired' => false, 'new_can' => null]);
-        $pool = new readonly class($facade, $safety, 200, 604800, 5, 120, $state) extends CanPool {
+        $pool = new readonly class($facade, $safety, 200, 3, 604800, 5, 120, $state) extends CanPool {
             public function __construct(
                 IdentityFacadeInterface $identity,
                 SafetyFacadeInterface $safety,
                 int $candidateBatch,
+                int $candidateBatches,
                 int $seenTtlSeconds,
                 int $keepTop,
                 int $restoreWindowMinutes,
                 private ArrayObject $state,
             ) {
-                parent::__construct($identity, $safety, $candidateBatch, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
+                parent::__construct($identity, $safety, $candidateBatch, $candidateBatches, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
             }
 
             protected function resyncRecent(int $seaId, CarbonImmutable $since): int
@@ -390,7 +503,7 @@ final class CanPoolTest extends CanTestCase
         $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
 
         // 故障注入：重建写入临时键的第一步即抛异常
-        $pool = new readonly class($facade, $safety, 200, 604800, 5, 120) extends CanPool {
+        $pool = new readonly class($facade, $safety, 200, 3, 604800, 5, 120) extends CanPool {
             protected function writeTempMember(string $temp, Can $can): void
             {
                 throw new RuntimeException('注入的重建故障');
@@ -421,17 +534,18 @@ final class CanPoolTest extends CanTestCase
         $safety = Container::get(SafetyFacadeInterface::class);
         // 可变状态盒（readonly 匿名类的可变注入点）：首笔临时写入时模拟一次并发发布
         $state = new ArrayObject(['service' => $this->cans, 'author' => $alice['id'], 'fired' => false, 'new_can' => null]);
-        $pool = new readonly class($facade, $safety, 200, 604800, 5, 120, $state) extends CanPool {
+        $pool = new readonly class($facade, $safety, 200, 3, 604800, 5, 120, $state) extends CanPool {
             public function __construct(
                 IdentityFacadeInterface $identity,
                 SafetyFacadeInterface $safety,
                 int $candidateBatch,
+                int $candidateBatches,
                 int $seenTtlSeconds,
                 int $keepTop,
                 int $restoreWindowMinutes,
                 private ArrayObject $state,
             ) {
-                parent::__construct($identity, $safety, $candidateBatch, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
+                parent::__construct($identity, $safety, $candidateBatch, $candidateBatches, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
             }
 
             protected function writeTempMember(string $temp, Can $can): void

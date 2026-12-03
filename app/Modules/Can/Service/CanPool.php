@@ -25,9 +25,13 @@ use Throwable;
  *   发帖 / 删除 / 评论计数变化在 DB::afterCommit() 后按 PG 当前状态重投影；
  *   投影失败只记日志（可观测），绝不把 PG 事务误报为失败。Redis 系统错误在捞取（读路径）直接向上抛，
  *   由全局异常处理器输出统一信封。
- * - 捞取：ZSET 头部最高分取 candidate_batch 条 → 乱序取样 → PG 批量复核（海 / 公开 / 非本人 / 双向拉黑）
- *   → 单次 Lua 顺序 SADD 首个未捞 ID 到 fogport:user:seen:{user_id} 并续期 7 天；
- *   只有实际认领新项才续期。Redis 脚本原子执行：同一候选并发下最多被一个请求认领。
+ * - 捞取：按分数从池顶分批取候选（每批 candidate_batch 条，最多 candidate_batches 批，
+ *   常见命中只读第一批；范围随打分变化允许偏移漂移，不持久化翻页状态）→ 批内乱序取样
+ *   → PG 批量复核（海 / 公开 / 非本人 / 双向拉黑；拉黑对端本次请求只查一次）→ 单次 Lua
+ *   顺序 SADD 批内首个未捞 ID 到 fogport:user:seen:{user_id} 并续期 7 天（只有实际认领
+ *   新项才续期）。本批被 PG 全过滤、全部已 seen、或认领后候选已不可见时，仍在总预算内
+ *   推进下一批；批耗尽或池真实耗尽返回 null。Redis 脚本原子执行：同一候选并发下最多被
+ *   一个请求认领。Redis 系统错误在捞取（读路径）直接向上抛，由全局异常处理器输出统一信封。
  * - 维护：Crontab 每小时修剪每海低分保留最高 keep_top，并按 updated_at 恢复近期变更；
  *   可重跑的按海分批重建入口 rebuildSea()（命令 can:rebuild-pool）。
  *
@@ -48,6 +52,7 @@ readonly class CanPool
         private IdentityFacadeInterface $identity,
         private SafetyFacadeInterface $safety,
         private int $candidateBatch,
+        private int $candidateBatches,
         private int $seenTtlSeconds,
         private int $keepTop,
         private int $restoreWindowMinutes,
@@ -114,6 +119,10 @@ readonly class CanPool
     /**
      * 随机捞罐：返回一罐公开、非本人、未拉黑、未捞过的罐头视图；候选耗尽返回 null。
      *
+     * 按分数从池顶分批推进：每批 candidate_batch 条、最多 candidate_batches 批（默认 3×200=600），
+     * 常见命中只读第一批；拉黑对端本次请求只查一次；范围随打分变化允许偏移漂移，
+     * 不持久化翻页状态，也不扩大权限承诺（每批仍全量 PG 复核）。
+     *
      * @return array|null CanPresenter 白名单视图
      *
      * @throws BusinessException 海不存在 404
@@ -126,58 +135,68 @@ readonly class CanPool
         }
 
         $redis = Redis::connection();
-        // 最高分头部候选 → 乱序取样：反马太池只决定候选范围，最终命中靠随机
-        $ids = $redis->command('zRevRange', [self::poolKey($seaId), 0, $this->candidateBatch - 1]);
-        $ids = is_array($ids) ? array_values($ids) : [];
-        shuffle($ids);
-        if ($ids === []) {
-            return null;
-        }
-
-        // PG 批量复核：候选从 Redis 出，权限一律 PG（海 / 公开 / 非本人 / 双向拉黑）
+        $seenKey = self::seenKey($viewerId);
+        // 拉黑对端本次请求只查询一次（involving 并集读），每批 PG 复核复用同一集合
         $blockedPeers = $this->safety->getMutuallyBlockedUserIds($viewerId);
-        $query = Can::query()->scopes(['inSea' => [$seaId]])
-            ->whereIn('id', array_map('strval', $ids))
-            ->where('visibility', Can::VISIBILITY_PUBLIC)
-            ->where('author_user_id', '!=', $viewerId);
-        if ($blockedPeers !== []) {
-            $query->whereNotIn('author_user_id', $blockedPeers);
-        }
-        $allowed = $query->get(['id'])->keyBy('id');
+        $maxScan = max($this->candidateBatch, $this->candidateBatch * max(1, $this->candidateBatches));
+        $scanned = 0;
 
-        $candidates = array_values(array_filter(
-            $ids,
-            static fn (string $id): bool => $allowed->has($id),
-        ));
-        if ($candidates === []) {
-            return null;
+        while ($scanned < $maxScan) {
+            // 最高分头部候选按批推进 → 批内乱序取样：反马太池只决定候选范围，最终命中靠随机
+            $ids = $redis->command('zRevRange', [self::poolKey($seaId), $scanned, $scanned + $this->candidateBatch - 1]);
+            $ids = is_array($ids) ? array_values(array_map('strval', $ids)) : [];
+            if ($ids === []) {
+                return null; // 池真实耗尽（本批起点已无候选）
+            }
+            $scanned += count($ids);
+            shuffle($ids);
+
+            // PG 批量复核本批：候选从 Redis 出，权限一律 PG（海 / 公开 / 非本人 / 双向拉黑）
+            $query = Can::query()->scopes(['inSea' => [$seaId]])
+                ->whereIn('id', $ids)
+                ->where('visibility', Can::VISIBILITY_PUBLIC)
+                ->where('author_user_id', '!=', $viewerId);
+            if ($blockedPeers !== []) {
+                $query->whereNotIn('author_user_id', $blockedPeers);
+            }
+            $allowed = $query->get(['id'])->keyBy('id');
+
+            $candidates = array_values(array_filter(
+                $ids,
+                static fn (string $id): bool => $allowed->has($id),
+            ));
+            if ($candidates === []) {
+                continue; // 本批全被 PG 过滤：在总预算内推进下一批
+            }
+
+            // 单次 Lua 顺序 SADD 批内首个未捞 ID：Redis 脚本原子执行，并发下同一候选最多被一个请求认领；
+            // 只有实际认领新项才续期 seen Set
+            $claimed = $redis->command('eval', [
+                "local ttl = tonumber(table.remove(ARGV, 1))\n"
+                . "for _, id in ipairs(ARGV) do\n"
+                . "  if redis.call('SADD', KEYS[1], id) == 1 then\n"
+                . "    redis.call('EXPIRE', KEYS[1], ttl)\n"
+                . "    return id\n"
+                . "  end\n"
+                . "end\n"
+                . "return false",
+                [$seenKey, $this->seenTtlSeconds, ...$candidates],
+                1,
+            ]);
+            if ($claimed === false || $claimed === null) {
+                continue; // 本批全部已捞过：推进下一批
+            }
+
+            $can = Can::query()->whereKey((string) $claimed)->first();
+            if ($can === null || $can->visibility !== Can::VISIBILITY_PUBLIC) {
+                // 认领后候选已不可见（Redis 投影滞后）：在总预算内推进，afterCommit 投影会修正
+                continue;
+            }
+
+            return CanPresenter::renderMany([$can], $this->identity, $viewerId)[0];
         }
 
-        // 单次 Lua 顺序 SADD 首个未捞 ID：Redis 脚本原子执行，并发下同一候选最多被一个请求认领；
-        // 只有实际认领新项才续期 seen Set
-        $claimed = $redis->command('eval', [
-            "local ttl = tonumber(table.remove(ARGV, 1))\n"
-            . "for _, id in ipairs(ARGV) do\n"
-            . "  if redis.call('SADD', KEYS[1], id) == 1 then\n"
-            . "    redis.call('EXPIRE', KEYS[1], ttl)\n"
-            . "    return id\n"
-            . "  end\n"
-            . "end\n"
-            . "return false",
-            [self::seenKey($viewerId), $this->seenTtlSeconds, ...$candidates],
-            1,
-        ]);
-        if ($claimed === false || $claimed === null) {
-            return null;
-        }
-
-        $can = Can::query()->whereKey((string) $claimed)->first();
-        if ($can === null || $can->visibility !== Can::VISIBILITY_PUBLIC) {
-            // 候选过期（Redis 投影滞后）：按耗尽处理，下一捞由 afterCommit 投影修正
-            return null;
-        }
-
-        return CanPresenter::renderMany([$can], $this->identity, $viewerId)[0];
+        return null; // 总扫描预算耗尽（默认 600 条）：本次请求按候选耗尽处理
     }
 
     /**

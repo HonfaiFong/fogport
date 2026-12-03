@@ -177,7 +177,8 @@
 | `rate_limit.comment` | 30 / 60 秒 | 发表评论，按用户计数 |
 | `rate_limit.like` | 60 / 60 秒 | 点赞 / 取消共鸣，按用户计数 |
 | `rate_limit.pick` | 30 / 60 秒 | 随机捞罐，按用户计数 |
-| `pool.candidate_batch` | 200 | 每次捞取从池中取出的最高分候选上限 |
+| `pool.candidate_batch` | 200 | 每批从池中按分数取出的候选上限 |
+| `pool.candidate_batches` | 3 | 捞取最多推进的批数（总扫描上限 = 200×3 = 600；常见命中只读第一批） |
 | `pool.keep_top` | 5000 | Crontab 每海修剪保留的最高分数量 |
 | `pool.seen_ttl_seconds` | 604800 | 已捞集合 TTL（7 天），只有实际认领新罐时续期 |
 | `pool.restore_window_minutes` | 120 | 每小时修剪后按 `updated_at` 恢复近期变更投影的窗口 |
@@ -193,7 +194,7 @@
 
 **投影（写路径，所有者：HTTP Worker 事务 / 处置监听器）**：每海只收公开罐头。发布 / 作者删除 / 评论计数变化在 `DB::afterCommit()` 之后按 PG 当前状态重投影（公开 → ZADD 当前分，其余 → ZREM）；`safety.content_auto_moderated` 提交后监听器处理 CAN 暗隐藏（出池）与 COMMENT 折叠（重算父罐投影）。投影失败只记 warning（可观测），绝不把 PG 事务误报为失败；池内成员可能短暂滞后，由捞取时的 PG 复核兜底。
 
-**捞取（读路径，所有者：HTTP Worker）**：ZSET 头部最高 `candidate_batch`（200）条 → 乱序取样 → **PG 批量复核**（海 / 公开 / 非本人 / 双向拉黑——候选从 Redis 出，权限一律 PG）→ 单次 Lua 脚本顺序 `SADD` 首个未捞 ID 并续期 7 天（Redis 脚本原子执行：并发下同一候选最多被一个请求认领，劣质候选不会写进 seen）→ 返回罐头白名单视图。只有实际认领新项才续期 seen。
+**捞取（读路径，所有者：HTTP Worker）**：按分数从池顶分批推进——每批取 `candidate_batch`（200）条，最多 `candidate_batches`（3）批，常见命中只读第一批 → 批内乱序取样 → **PG 批量复核**（海 / 公开 / 非本人 / 双向拉黑——候选从 Redis 出，权限一律 PG；拉黑对端本次请求只查一次）→ 单次 Lua 脚本顺序 `SADD` 批内首个未捞 ID 并续期 7 天（Redis 脚本原子执行：并发下同一候选最多被一个请求认领，劣质候选不会写进 seen）→ 返回罐头白名单视图。只有实际认领新项才续期 seen。本批被 PG 全过滤、全部已 seen、或认领后候选已不可见时，在总预算内推进下一批；批耗尽或池真实耗尽返回 null。范围随打分变化允许偏移漂移，不持久化翻页状态，也不扩大权限承诺（每批仍全量 PG 复核）。单次请求的实测成本：PG 至多 1（海存在）+ 1（拉黑并集）+ 批数（批量复核）+ 1（认领后重读）次查询；Redis 至多 批数×2（zRevRange + eval）次往返。
 
 **故障语义**：候选耗尽 / 全被 PG 过滤 → `200 {item: null}`（不是错误）；Redis 系统错误在捞取读路径直接向上抛，由全局异常处理器输出统一信封（500 `INTERNAL_ERROR`），不伪造空结果。
 

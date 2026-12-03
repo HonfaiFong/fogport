@@ -23,8 +23,11 @@ return [
 
     // 随机捞罐候选池（Redis ZSET sea:pool:{sea_id}）投影与维护参数
     'pool' => [
-        // 每次捞取从池中取出的最高分候选上限（取出后乱序取样，权限一律 PG 复核）
+        // 每批从池中按分数取出的候选上限（批内乱序取样，权限一律 PG 复核）
         'candidate_batch' => 200,
+        // 捞取最多推进的批数（总扫描上限 = candidate_batch × candidate_batches，默认 3×200=600）；
+        // 常见命中只读第一批，PG 全过滤 / 已 seen / 认领后不可见时在预算内推进
+        'candidate_batches' => 3,
         // Crontab 每海修剪保留的最高分数量
         'keep_top' => 5000,
         // 已捞集合 fogport:user:seen:{user_id} 的 TTL（秒），只有实际认领新罐时续期

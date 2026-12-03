@@ -10,16 +10,15 @@ use app\Modules\Can\Model\Can;
 use app\Modules\Can\Model\CanParticipant;
 use app\Modules\Can\Model\Comment;
 use app\Modules\Can\Model\Sea;
+use app\Modules\Can\Presenter\CommentPresenter;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\support\HmacSigner;
 use app\support\KeysetCursor;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
-use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use JsonException;
-use LogicException;
 use Ramsey\Uuid\Uuid;
 
 /**
@@ -30,8 +29,8 @@ use Ramsey\Uuid\Uuid;
  *   可见性 / 拉黑 / allow_comment / allow_real_only → 校验引用与身份锁 → 写评论 → reply_count +1；
  * - 敏感词初筛（纯 CPU DFA）在事务前执行；
  * - 首次评论写入 can_participants（首条身份锁定全帖）；已有身份的模式 / 分身不一致 409 CAN_IDENTITY_LOCKED；
- * - 列表：可见性与双向拉黑全部库侧过滤，旧→新 keyset 游标绑定查询域（can:{canId}），
- *   FOLDED 占位（正文 / 作者 null），DELETED 排除，引用目标不可见时出站 reply_to_id 归 null。
+ * - 列表：可见性与双向拉黑全部库侧过滤，旧→新 keyset 游标绑定查询域（can:{canId}）；
+ *   出站白名单（FOLDED 占位、引用可见性、作者脱敏渲染）统一在 CommentPresenter。
  * 本服务无状态（不持连接），容器装配 singleton。
  */
 final readonly class CommentService
@@ -135,7 +134,7 @@ final readonly class CommentService
 
         $blockedPeers = $this->safety->getMutuallyBlockedUserIds($userId);
 
-        return self::renderMany([$comment], $can, $this->identity, $blockedPeers)[0];
+        return CommentPresenter::renderMany([$comment], $can, $this->identity, $blockedPeers)[0];
     }
 
     /**
@@ -176,82 +175,9 @@ final readonly class CommentService
         $page = $rows->take($limit);
 
         return [
-            'items' => self::renderMany($page, $can, $this->identity, $blockedPeers),
+            'items' => CommentPresenter::renderMany($page, $can, $this->identity, $blockedPeers),
             'next_cursor' => $hasMore ? self::encodeCursor($page->last(), $can->id) : null,
         ];
-    }
-
-    /**
-     * 评论出站白名单（批量，与输入同序）：id / reply_to_id / content / status / created_at / author。
-     * FOLDED 占位（正文 / 作者 null）；引用目标不可见（已折叠 / 已删除 / 作者被拉黑）时 reply_to_id 归 null；
-     * 作者身份经参加者批量读 + Identity renderAuthorsBatch（楼主推导 is_op），缺失即 fail closed。
-     *
-     * @param iterable<Comment> $comments 已经过可见性与拉黑过滤的同一罐头页
-     * @param list<string> $blockedPeers 读者的双向拉黑对端（小写）
-     * @return list<array>
-     */
-    public static function renderMany(
-        iterable $comments,
-        Can $can,
-        IdentityFacadeInterface $identity,
-        array $blockedPeers,
-    ): array {
-        $comments = $comments instanceof Collection ? $comments->all() : (is_array($comments) ? $comments : iterator_to_array($comments));
-        if ($comments === []) {
-            return [];
-        }
-        $blocked = array_flip($blockedPeers);
-
-        // 批量读作者身份（组合键 can_id + author_user_id；评论作者必然已是本罐参加者）
-        $participants = CanParticipant::query()
-            ->where('can_id', $can->id)
-            ->whereIn('user_id', array_map(static fn (Comment $comment): string => $comment->author_user_id, $comments))
-            ->get()
-            ->keyBy(static fn (CanParticipant $participant): string => $participant->can_id . ':' . $participant->user_id);
-
-        // 引用目标一次批量读：NORMAL 且作者对读者可见才保留，否则出站 reply_to_id 归 null
-        $replyIds = array_values(array_unique(array_filter(
-            array_map(static fn (Comment $comment): ?string => $comment->reply_to_id, $comments),
-            static fn (?string $id): bool => $id !== null,
-        )));
-        $visibleReplies = collect();
-        if ($replyIds !== []) {
-            $visibleReplies = Comment::query()->scopes(['ofCan' => [$can->id]])
-                ->whereIn('id', $replyIds)
-                ->where('status', Comment::STATUS_NORMAL)
-                ->get(['id', 'author_user_id'])
-                ->filter(static fn (Comment $target): bool => !isset($blocked[strtolower($target->author_user_id)]))
-                ->pluck('id')
-                ->flip();
-        }
-
-        $specs = [];
-        foreach ($comments as $comment) {
-            if ($comment->status === Comment::STATUS_FOLDED) {
-                continue;
-            }
-            $participant = $participants[$comment->can_id . ':' . $comment->author_user_id]
-                ?? throw new LogicException("评论 $comment->id 缺失作者身份记录（can_participants）");
-            $specs[$comment->id] = self::authorSpec($can, $participant);
-        }
-        $authors = $specs === [] ? [] : $identity->renderAuthorsBatch($specs);
-
-        $views = [];
-        foreach ($comments as $comment) {
-            $folded = $comment->status === Comment::STATUS_FOLDED;
-            $views[] = [
-                'id' => $comment->id,
-                'reply_to_id' => $comment->reply_to_id !== null && $visibleReplies->has($comment->reply_to_id)
-                    ? $comment->reply_to_id
-                    : null,
-                'content' => $folded ? null : $comment->content,
-                'status' => $comment->status,
-                'created_at' => $comment->created_at?->utc()->toIso8601String(),
-                'author' => $folded ? null : $authors[$comment->id],
-            ];
-        }
-
-        return $views;
     }
 
     /** 同罐首条身份锁定：模式与分身必须与 participant 记录完全一致 */
@@ -279,21 +205,6 @@ final readonly class CommentService
         if ($target->author_user_id !== $viewerId && $safety->isMutuallyBlocked($viewerId, $target->author_user_id)) {
             throw new BusinessException(ErrorCode::COMMENT_NOT_FOUND, '引用的评论不存在', 404);
         }
-    }
-
-    /** @return array{mode: string, user_id?: string, show_guardian?: bool, persona_id?: string, scoped_token?: string, is_op?: bool} */
-    private static function authorSpec(Can $can, CanParticipant $participant): array
-    {
-        return match ($participant->identity_mode) {
-            CanParticipant::MODE_REAL => ['mode' => 'REAL', 'user_id' => $participant->user_id, 'show_guardian' => false],
-            CanParticipant::MODE_PERSONA => [
-                'mode' => 'PERSONA',
-                'persona_id' => (string) $participant->persona_id,
-                'scoped_token' => $participant->scoped_token,
-                'is_op' => $participant->user_id === $can->author_user_id,
-            ],
-            default => throw new LogicException("评论作者身份模式非法：$participant->identity_mode"),
-        };
     }
 
     /**

@@ -59,7 +59,7 @@ final class CanPresenter
         foreach ($cans as $can) {
             $op = $participants[$can->id . ':' . $can->author_user_id]
                 ?? throw new LogicException("罐头 $can->id 缺失楼主身份记录（can_participants）");
-            $specs[$can->id] = self::authorSpec($can, $op);
+            $specs[$can->id] = ParticipantAuthorSpec::forCanOwner($can, $op);
         }
 
         $authors = $identity->renderAuthorsBatch($specs);
@@ -81,20 +81,5 @@ final class CanPresenter
         }
 
         return $views;
-    }
-
-    /** @return array{mode: string, user_id?: string, show_guardian?: bool, persona_id?: string, scoped_token?: string} */
-    private static function authorSpec(Can $can, CanParticipant $op): array
-    {
-        return match ($op->identity_mode) {
-            CanParticipant::MODE_REAL => ['mode' => 'REAL', 'user_id' => $can->author_user_id, 'show_guardian' => $can->show_guardian],
-            CanParticipant::MODE_PERSONA => [
-                'mode' => 'PERSONA',
-                'persona_id' => (string) $op->persona_id,
-                'scoped_token' => $op->scoped_token,
-                'is_op' => true,
-            ],
-            default => throw new LogicException("罐头 $can->id 的楼主身份模式非法：$op->identity_mode"),
-        };
     }
 }

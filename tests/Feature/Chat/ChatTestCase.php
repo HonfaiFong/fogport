@@ -89,6 +89,7 @@ abstract class ChatTestCase extends CanTestCase
                     IdentityTestApp::services()['facade'],
                     $this->safetyFacade(),
                     200,
+                    3,
                     604800,
                     5000,
                     120,

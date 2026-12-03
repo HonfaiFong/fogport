@@ -40,10 +40,10 @@ $safety = new SafetyFacade(
     SensitiveWordFilter::fromConfig(['赌博']),
     new DeviceFingerprintService(HttpKernel::FINGERPRINT_SECRET),
 );
-$canChat = new CanChatFacade(new CanService($services['facade'], $safety, new CanPool($services['facade'], $safety, 200, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET));
+$canChat = new CanChatFacade(new CanService($services['facade'], $safety, new CanPool($services['facade'], $safety, 200, 3, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET));
 $conversations = new ConversationService($services['facade'], $safety, $canChat);
 $messages = new MessageService($services['facade'], $safety, $conversations);
-$comments = new CommentService($services['facade'], $safety, new CanService($services['facade'], $safety, new CanPool($services['facade'], $safety, 200, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET), new CanPool($services['facade'], $safety, 200, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET);
+$comments = new CommentService($services['facade'], $safety, new CanService($services['facade'], $safety, new CanPool($services['facade'], $safety, 200, 3, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET), new CanPool($services['facade'], $safety, 200, 3, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET);
 $blocks = new BlockService(new TargetRegistry([]));
 
 $input = json_decode((string) getenv('CHAT_WORKER_INPUT'), true, 512, JSON_THROW_ON_ERROR);
