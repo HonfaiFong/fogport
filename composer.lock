@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "d422388fe4561f1143f0cf89fc7bca39",
+    "content-hash": "d4b79d2ce6c3ef8ff1d5a4eb86bf2ec1",
     "packages": [
         {
             "name": "brick/math",
@@ -4518,6 +4518,63 @@
             "time": "2026-04-26T05:33:54+00:00"
         },
         {
+            "name": "webman/console",
+            "version": "v2.3.0",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/webman-php/console.git",
+                "reference": "4761d338daf817499765a82cc03ae8dfa2dfd4af"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/webman-php/console/zipball/4761d338daf817499765a82cc03ae8dfa2dfd4af",
+                "reference": "4761d338daf817499765a82cc03ae8dfa2dfd4af",
+                "shasum": ""
+            },
+            "require": {
+                "doctrine/inflector": "^2.0",
+                "php": ">=8.1",
+                "symfony/console": "^6.1 || ^7.0"
+            },
+            "conflict": {
+                "workerman/webman-framework": "<2.2.5"
+            },
+            "require-dev": {
+                "workerman/webman": "^2.1"
+            },
+            "type": "library",
+            "autoload": {
+                "psr-4": {
+                    "Webman\\Console\\": "src"
+                }
+            },
+            "notification-url": "https://packagist.org/downloads/",
+            "license": [
+                "MIT"
+            ],
+            "authors": [
+                {
+                    "name": "walkor",
+                    "email": "walkor@workerman.net",
+                    "homepage": "http://www.workerman.net",
+                    "role": "Developer"
+                }
+            ],
+            "description": "Webman console",
+            "homepage": "http://www.workerman.net",
+            "keywords": [
+                "webman console"
+            ],
+            "support": {
+                "email": "walkor@workerman.net",
+                "forum": "http://www.workerman.net/questions",
+                "issues": "https://github.com/webman-php/console/issues",
+                "source": "https://github.com/webman-php/console",
+                "wiki": "http://www.workerman.net/doc/webman"
+            },
+            "time": "2026-10-25T09:49:26+00:00"
+        },
+        {
             "name": "webman/event",
             "version": "v1.0.5",
             "source": {
@@ -6847,63 +6904,6 @@
                 }
             ],
             "time": "2025-11-17T20:03:58+00:00"
-        },
-        {
-            "name": "webman/console",
-            "version": "v2.3.0",
-            "source": {
-                "type": "git",
-                "url": "https://github.com/webman-php/console.git",
-                "reference": "4761d338daf817499765a82cc03ae8dfa2dfd4af"
-            },
-            "dist": {
-                "type": "zip",
-                "url": "https://api.github.com/repos/webman-php/console/zipball/4761d338daf817499765a82cc03ae8dfa2dfd4af",
-                "reference": "4761d338daf817499765a82cc03ae8dfa2dfd4af",
-                "shasum": ""
-            },
-            "require": {
-                "doctrine/inflector": "^2.0",
-                "php": ">=8.1",
-                "symfony/console": "^6.1 || ^7.0"
-            },
-            "conflict": {
-                "workerman/webman-framework": "<2.2.5"
-            },
-            "require-dev": {
-                "workerman/webman": "^2.1"
-            },
-            "type": "library",
-            "autoload": {
-                "psr-4": {
-                    "Webman\\Console\\": "src"
-                }
-            },
-            "notification-url": "https://packagist.org/downloads/",
-            "license": [
-                "MIT"
-            ],
-            "authors": [
-                {
-                    "name": "walkor",
-                    "email": "walkor@workerman.net",
-                    "homepage": "http://www.workerman.net",
-                    "role": "Developer"
-                }
-            ],
-            "description": "Webman console",
-            "homepage": "http://www.workerman.net",
-            "keywords": [
-                "webman console"
-            ],
-            "support": {
-                "email": "walkor@workerman.net",
-                "forum": "http://www.workerman.net/questions",
-                "issues": "https://github.com/webman-php/console/issues",
-                "source": "https://github.com/webman-php/console",
-                "wiki": "http://www.workerman.net/doc/webman"
-            },
-            "time": "2026-10-25T09:49:26+00:00"
         }
     ],
     "aliases": [],
@@ -6920,5 +6920,5 @@
     "platform-overrides": {
         "php": "8.3.0"
     },
-    "plugin-api-version": "2.11.0"
+    "plugin-api-version": "2.9.0"
 }
