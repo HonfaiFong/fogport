@@ -8,6 +8,10 @@
  * - bind：请求级绑定，每次解析都构建新实例——凡持有连接（TicketStore 的 Redis 连接按请求从池中取）
  *   或请求态的服务必须走 bind，严禁常驻内存缓存连接与用户态。
  * 控制器在 app.controller_reuse=false 下每请求经 make() 重建，构造函数依赖由本容器自动装配。
+ *
+ * 装配分工：构造函数全类依赖的服务直接 `singleton(类名)` 交给自动装配；
+ * 只有标量 / config / 需要惰性组合的依赖才写显式闭包（TargetRegistry 的载体映射
+ * 保留惰性闭包，避免 Safety ↔ Can 构造环）。
  */
 
 use app\Modules\Can\Facade\CanChatFacade;
@@ -53,36 +57,50 @@ use support\Redis;
 $container = Container::getInstance();
 
 // ---- 无状态单例：构建一次，进程内复用 ----
+// 标量 / config / fromConfig 依赖：显式闭包
 $container->singleton(SocialVerifier::class, static fn (): SocialVerifier => SocialVerifier::fromConfig(config('identity.social')));
 $container->singleton(TokenService::class, static fn (): TokenService => TokenService::fromConfig(config('identity.jwt')));
 $container->singleton(BannedIdentityService::class, static fn (): BannedIdentityService => new BannedIdentityService(config('identity.ban_marker_secret')));
 $container->singleton(PersonaService::class, static fn (): PersonaService => new PersonaService((int) config('identity.persona_max_count')));
-$container->singleton(PushDeviceService::class);
-$container->singleton(RealtimePusher::class);
-$container->singleton(IdentityFacadeInterface::class, IdentityFacade::class);
-// Safety 无状态服务（拉黑判定直查 PostgreSQL，不持任何连接）：注册表、敏感词 DFA、
-// 设备指纹（只持密钥）、拉黑读写、举报、机审委托、异步机审服务与两处 Facade / 契约桥接
-$container->singleton(TargetRegistry::class, static function (Container $container): TargetRegistry {
-    $registry = new TargetRegistry();
-    // CAN / COMMENT 载体由 Can 模块提供真实解析与处置：闭包惰性解析服务，装配期不实例化，
-    // 避免 Safety ↔ Can 构造环；CONVERSATION 载体由 Chat 提供解析（只落库待人工复核，
-    // 无自动处置器）。未注册的载体仍按「目标不存在」404。
-    $registry->registerResolver('CAN', new CanTargetResolver(
-        static fn (): CanService => $container->get(CanService::class),
-    ));
-    $registry->registerHandler('CAN', new CanModerationHandler());
-    $registry->registerResolver('COMMENT', new CommentTargetResolver(
-        static fn (): CanService => $container->get(CanService::class),
-        static fn (): SafetyFacadeInterface => $container->get(SafetyFacadeInterface::class),
-    ));
-    $registry->registerHandler('COMMENT', new CommentModerationHandler());
-    $registry->registerResolver('CONVERSATION', new ConversationTargetResolver());
-
-    return $registry;
-});
 $container->singleton(SensitiveWordFilter::class, static fn (): SensitiveWordFilter => SensitiveWordFilter::fromConfig(config('safety.sensitive_words')));
 $container->singleton(DeviceFingerprintService::class, static fn (): DeviceFingerprintService => new DeviceFingerprintService((string) config('safety.fingerprint_secret')));
+
+// 接口 → 实现的单例桥接：全类依赖，自动装配
+$container->singleton(IdentityFacadeInterface::class, IdentityFacade::class);
+$container->singleton(ModerationProviderInterface::class, NullModerationProvider::class);
+// Safety 实现 Identity 的拉黑判定契约（Identity 不反向依赖 Safety）
+$container->singleton(UserBlockCheckerInterface::class, UserBlockChecker::class);
+$container->singleton(SafetyFacadeInterface::class, SafetyFacade::class);
+
+// 全类依赖的无状态服务：只登记生命周期（不写闭包），依赖由容器按构造签名自动装配
+$container->singleton(PushDeviceService::class);
+$container->singleton(RealtimePusher::class);
 $container->singleton(BlockService::class);
+$container->singleton(ModerationService::class);
+$container->singleton(LikeService::class);
+$container->singleton(CommentModerationHandler::class);
+
+// Safety 注册表：载体映射在装配期固定（CAN / COMMENT 由 Can 模块提供真实解析与处置，
+// 闭包惰性解析服务，装配期不实例化，避免 Safety ↔ Can 构造环；CONVERSATION 由 Chat
+// 提供解析，只落库待人工复核、无自动处置器）。未注册的载体仍按「目标不存在」404。
+$container->singleton(TargetRegistry::class, static fn (): TargetRegistry => new TargetRegistry(
+    [
+        'CAN' => new CanTargetResolver(
+            static fn (): CanService => $container->get(CanService::class),
+        ),
+        'COMMENT' => new CommentTargetResolver(
+            static fn (): CanService => $container->get(CanService::class),
+            static fn (): SafetyFacadeInterface => $container->get(SafetyFacadeInterface::class),
+        ),
+        'CONVERSATION' => new ConversationTargetResolver(),
+    ],
+    [
+        'CAN' => new CanModerationHandler(),
+        'COMMENT' => new CommentModerationHandler(),
+    ],
+));
+
+// ReportService 带标量阈值依赖：显式闭包
 $container->singleton(ReportService::class, static function (Container $container): ReportService {
     return new ReportService(
         $container[TargetRegistry::class],
@@ -90,18 +108,7 @@ $container->singleton(ReportService::class, static function (Container $containe
         (int) config('safety.auto_moderation_threshold'),
     );
 });
-$container->singleton(ModerationProviderInterface::class, NullModerationProvider::class);
-$container->singleton(ModerationService::class);
-$container->singleton(SafetyFacadeInterface::class, static function (Container $container): SafetyFacade {
-    return new SafetyFacade(
-        $container[BlockService::class],
-        $container[SensitiveWordFilter::class],
-        $container[DeviceFingerprintService::class],
-    );
-});
-$container->singleton(UserBlockCheckerInterface::class, static function (Container $container): UserBlockChecker {
-    return new UserBlockChecker($container[BlockService::class]);
-});
+
 // Can 无状态服务：罐头读写、评论、共鸣、捞罐池（依赖 Identity / Safety 门面单例与密钥配置）
 $container->singleton(CanPool::class, static function (Container $container): CanPool {
     $pool = (array) config('can.pool');
@@ -131,26 +138,11 @@ $container->singleton(CommentService::class, static function (Container $contain
         (string) config('identity.scoped_token_secret'),
     );
 });
-$container->singleton(LikeService::class);
-$container->singleton(CommentModerationHandler::class);
-// Chat 无状态服务：CanChatFacade（复用 Can 可见性唯一实现）、会话 / 消息读写与实时提醒
-$container->singleton(CanChatFacadeInterface::class, static function (Container $container): CanChatFacade {
-    return new CanChatFacade($container[CanService::class]);
-});
-$container->singleton(ConversationService::class, static function (Container $container): ConversationService {
-    return new ConversationService(
-        $container[IdentityFacadeInterface::class],
-        $container[SafetyFacadeInterface::class],
-        $container[CanChatFacadeInterface::class],
-    );
-});
-$container->singleton(MessageService::class, static function (Container $container): MessageService {
-    return new MessageService(
-        $container[IdentityFacadeInterface::class],
-        $container[SafetyFacadeInterface::class],
-        $container[ConversationService::class],
-    );
-});
+
+// Chat：CanChatFacade（复用 Can 可见性唯一实现）走接口桥接；会话 / 消息 / 实时服务全类依赖自动装配
+$container->singleton(CanChatFacadeInterface::class, CanChatFacade::class);
+$container->singleton(ConversationService::class);
+$container->singleton(MessageService::class);
 $container->singleton(ChatRealtimeService::class);
 
 // ---- 请求级绑定：每次解析现取现用，不跨请求持有连接 ----
@@ -174,6 +166,5 @@ $container->bind(AccountService::class, static function (Container $container): 
         $container[UserBlockCheckerInterface::class],
     );
 });
-// Safety：判定链路已全部直查 PostgreSQL，模块内不再有持连接的服务绑定
 
 return $container;

@@ -19,7 +19,7 @@ use Throwable;
  * 客户端收到后统一走 HTTP after_seq / 会话接口补齐（既有失效订阅存在残余提示窗口，
  * 实时事件为尽力投递）。任务只携带内部标识（事件、会话、亮相者），推送目标一律按
  * 会话的两个成员行现场裁决，绝不使用任务自带的目标列表；
- * 授权以现行 PG Safety 关系为真值（isMutuallyBlocked），不依赖可能滞后的会话 status；
+ * 授权以现行 PG Safety 关系为真值（isMutuallyBlocked），无本地派生状态；
  * 亮相事件必须携带成员身份的亮相者，否则任务无效。回环调用前逐个复核账号资格
  * （注销 / 封禁目标停止提醒）；单个目标推送失败只记 warning（不影响队列确认）。
  * 本服务无状态（不持连接），容器装配 singleton。
@@ -59,7 +59,7 @@ final readonly class ChatRealtimeService
             return;
         }
 
-        // 目标按两个成员行现场裁决（不接受任务自带目标）；授权查 PG 真值，不用可能滞后的 status
+        // 目标按两个成员行现场裁决（不接受任务自带目标）；授权查 PG 真值，无本地派生状态
         $members = ConversationMember::query()->scopes(['ofConversation' => [$conversationId]])->orderBy('user_id')->get(['user_id']);
         if ($members->count() !== 2
             || $this->safety->isMutuallyBlocked($members[0]->user_id, $members[1]->user_id)) {

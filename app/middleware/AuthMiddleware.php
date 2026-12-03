@@ -5,6 +5,7 @@ namespace app\middleware;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Service\TokenService;
+use support\Container;
 use Webman\Http\Request;
 use Webman\Http\Response;
 use Webman\MiddlewareInterface;
@@ -51,9 +52,9 @@ class AuthMiddleware implements MiddlewareInterface
         return $handler($request);
     }
 
-    /** 延迟到第一次请求再装配：配置缺失只会让鉴权接口失败，不会让路由加载阶段整个进程起不来 */
+    /** 延迟到第一次请求再装配：走容器单例（config/container.php），配置缺失只会让鉴权接口失败，不会让路由加载阶段整个进程起不来 */
     private function tokens(): TokenService
     {
-        return $this->tokens ??= TokenService::fromConfig(config('identity.jwt'));
+        return $this->tokens ??= Container::get(TokenService::class);
     }
 }
