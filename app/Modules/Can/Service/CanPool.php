@@ -110,11 +110,17 @@ readonly class CanPool
         $redis = Redis::connection();
         $key = self::poolKey($can->sea_id);
         if ($can->visibility !== Can::VISIBILITY_PUBLIC) {
-            $redis->command('zRem', [$key, $can->id]);
+            // zRem 返回移除条数（0=本来不在池），false 才是命令级错误
+            if ($redis->command('zRem', [$key, $can->id]) === false) {
+                throw new RuntimeException('捞罐池投影失败（Redis 命令错误）');
+            }
 
             return;
         }
-        $redis->command('zAdd', [$key, self::score($can), $can->id]);
+        // zAdd 返回新增/更新条数（0/1 都是成功），false 才是命令级错误
+        if ($redis->command('zAdd', [$key, self::score($can), $can->id]) === false) {
+            throw new RuntimeException('捞罐池投影失败（Redis 命令错误）');
+        }
     }
 
     /**
@@ -187,22 +193,10 @@ readonly class CanPool
             }
 
             // 单次 Lua 顺序 SADD 批内首个未捞 ID：Redis 脚本原子执行，并发下同一候选最多被一个请求认领；
-            // 只有实际认领新项才续期 seen Set。返回 ''（显式耗尽值）= 本批全部已捞过；false = 脚本级错误
-            $claimed = $redis->command('eval', [
-                "local ttl = tonumber(table.remove(ARGV, 1))\n"
-                . "for _, id in ipairs(ARGV) do\n"
-                . "  if redis.call('SADD', KEYS[1], id) == 1 then\n"
-                . "    redis.call('EXPIRE', KEYS[1], ttl)\n"
-                . "    return id\n"
-                . "  end\n"
-                . "end\n"
-                . "return ''",
-                [$seenKey, $this->seenTtlSeconds, ...$candidates],
-                1,
-            ]);
-            if ($claimed === false) {
-                throw new RuntimeException('捞罐候选认领失败（Redis 脚本错误）');
-            }
+            // 只有实际认领新项才续期 seen Set。返回 ''（显式耗尽值）= 本批全部已捞过。
+            // 脚本级错误统一失败：phpredis 对 EVAL 错误抛 RedisException（如 WRONGTYPE、
+            // NOPERM），部分驱动返回 false——两者都不允许被误读为「本批已捞过」
+            $claimed = $this->claimCandidates($redis, $seenKey, $candidates);
             if ($claimed === '' || $claimed === null) {
                 if ($poolEndedHere) {
                     return null;
@@ -227,6 +221,38 @@ readonly class CanPool
     }
 
     /**
+     * 批内候选的原子认领（protected 供测试观察）。
+     *
+     * @param list<string> $candidates 批内通过 PG 复核的候选（乱序）
+     * @return string 已认领的候选 ID；'' 表示本批全部已捞过（显式耗尽值）
+     * @throws RuntimeException 脚本级错误（统一失败，消息不含地址 / 凭据 / 业务原文）
+     */
+    protected function claimCandidates($redis, string $seenKey, array $candidates): string
+    {
+        try {
+            $claimed = $redis->command('eval', [
+                "local ttl = tonumber(table.remove(ARGV, 1))\n"
+                . "for _, id in ipairs(ARGV) do\n"
+                . "  if redis.call('SADD', KEYS[1], id) == 1 then\n"
+                . "    redis.call('EXPIRE', KEYS[1], ttl)\n"
+                . "    return id\n"
+                . "  end\n"
+                . "end\n"
+                . "return ''",
+                [$seenKey, $this->seenTtlSeconds, ...$candidates],
+                1,
+            ]);
+        } catch (Throwable $e) {
+            throw new RuntimeException('捞罐候选认领失败（Redis 脚本错误）', 0, $e);
+        }
+        if ($claimed === false || $claimed === null) {
+            throw new RuntimeException('捞罐候选认领失败（Redis 脚本错误）');
+        }
+
+        return (string) $claimed;
+    }
+
+    /**
      * Crontab 小时维护：先按 updated_at 恢复近期变更投影（公开 → ZADD 当前分，非公开 → ZREM 清残留），
      * 再每海修剪低分保留最高 keep_top——顺序必须是「恢复后修剪」，否则恢复会把池顶回容量上限之上。
      * 任何失败只记日志（异常类别，不落连接异常原文；下个周期自愈），不向上传播打断 Crontab 进程。
@@ -247,7 +273,10 @@ readonly class CanPool
 
             // 恢复之后统一修剪：按分数升序移除头部，保留最高 keep_top 条
             foreach ($seaIds as $seaId) {
-                $redis->command('zRemRangeByRank', [self::poolKey((int) $seaId), 0, -($this->keepTop + 1)]);
+                // 返回移除条数（0=无可修剪），false 是命令级错误：作为本周期维护失败记 warning（下周期自愈）
+                if ($redis->command('zRemRangeByRank', [self::poolKey((int) $seaId), 0, -($this->keepTop + 1)]) === false) {
+                    throw new RuntimeException('捞罐池修剪失败（Redis 命令错误）');
+                }
             }
         } catch (Throwable $e) {
             Log::warning('can pool prune/restore failed', ['exception' => $e::class]);
@@ -258,8 +287,10 @@ readonly class CanPool
 
     /**
      * 可重跑的按海分批重建（幂等）：分批累积到独立临时键（批间修剪，构建期即受容量约束，
-     * 不全量历史驻留）→ 临时键修剪容量上限 → **单次 Lua 原子 RENAME+PERSIST 换入** live 键
-     * → 空海同样按重建起点 resync 收敛 → 换入后 resync 近期变更收敛并发写 → 收敛后再修剪。
+     * 不全量历史驻留）→ 临时键修剪容量上限 → **单次 Lua 原子换入**（脚本内先校验临时键
+     * 类型，再 PERSIST 去掉临时 TTL，最后 RENAME 换入——失败必然发生在 RENAME 之前，
+     * live 键未被触碰）→ 空海同样按重建起点 resync 收敛 → 换入后 resync 近期变更收敛
+     * 并发写 → 收敛后再修剪。
      *
      * 异常语义（两段式，CLI / PHPDoc 一致）：
      * - **换入之前失败**（扫描、临时键写入、修剪、换入本身）：live 键全程未被触碰，旧池保留原样，
@@ -295,7 +326,9 @@ readonly class CanPool
                         $count++;
                     }
                     // 构建期按批修剪：临时池不全量历史驻留，峰值受 keep_top + 批大小约束
-                    $redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]);
+                    if ($redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]) === false) {
+                        throw new RuntimeException('捞罐池重建批间修剪失败（Redis 命令错误，旧池保留，可重跑）');
+                    }
                 });
 
             if ($count === 0) {
@@ -312,16 +345,34 @@ readonly class CanPool
             }
 
             // 临时键容量上限（批间已增量修剪，这里兜底收尾）
-            $redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]);
-            // 原子换入 + PERSIST：RENAME 会把临时键的 1 小时 TTL 带到 live 键，
-            // 不在同一 Lua 里 PERSIST 则整池一小时后无故丢失（事务级两步不可接受，须原子）。
-            // 脚本必须显式确认成功（返回 1）：RENAME / PERSIST 任一失败（如 WRONGTYPE、
-            // 源键缺失）时 phpredis eval 返回 false，未检查会把换入失败误报为重建成功
-            $swapped = $redis->command('eval', [
-                "redis.call('RENAME', KEYS[1], KEYS[2])\nredis.call('PERSIST', KEYS[2])\nreturn 1",
-                [$temp, $live],
-                2,
-            ]);
+            if ($redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]) === false) {
+                throw new RuntimeException('捞罐池重建收尾修剪失败（Redis 命令错误，旧池保留，可重跑）');
+            }
+            // 原子换入：单脚本内先校验临时键类型 → PERSIST 临时键（去掉 1h TTL）→ RENAME 换入
+            // live 键。失败顺序设计使「脚本失败 ⇒ live 键未被触碰」恒成立：
+            // - 临时键类型不是 zset（含键缺失）：error_reply 在任何写之前返回——不会用损坏的
+            //   临时键覆盖 live 池；
+            // - PERSIST 被拒绝 / 失败：RENAME 尚未执行，live 原样保留，临时键 TTL 原样保留；
+            // - 正常路径：PERSIST 后 RENAME，live 键永久化且不带 TTL（RENAME 若把 TTL 带入
+            //   live 则整池一小时后无故丢失，必须先永久化再换入，且须同一 Lua 原子完成）。
+            // 脚本必须显式返回成功值（!==1 即抛）：命令级错误时 phpredis eval 返回 false，
+            // 未检查会把换入失败误报为重建成功
+            try {
+                $swapped = $redis->command('eval', [
+                    "local t = redis.call('TYPE', KEYS[1])\n"
+                    . "if t['ok'] ~= 'zset' then\n"
+                    . "  return redis.error_reply('rebuild temp key is not a zset')\n"
+                    . "end\n"
+                    . "redis.call('PERSIST', KEYS[1])\n"
+                    . "redis.call('RENAME', KEYS[1], KEYS[2])\n"
+                    . "return 1",
+                    [$temp, $live],
+                    2,
+                ]);
+            } catch (Throwable $e) {
+                // 脚本级错误（类型冲突 / PERSIST 被拒绝等）发生在 RENAME 之前，live 未被触碰
+                throw new RuntimeException('捞罐池重建换入失败（旧池保留，可重跑）', 0, $e);
+            }
             if ($swapped !== 1) {
                 // 抛出后由 finally 清理临时键；live 键未被触碰（换入前失败语义：旧池保留，可重跑）
                 throw new RuntimeException('捞罐池重建换入失败（旧池保留，可重跑）');
@@ -355,8 +406,13 @@ readonly class CanPool
     protected function writeTempMember(string $temp, Can $can): void
     {
         $redis = Redis::connection();
-        $redis->command('zAdd', [$temp, self::score($can), $can->id]);
-        $redis->command('expire', [$temp, 3600]);
+        // false 是命令级错误（zAdd 正常返回 0/1）；静默吞掉会让损坏的临时池在换入后被误报为成功
+        if ($redis->command('zAdd', [$temp, self::score($can), $can->id]) === false) {
+            throw new RuntimeException('捞罐池重建临时键写入失败（Redis 命令错误，旧池保留，可重跑）');
+        }
+        if ($redis->command('expire', [$temp, 3600]) === false) {
+            throw new RuntimeException('捞罐池重建临时键续期失败（Redis 命令错误，旧池保留，可重跑）');
+        }
     }
 
     /** 按窗口 resync 单海近期变更投影（公开 → ZADD 当前分，非公开 → ZREM 清残留），返回投影条数（protected 供空海收敛测试覆写） */

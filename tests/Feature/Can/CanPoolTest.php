@@ -15,9 +15,12 @@ use app\Modules\Safety\Service\ReportService;
 use app\Modules\Safety\Service\TargetRegistry;
 use app\support\UuidV7;
 use ArrayObject;
+use Illuminate\Redis\Connections\PhpRedisConnection;
+use Webman\Context;
 use Carbon\Carbon;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
+use RedisException;
 use RuntimeException;
 use support\Container;
 use tests\Support\HttpKernel;
@@ -295,6 +298,115 @@ final class CanPoolTest extends CanTestCase
     }
 
 
+
+    /** 临时键写入遇命令级错误（WRONGTYPE）→ 换入前失败：旧池原样保留、临时键被清理 */
+    public function testRebuildTempWriteCommandFailureKeepsLivePoolIntact(): void
+    {
+        $author = $this->makeCanUser();
+        $facade = $this->facade;
+        $safety = Container::get(SafetyFacadeInterface::class);
+        $existing = $this->cans->createCan($author['id'], 1, '既有罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+        $drift = UuidV7::generate();
+        $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
+
+        // 故障注入：先把临时键写成 String，再走正常写入路径 → zAdd 命令级 false
+        $pool = new readonly class($facade, $safety, 200, 3, 604800, 5, 120) extends CanPool {
+            protected function writeTempMember(string $temp, Can $can): void
+            {
+                IdentityTestApp::redis()->command('set', [$temp, 'not-a-zset']);
+                parent::writeTempMember($temp, $can);
+            }
+        };
+
+        try {
+            $pool->rebuildSea(1);
+            $this->fail('临时键写入的命令级错误必须抛出（换入前失败）');
+        } catch (RuntimeException $e) {
+            $this->assertSame('捞罐池重建临时键写入失败（Redis 命令错误，旧池保留，可重跑）', $e->getMessage());
+        }
+
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $existing]), '失败后既有成员保留');
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $drift]), 'live 池未被破坏');
+        $this->assertSame([], (array) $redis->command('keys', ['sea:pool:1:rebuild:*']), '临时键已被 finally 清理');
+    }
+
+    /**
+     * 换入脚本的两类失败都不触碰 live 键（直接用原始连接逐条验证脚本语义，
+     * 脚本文本与 CanPool::rebuildSea 的换入脚本一致）：
+     * - 临时键类型冲突（String）：error_reply 在任何写之前返回，live 原样；
+     * - PERSIST 被拒绝（ACL 单独拒绝）：RENAME 尚未执行，live 原样，临时键 TTL 原样保留。
+     */
+    public function testSwapScriptFailsClosedOnTypeConflictAndPersistDenial(): void
+    {
+        $redis = IdentityTestApp::redis();
+        $script = "local t = redis.call('TYPE', KEYS[1])\n"
+            . "if t['ok'] ~= 'zset' then\n"
+            . "  return redis.error_reply('rebuild temp key is not a zset')\n"
+            . "end\n"
+            . "redis.call('PERSIST', KEYS[1])\n"
+            . "redis.call('RENAME', KEYS[1], KEYS[2])\n"
+            . "return 1";
+        $live = 'sea:pool:swap-live';
+        $temp = 'sea:pool:swap-temp';
+
+        // --- 类型冲突：String 临时键（phpredis 对 EVAL 错误抛 RedisException，部分驱动返回 false）---
+        $redis->command('zAdd', [$live, 9, 'live-member']);
+        $redis->command('set', [$temp, 'corrupt']);
+        try {
+            $result = $redis->command('eval', [$script, [$temp, $live], 2]);
+            self::assertFalse($result, '类型冲突必须让脚本失败');
+        } catch (RedisException $e) {
+            self::assertStringContainsString('not a zset', $e->getMessage(), '失败原因须为类型冲突');
+        }
+        // 失败后按类型断言：live 仍是 ZSET（未被 String 临时键覆盖），temp 仍是 String（原样保留）
+        $this->assertSame(\Redis::REDIS_ZSET, (int) $redis->command('type', [$live]), 'live 键仍是 ZSET（未被 String 临时键覆盖）');
+        $this->assertSame(\Redis::REDIS_STRING, (int) $redis->command('type', [$temp]), '临时键原样保留（finally 清理路径兜底）');
+
+        // --- 正常路径：zset 临时键 → 永久化 → 换入，live 永不过期 ---
+        $redis->command('del', [$live, $temp]);
+        $redis->command('zAdd', [$live, 9, 'old-member']);
+        $redis->command('zAdd', [$temp, 5, 'new-member']);
+        $redis->command('expire', [$temp, 3600]);
+        $this->assertSame(1, $redis->command('eval', [$script, [$temp, $live], 2]));
+        $this->assertSame(['new-member'], (array) $redis->command('zRange', [$live, 0, -1]), '换入后 live 为新池');
+        $this->assertSame(-1, (int) $redis->command('ttl', [$live]), '永久化先于换入：live 不携带 TTL');
+        $this->assertSame(0, (int) $redis->command('exists', [$temp]), '临时键随 RENAME 消失');
+
+        // --- PERSIST 被单独拒绝（ACL）：RENAME 未执行，live 原样，临时键 TTL 原样保留 ---
+        // 重建带 TTL 的 zset 临时键（上一段正常换入已把 temp RENAME 成 live）
+        $redis->command('zAdd', [$temp, 7, 'pending-member']);
+        $redis->command('expire', [$temp, 3600]);
+        $admin = $redis->client();
+        $restricted = null;
+        try {
+            $admin->rawCommand('ACL', 'SETUSER', 'fogport_swap_deny', 'on', '>swap-deny-pwd',
+                '~fogport:*', '+eval', '+type', '+rename', '+ttl', '+ping', '+select');
+            $config = IdentityTestApp::redisConfig();
+            $restricted = new \Redis();
+            $restricted->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
+            $restricted->rawCommand('AUTH', 'fogport_swap_deny', 'swap-deny-pwd');
+            $restricted->setOption(\Redis::OPT_PREFIX, 'fogport:');
+
+            try {
+                $denied = $restricted->eval($script, [$temp, $live], 2);
+                self::assertFalse($denied, 'PERSIST 被拒绝必须让脚本失败');
+            } catch (RedisException $e) {
+                self::assertStringContainsStringIgnoringCase('persist', $e->getMessage(), '失败原因须为 PERSIST 被拒');
+            }
+            $this->assertSame(['new-member'], (array) $redis->command('zRange', [$live, 0, -1]), 'live 未被换入');
+            $this->assertGreaterThan(0, (int) $redis->command('ttl', [$temp]), 'PERSIST 失败时临时键 TTL 原样保留（未被移除）');
+        } finally {
+            try {
+                $admin->rawCommand('ACL', 'DELUSER', 'fogport_swap_deny');
+            } catch (Throwable) {
+                // 清理失败不影响断言
+            }
+            $restricted?->close();
+            $redis->command('del', [$live, $temp]);
+        }
+    }
+
     /** 滑动 TTL：认领时把已缩短的 seen 集合续期回满窗口；耗尽不续期（TTL 保持缩短值） */
     public function testSeenTtlRenewsOnlyOnActualClaimAndExhaustionDoesNotRenew(): void
     {
@@ -321,6 +433,76 @@ final class CanPoolTest extends CanTestCase
         $this->assertGreaterThan(100, $ttlAfterClaim, '实际认领必须续期');
         $this->assertLessThanOrEqual(604800, $ttlAfterClaim);
         $this->assertGreaterThan(604600, $ttlAfterClaim, '续期按完整 seen TTL 窗口重置');
+    }
+
+
+    /**
+     * 同一捞取请求内的短批 + 池增长：在首批 Redis 读取返回后、第二批读取之前，
+     * 向池中插入新候选（通过在 Context 层装饰 support\Redis 连接记录读取窗口并
+     * 注入增长，不为测试扩展生产接口）。断言：固定窗口 [0,1]→[2,3] 恰好各读一次、
+     * 增长候选在同请求内被第二批读到并认领。
+     */
+    public function testSameRequestGrowthIsServedByTheNextFixedWindow(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool(); // 每批 2、最多 3 批
+        $redis = IdentityTestApp::redis();
+        // 增长候选是「先创建、池投影后被移出」的真实罐头（PG 复核必须通过）；后创建的两罐
+        // 更新（分数更高），恰好占据首批窗口 [0,1]
+        $growthA = $this->cans->createCan($author['id'], 1, '同请求增长罐一', 'REAL', null)['id'];
+        $growthB = $this->cans->createCan($author['id'], 1, '同请求增长罐二', 'REAL', null)['id'];
+        $first = $this->cans->createCan($author['id'], 1, '短批旧罐一', 'REAL', null)['id'];
+        $second = $this->cans->createCan($author['id'], 1, '短批旧罐二', 'REAL', null)['id'];
+        // 读者已捞过初始两罐：首批全部已 seen，必须推进第二批
+        $redis->command('sAdd', array_merge([CanPool::seenKey($reader['id'])], [$first, $second]));
+        // 模拟「增长尚未发生」的起点：池中移出两个增长候选
+        $redis->command('zRem', ['sea:pool:1', $growthA, $growthB]);
+
+        $growth = [
+            [1.0, $growthA],
+            [0.5, $growthB],
+        ];
+        $windows = new ArrayObject([]);
+        HttpKernel::boot(); // support\Redis 按 config('redis') 构建管理器，需先装载配置
+        $manager = \support\Redis::instance();
+        $real = $manager->connection('default');
+        $decorated = new class($real, $windows, $growth) extends PhpRedisConnection {
+            public function __construct($real, public ArrayObject $windows, public array $growth)
+            {
+                parent::__construct($real->client());
+            }
+
+            public function command($method, array $parameters = [])
+            {
+                if ($method !== 'zRevRange') {
+                    return $this->client->{$method}(...$parameters);
+                }
+                $this->windows->append([(int) $parameters[1], (int) $parameters[2]]);
+                $result = $this->client->zRevRange(...$parameters);
+                // 模拟「首批已返回、PG 复核尚未结束」时池内出现的新增候选
+                if ((int) $parameters[1] === 0) {
+                    foreach ($this->growth as [$score, $member]) {
+                        $this->client->zAdd($parameters[0], $score, $member);
+                    }
+                }
+
+                return $result;
+            }
+        };
+        Context::set('redis.connections.default', $decorated);
+        try {
+            $item = $pool->pick($reader['id'], 1);
+        } finally {
+            Context::set('redis.connections.default', null);
+        }
+
+        $this->assertNotNull($item, '同请求内的新增候选必须被下一固定窗口读到');
+        $this->assertContains($item['id'], [$growthA, $growthB], '捞到的是注入的增长候选');
+        // 窗口记录：第一批 [0,1]、第二批 [2,3]，恰好各读一次（无重复读取、无越界窗口）
+        $this->assertSame([[0, 1], [2, 3]], array_values((array) $windows), '固定窗口按偏移各读一次');
+        $seen = (array) $redis->command('sMembers', [CanPool::seenKey($reader['id'])]);
+        $this->assertEqualsCanonicalizing([$first, $second, $item['id']], array_values($seen), '初始两罐与增长候选都已认领');
     }
 
     /** 生产默认预算（3×200=600）：第 601 条即使完全合法也绝不进入本次搜索 */
@@ -354,7 +536,12 @@ final class CanPoolTest extends CanTestCase
         $this->assertNotNull($this->pool->pick($fresh['id'], 1), '其他用户照常从池顶捞取');
     }
 
-    /** 短批窗口与池增长：部分批不放大读取范围；池在请求间增长后按固定窗口命中新增候选 */
+    /**
+     * 短批窗口与请求间池增长（注意范围：本用例的增长发生在两次请求之间，不覆盖
+     * 同一请求内的交错——那由 testSameRequestGrowthIsServedByTheNextFixedWindow
+     * 以 Context 层连接装饰在首批读取后注入增长来覆盖）：部分批不放大读取范围，
+     * 池增长后按固定窗口命中新增候选。
+     */
     public function testShortBatchDoesNotEnlargeWindowsAndGrowthIsServedByFixedWindows(): void
     {
         $author = $this->makeCanUser();
@@ -434,6 +621,7 @@ final class CanPoolTest extends CanTestCase
             $pool->rebuildSea(1);
             $this->fail('换入失败必须抛出，而不是继续按成功统计');
         } catch (RuntimeException $e) {
+            // TYPE 校验 / PERSIST / RENAME 的失败都在 RENAME 之前：统一收口为「旧池保留」
             $this->assertSame('捞罐池重建换入失败（旧池保留，可重跑）', $e->getMessage());
         }
 
