@@ -11,6 +11,7 @@ use Illuminate\Redis\Connections\PhpRedisConnection;
 use Illuminate\Support\Facades\DB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use tests\Support\IdentityTestApp;
+use Webman\Event\Event;
 
 /**
  * 重新验证、绑定（含冲突）、注销与重注册（真实 PostgreSQL + Redis，上游为桩）。
@@ -302,6 +303,94 @@ final class BindingTest extends IdentityTestCase
         $reborn = $this->auth->register($afterDeletion['registration_ticket'], $config['terms_version'], $config['privacy_version'])['data'];
         $this->assertNotSame($first['user']['id'], $reborn['user']['id'], '重新注册得到新的 UUID');
         $this->assertSame(1, self::rowCount('users'));
+    }
+
+    /**
+     * 普通注销在删除事务内复核会话：票据消费与拿锁之间会话被吊销 / 全端退出且先提交时，
+     * 返回现有 401 TOKEN_REVOKED 语义，用户 / 会话 / 绑定不被删除，不发注销事件。
+     * 封禁票据入口没有会话，不适用此复核（见 BannedDeletionTest 的既有回归）。
+     *
+     * @throws JsonException
+     */
+    #[DataProvider('sessionEndMethods')]
+    public function testDeleteIsRejectedWhenSessionEndsBeforeDeletionLocks(string $method): void
+    {
+        $session = $this->registerVia();
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $ticket = $this->reauthTicket($session, 'wechat', 'alice', TicketStore::ACTION_DELETE);
+        DB::table('personas')->insert([
+            'id' => '019a0000-0000-7000-8000-0000000000b1', 'user_id' => $userId, 'alias_name' => '分身', 'created_at' => '2026-12-01 00:00:00+00',
+        ]);
+
+        $deletedEvents = [];
+        $listenerId = Event::on('identity.user_deleted', static function (array $payload) use (&$deletedEvents): void {
+            $deletedEvents[] = $payload;
+        });
+        try {
+            // 「并发退出先提交」：吊销发生在注销事务拿锁之前
+            $this->tokens->{$method}($userId, $sid);
+
+            $this->assertBusinessError(
+                fn () => $this->account->delete($userId, $sid, $ticket),
+                ErrorCode::TOKEN_REVOKED, 401, '会话先失效时注销必须按现有 401 语义拒绝',
+            );
+        } finally {
+            Event::off('identity.user_deleted', $listenerId);
+        }
+
+        foreach (['users', 'personas', 'user_refresh_tokens', 'user_social_identities'] as $table) {
+            $this->assertSame(1, self::rowCount($table), "$table 不得被失败注销删除");
+        }
+        $this->assertSame([], $deletedEvents, '失败注销不发 identity.user_deleted');
+        $this->assertNotNull(DB::table('users')->where('id', $userId)->first(), '账号仍在，可用其他会话继续登录');
+    }
+
+    /** @throws JsonException */
+    public function testDeleteIsRejectedWhenAccountBannedBeforeDeletionLocks(): void
+    {
+        $session = $this->registerVia();
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $ticket = $this->reauthTicket($session, 'wechat', 'alice', TicketStore::ACTION_DELETE);
+
+        // 「并发封禁先提交」：与 bind 相同的复核顺序，封禁先于删除事务拿到 users 行锁
+        $this->ban($userId);
+
+        $deletedEvents = [];
+        $listenerId = Event::on('identity.user_deleted', static function (array $payload) use (&$deletedEvents): void {
+            $deletedEvents[] = $payload;
+        });
+        try {
+            $this->assertBusinessError(
+                fn () => $this->account->delete($userId, $sid, $ticket),
+                ErrorCode::ACCOUNT_BANNED, 403, '账号先被封禁时普通注销不能执行删除',
+            );
+        } finally {
+            Event::off('identity.user_deleted', $listenerId);
+        }
+
+        $this->assertSame(1, self::rowCount('users'), '封禁复核失败时账号不得被删除');
+        $this->assertSame(1, self::rowCount('user_refresh_tokens'), '会话不得被失败注销删除');
+        $this->assertSame([], $deletedEvents, '失败注销不发 identity.user_deleted');
+    }
+
+    /** @throws JsonException */
+    public function testDeleteWithSessionOnAlreadyGoneAccountReturns401(): void
+    {
+        $session = $this->registerVia();
+        $userId = $session['user']['id'];
+        $sid = $this->sidOf($session);
+        $ticket = $this->reauthTicket($session, 'wechat', 'alice', TicketStore::ACTION_DELETE);
+
+        // 极端并发：注销事务拿锁之前账号已被其他入口删除（会话随级联消失）
+        DB::table('users')->where('id', $userId)->delete();
+
+        $this->assertBusinessError(
+            fn () => $this->account->delete($userId, $sid, $ticket),
+            ErrorCode::TOKEN_REVOKED, 401, '普通入口发现账号已不存在时按 401 语义拒绝（区别于封禁票据入口的幂等返回）',
+        );
+        $this->assertSame(0, self::rowCount('users'));
     }
 
     /** @throws JsonException */

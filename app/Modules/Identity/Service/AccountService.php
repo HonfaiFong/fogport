@@ -154,6 +154,10 @@ final readonly class AccountService
     /**
      * 注销当前账号：消费与本会话绑定、声明为「注销」的重新验证票据
      *
+     * 与封禁票据入口的区别：普通注销携带会话（票据绑定 user/sid），删除事务内会
+     * 按锁序复核该会话仍然有效——票据消费与拿锁之间会话被退出 / 吊销时按现有
+     * 401 TOKEN_REVOKED 语义拒绝，不删除任何数据、不发注销事件。
+     *
      * @throws JsonException
      */
     public function delete(string $userId, string $sessionId, string $reauthTicket): void
@@ -161,11 +165,14 @@ final readonly class AccountService
         $this->tickets->consume(TicketStore::KIND_REAUTH, $reauthTicket, [
             'user_id' => $userId, 'sid' => $sessionId, 'action' => TicketStore::ACTION_DELETE,
         ]);
-        $this->destroyUser($userId);
+        $this->destroyUser($userId, $sessionId);
     }
 
     /**
-     * 确认被封禁账号的注销申请：只认注销票据，不需要会话
+     * 确认被封禁账号的注销申请：只认注销票据，不需要会话。
+     *
+     * 保留封禁票据的现有发放条件（仅 STATUS_BANNED 账号可申请）与生命周期（5 分钟
+     * 一次性）；解封后票据是否继续有效是待决产品项，在此之前票据本身不校验账号状态。
      *
      * @throws JsonException
      */
@@ -175,13 +182,31 @@ final readonly class AccountService
         $this->destroyUser($ticket['user_id']);
     }
 
-    private function destroyUser(string $userId): void
+    /**
+     * 注销删除主体（普通入口与封禁票据入口共用）。
+     *
+     * @param string|null $sessionId 普通登录态注销传入本会话 ID：同一 PG 事务内在
+     *   users 行锁后复核账号资格并锁定会话（与 bind 同序：assertNotBanned →
+     *   lockActiveSession）；封禁票据入口没有会话，传 null 跳过会话复核。
+     */
+    private function destroyUser(string $userId, ?string $sessionId = null): void
     {
         /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
-        DB::transaction(function () use ($userId): void {
+        DB::transaction(function () use ($userId, $sessionId): void {
             $user = User::query()->whereKey($userId)->lockForUpdate()->first();
             if ($user === null) {
+                if ($sessionId !== null) {
+                    // 普通入口：用户行已消失只可能是并发注销完成（会话随级联删除），
+                    // 复核不了会话，按现有 401 语义拒绝；封禁票据入口保持幂等返回。
+                    throw new BusinessException(ErrorCode::TOKEN_REVOKED, '', 401);
+                }
                 return;
+            }
+            // 票据消费到拿锁之间账号可能刚被封禁、会话可能刚被退出 / 全端吊销：
+            // 与 bind 相同的复核顺序（users → user_refresh_tokens），任何一项不过都在删除前失败。
+            if ($sessionId !== null) {
+                $user->assertNotBanned();
+                $this->tokens->lockActiveSession($userId, $sessionId);
             }
             if ($user->status === User::STATUS_BANNED) {
                 // 级联删除也会锁会话行，先取得这些锁，再登记身份标记。
