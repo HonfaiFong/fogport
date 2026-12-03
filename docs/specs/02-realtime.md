@@ -14,7 +14,7 @@ Fogport 采用单机 `webman/push`，由一个 Worker 用 `Workerman\Events\Even
 ## 推帧与离线判定
 
 - 业务调用 `RealtimePusher::pushToUser($userId, $type, $data)`。事件名为 `$type`，载荷为 `{type, ts, data}`，`ts` 是 Unix 秒级时间戳，空载荷编码为 JSON 对象 `{}`。Pusher 帧外层的 `data` 携带 JSON 字符串，使用 SDK 时由 SDK 解析。
-- 在线状态以单机 Worker 的频道订阅状态为准。频道无人订阅、WebSocket 停用或密钥缺失时返回 `false`，调用方可投递离线 Push。频道有订阅且内部 API 接受发布时返回 `true`。查询或发布失败抛异常。查询和发布之间连接状态可能变化，实时事件为尽力投递，客户端重连后通过业务接口补齐状态。
+- 不做发送前在线查询：锁定的 webman/push v1.1.1 对无订阅者频道同样返回发布成功，WS 启用且凭据齐备时发布即返回 `true`（= 发布被回环 API 接受，不承诺在线送达）；WebSocket 停用或密钥缺失返回 `false`，调用方可投递离线 Push。发布失败（内部 API 拒绝 / HTTP 异常）抛异常。普通提醒只允许空载荷，客户端收到帧后统一走业务接口补齐详情；实时事件为尽力投递，客户端重连后通过业务接口补齐状态。
 - 连接和订阅状态保存在 Worker 内存中。将来需要跨节点扩容时可替换 `RealtimePusher` 的后端，沿用业务调用契约。
 
 ## Identity 踢线联动

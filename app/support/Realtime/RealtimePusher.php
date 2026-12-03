@@ -9,6 +9,18 @@ use stdClass;
 use Webman\Push\Api;
 use Webman\Push\PushException;
 
+/**
+ * 私有频道实时推送封装（单机 webman/push v1.1.1 回环 API）。
+ *
+ * 不做发送前在线查询：锁定的 webman/push v1.1.1 对无订阅者频道同样返回发布成功
+ * （vendor Server::onApiClientMessage 的 events 分支无条件 publishToClients 后回 `{}`），
+ * 频道占用查询只是一次额外的回环 HTTP 往返，且结果在发布瞬间即可能过期——
+ * 离线判定由调用方按业务语义处理（普通提醒只发空载荷，客户端收到帧后走 HTTP
+ * after_seq 补齐；离线 Push 是独立链路）。
+ *
+ * 返回值语义：true = 发布被回环 API 接受（不承诺在线送达）；false = WS 禁用 / 凭据未配置
+ * （调用方静默转投既有链路）；查询或发布失败抛异常（真实失败不由本类吞掉）。
+ */
 final class RealtimePusher
 {
     /** @throws PushException webman/push HTTP 调用失败 */
@@ -21,14 +33,6 @@ final class RealtimePusher
 
         $channel = "private-user-$userId";
         $api = new Api($push['api'], $push['app_key'], $push['app_secret']);
-        $info = $api->getChannelInfo($channel);
-        if (!is_bool($info->occupied ?? null)) {
-            throw new RuntimeException('实时推送频道状态查询失败');
-        }
-        if (!$info->occupied) {
-            return false;
-        }
-
         if (!$api->trigger($channel, $type, [
             'type' => $type,
             'ts' => time(),

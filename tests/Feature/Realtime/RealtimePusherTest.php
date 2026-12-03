@@ -58,16 +58,19 @@ final class RealtimePusherTest extends IdentityTestCase
         parent::tearDown();
     }
 
-    public function testOnlinePushUsesPrivateChannelAndEncodesEmptyDataAsObject(): void
+    public function testPublishIsAcceptedWithoutOnlineQueryAndEncodesEmptyDataAsObject(): void
     {
+        // 无发送前在线查询：无订阅者频道同样被回环 API 接受（true = 发布接受，不承诺在线送达），
+        // 离线判定由调用方按业务语义处理
         $pusher = new RealtimePusher();
-        self::assertFalse($pusher->pushToUser('offline', 'MSG_NEW', []));
-        self::assertSame([], $this->events());
+        self::assertTrue($pusher->pushToUser('offline', 'MSG_NEW', []));
+        self::assertCount(1, $this->events());
 
         $before = time();
         self::assertTrue($pusher->pushToUser('user-1', 'MSG_NEW', ['seq' => 42]));
         self::assertTrue($pusher->pushToUser('user-1', 'MSG_NEW', []));
-        [$first, $second] = $this->events();
+        [$offline, $first, $second] = $this->events();
+        $this->assertEvent($offline, 'offline', 'MSG_NEW', []);
         $this->assertEvent($first, 'user-1', 'MSG_NEW', ['seq' => 42]);
         $this->assertEvent($second, 'user-1', 'MSG_NEW', []);
         self::assertInstanceOf(stdClass::class, json_decode($second['data'])->data);
