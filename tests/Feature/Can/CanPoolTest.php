@@ -66,9 +66,16 @@ final class CanPoolTest extends CanTestCase
                 $keys = array_merge($keys, $found);
             }
         }
-        if ($keys !== []) {
-            $redis->command('del', array_values(array_unique($keys)));
+        if ($keys === []) {
+            return;
         }
+        // keys() 返回带 fogport: 前缀的原始键名；带前缀连接的 del 会再次加前缀，
+        // 原样回传等于删除从未生效（类型冲突键会跨用例残留），先剥掉再删
+        $stripped = array_values(array_unique(array_map(
+            static fn (string $key): string => str_starts_with($key, 'fogport:') ? substr($key, strlen('fogport:')) : $key,
+            $keys,
+        )));
+        $redis->command('del', $stripped);
     }
 
     public function testScoreFormulaFollowsMatthewInverseRule(): void
@@ -287,6 +294,155 @@ final class CanPoolTest extends CanTestCase
         $this->assertNull($pool->pick($reader['id'], 9), '空池返回 null');
     }
 
+
+    /** 滑动 TTL：认领时把已缩短的 seen 集合续期回满窗口；耗尽不续期（TTL 保持缩短值） */
+    public function testSeenTtlRenewsOnlyOnActualClaimAndExhaustionDoesNotRenew(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool();
+        $redis = IdentityTestApp::redis();
+        $seenKey = CanPool::seenKey($reader['id']);
+        $this->cans->createCan($author['id'], 1, '唯一候选', 'REAL', null);
+
+        // 首捞认领（TTL 设为满窗口），随后主动缩短，验证下一次认领续期
+        $this->assertNotNull($pool->pick($reader['id'], 1));
+        $redis->command('expire', [$seenKey, 100]);
+
+        $this->assertNull($pool->pick($reader['id'], 1), '耗尽（无候选可认领）不得续期');
+        $ttlAfterExhaustion = (int) $redis->command('ttl', [$seenKey]);
+        $this->assertLessThanOrEqual(100, $ttlAfterExhaustion, '耗尽路径不写 seen，TTL 保持缩短值');
+
+        // 认领路径续期：新罐发布后再次捞取，TTL 回到满窗口（604800）
+        $second = $this->cans->createCan($author['id'], 1, '新候选', 'REAL', null);
+        $item = $pool->pick($reader['id'], 1);
+        $this->assertSame($second['id'], $item['id']);
+        $ttlAfterClaim = (int) $redis->command('ttl', [$seenKey]);
+        $this->assertGreaterThan(100, $ttlAfterClaim, '实际认领必须续期');
+        $this->assertLessThanOrEqual(604800, $ttlAfterClaim);
+        $this->assertGreaterThan(604600, $ttlAfterClaim, '续期按完整 seen TTL 窗口重置');
+    }
+
+    /** 生产默认预算（3×200=600）：第 601 条即使完全合法也绝不进入本次搜索 */
+    public function testProductionBudgetNeverScansThe601stCandidate(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $redis = IdentityTestApp::redis();
+        $this->pool = new CanPool($this->facade, Container::get(SafetyFacadeInterface::class), 200, 3, 604800, 5, 120);
+
+        // 601 个合法候选：分数从新到旧递减，池尾第 601 条（最早创建）完全合法
+        $ids = [];
+        for ($i = 0; $i < 601; $i++) {
+            $ids[] = $this->cans->createCan($author['id'], 1, "预算罐 $i", 'REAL', null)['id'];
+        }
+        $oldest = $ids[0];
+        // 预置 seen：池顶 600 条全部已捞过（模拟长尾用户），第 601 条从未看过
+        $top600 = array_slice(array_reverse($ids), 0, 600);
+        $redis->command('sAdd', array_merge([CanPool::seenKey($reader['id'])], $top600));
+
+        // 一次捞取最多推进 3 个固定窗口（0-199 / 200-399 / 400-599），全部已 seen → 预算耗尽返回 null；
+        // 第 601 条位于偏移 600，从不进入任何窗口
+        $this->assertNull($this->pool->pick($reader['id'], 1), '预算耗尽按候选耗尽返回');
+        $seen = (array) $redis->command('sMembers', [CanPool::seenKey($reader['id'])]);
+        $this->assertCount(600, $seen, '第 601 条未被认领');
+        $this->assertNotContains($oldest, $seen);
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $oldest]), '第 601 条在池中且完全合法——只是预算把它排除');
+
+        // 捞取路径对其他用户依然正常工作（证明只是预算排除而非候选失效或池损坏）
+        $fresh = $this->makeCanUser();
+        $this->assertNotNull($this->pool->pick($fresh['id'], 1), '其他用户照常从池顶捞取');
+    }
+
+    /** 短批窗口与池增长：部分批不放大读取范围；池在请求间增长后按固定窗口命中新增候选 */
+    public function testShortBatchDoesNotEnlargeWindowsAndGrowthIsServedByFixedWindows(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool(); // 每批 2、最多 3 批
+        $redis = IdentityTestApp::redis();
+
+        // 池只有 1 条（< 批容量）：短批覆盖全部池，全 seen 后即确认耗尽
+        $only = $this->cans->createCan($author['id'], 1, '短批罐', 'REAL', null)['id'];
+        $this->assertNotNull($pool->pick($reader['id'], 1));
+        $this->assertNull($pool->pick($reader['id'], 1), '短批全 seen 后耗尽，不产生越界读取');
+
+        // 请求间池增长：新增高分候选进入第一批窗口（旧 seen 不影响新候选认领）
+        $newer = $this->cans->createCan($author['id'], 1, '增长罐', 'REAL', null);
+        $item = $pool->pick($reader['id'], 1);
+        $this->assertSame($newer['id'], $item['id'], '固定窗口按偏移命中增长后的新候选');
+        $seen = (array) $redis->command('sMembers', [CanPool::seenKey($reader['id'])]);
+        $this->assertEqualsCanonicalizing([$only, $newer['id']], array_values($seen));
+    }
+
+    /** 合成错误（WRONGTYPE）：候选读取的命令级错误必须抛出统一失败，绝不误报为空池 */
+    public function testPickThrowsUnifiedFailureWhenCandidateReadFails(): void
+    {
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool();
+        $redis = IdentityTestApp::redis();
+        // 把池键写成 String：zRevRange 遇 WRONGTYPE 返回 false（而非空数组）
+        $redis->command('set', ['sea:pool:1', 'not-a-zset']);
+
+        try {
+            $pool->pick($reader['id'], 1);
+            $this->fail('命令级 Redis 错误必须抛出，而不是被当作空池');
+        } catch (RuntimeException $e) {
+            $this->assertSame('捞罐候选读取失败（Redis 命令错误）', $e->getMessage(), '错误输出不含服务地址 / 凭据 / 业务原文');
+        }
+    }
+
+    /** 合成错误（WRONGTYPE）：认领脚本的错误必须抛出统一失败，绝不误报为「全部已捞过」 */
+    public function testPickThrowsUnifiedFailureWhenClaimScriptFails(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool();
+        $redis = IdentityTestApp::redis();
+        $this->cans->createCan($author['id'], 1, '合法候选', 'REAL', null);
+        // 把 seen 键写成 List：Lua 内 SADD 遇 WRONGTYPE → eval 返回 false
+        $redis->command('lPush', [CanPool::seenKey($reader['id']), 'not-a-set']);
+
+        try {
+            $pool->pick($reader['id'], 1);
+            $this->fail('脚本级 Redis 错误必须抛出，而不是被当作全部已捞过');
+        } catch (RuntimeException $e) {
+            $this->assertSame('捞罐候选认领失败（Redis 脚本错误）', $e->getMessage(), '错误输出不含服务地址 / 凭据 / 业务原文');
+        }
+    }
+
+    /** 合成错误：换入失败必须抛出并保留旧池，命令不得把失败报成重建成功 */
+    public function testRebuildSwapFailureThrowsAndKeepsLivePoolIntact(): void
+    {
+        $author = $this->makeCanUser();
+        $facade = $this->facade;
+        $safety = Container::get(SafetyFacadeInterface::class);
+        $existing = $this->cans->createCan($author['id'], 1, '既有罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+        $drift = UuidV7::generate();
+        $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
+
+        // 故障注入：扫描照常计数，但临时键从不写入 → RENAME 源键缺失 → 换入脚本失败
+        $pool = new readonly class($facade, $safety, 200, 3, 604800, 5, 120) extends CanPool {
+            protected function writeTempMember(string $temp, Can $can): void
+            {
+                // 不写入：临时键不存在，换入必然失败
+            }
+        };
+
+        try {
+            $pool->rebuildSea(1);
+            $this->fail('换入失败必须抛出，而不是继续按成功统计');
+        } catch (RuntimeException $e) {
+            $this->assertSame('捞罐池重建换入失败（旧池保留，可重跑）', $e->getMessage());
+        }
+
+        // live 键原样保留（既有成员 + 漂移成员），临时键已被 finally 清理
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $existing]), '失败后既有成员保留');
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $drift]), '失败后 live 池不被破坏');
+        $this->assertSame([], (array) $redis->command('keys', ['sea:pool:1:rebuild:*']), '临时键已被清理');
+    }
+
     public function testConcurrentPicksClaimDistinctCansForSameUser(): void
     {
         $alice = $this->makeCanUser();
@@ -317,14 +473,13 @@ final class CanPoolTest extends CanTestCase
         $claimed = [];
         foreach ($results as $result) {
             $this->assertTrue($result['ok'], '并发捞取必须业务成功：' . json_encode($result));
-            if ($result['item_id'] !== null) {
-                $claimed[] = $result['item_id'];
-            }
+            // 空结果不允许被丢弃：两个并发请求必须各自拿到非空且互异的合法候选，
+            // 否则「都空也通过」会让去重回归失效
+            $this->assertNotNull($result['item_id'], '并发双方都必须捞到候选：' . json_encode($result));
+            $claimed[] = $result['item_id'];
         }
         $this->assertCount(count(array_unique($claimed)), $claimed, '同一用户的并发捞取绝不重复投递同一罐');
-        foreach ($claimed as $canId) {
-            $this->assertTrue(in_array($canId, [$a, $b], true), '投递只来自 PG 复核过的候选');
-        }
+        $this->assertEqualsCanonicalizing([$a, $b], $claimed, '两个结果恰好是全部两个有效候选');
     }
 
     public function testPruneKeepsTopScoresAndRestoreRecoversRecentChanges(): void

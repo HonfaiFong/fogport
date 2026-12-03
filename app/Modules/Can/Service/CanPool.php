@@ -12,6 +12,7 @@ use app\Modules\Can\Presenter\CanPresenter;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use Carbon\CarbonImmutable;
+use RuntimeException;
 use support\Log;
 use support\Redis;
 use Throwable;
@@ -119,14 +120,23 @@ readonly class CanPool
     /**
      * 随机捞罐：返回一罐公开、非本人、未拉黑、未捞过的罐头视图；候选耗尽返回 null。
      *
-     * 按分数从池顶分批推进：每批 candidate_batch 条、最多 candidate_batches 批（默认 3×200=600），
-     * 常见命中只读第一批；拉黑对端本次请求只查一次；范围随打分变化允许偏移漂移，
+     * 按分数从池顶分批推进：固定批次窗口——第 $b 批固定读取
+     * [b × candidate_batch, (b+1) × candidate_batch - 1]，最多 candidate_batches 批
+     * （默认 3×200=600），两个预算（批数与扫描位置）都被循环结构硬性约束，短批返回
+     * 或池中途增长都不会放大读取范围；常见命中只读第一批。范围随打分变化允许偏移漂移，
      * 不持久化翻页状态，也不扩大权限承诺（每批仍全量 PG 复核）。
+     *
+     * Redis 错误语义（显式区分，绝不把错误误报为「捞空」）：
+     * - zRevRange 返回 false（如 WRONGTYPE 等命令级错误）→ 抛 RuntimeException（全局
+     *   异常处理器统一信封）；空数组才是真实的池耗尽；
+     * - Lua 认领脚本返回空串（''）表示「本批全部已捞过」（显式耗尽值）；false 表示
+     *   脚本级错误 → 抛 RuntimeException。
+     * Redis 系统错误向上抛出，消息不含服务地址 / 凭据 / 业务原文。
      *
      * @return array|null CanPresenter 白名单视图
      *
      * @throws BusinessException 海不存在 404
-     * @throws Throwable Redis 系统错误向上抛（全局异常处理器统一信封）
+     * @throws RuntimeException Redis 命令或脚本级错误
      */
     public function pick(string $viewerId, int $seaId): ?array
     {
@@ -138,17 +148,20 @@ readonly class CanPool
         $seenKey = self::seenKey($viewerId);
         // 拉黑对端本次请求只查询一次（involving 并集读），每批 PG 复核复用同一集合
         $blockedPeers = $this->safety->getMutuallyBlockedUserIds($viewerId);
-        $maxScan = max($this->candidateBatch, $this->candidateBatch * max(1, $this->candidateBatches));
-        $scanned = 0;
+        $batches = max(1, $this->candidateBatches);
 
-        while ($scanned < $maxScan) {
-            // 最高分头部候选按批推进 → 批内乱序取样：反马太池只决定候选范围，最终命中靠随机
-            $ids = $redis->command('zRevRange', [self::poolKey($seaId), $scanned, $scanned + $this->candidateBatch - 1]);
+        for ($batch = 0; $batch < $batches; $batch++) {
+            $offset = $batch * $this->candidateBatch;
+            $ids = $redis->command('zRevRange', [self::poolKey($seaId), $offset, $offset + $this->candidateBatch - 1]);
+            // false 是 phpredis 的命令级错误信号（空池返回空数组）；误当空结果会把故障报成 200 {item:null}
+            if ($ids === false) {
+                throw new RuntimeException('捞罐候选读取失败（Redis 命令错误）');
+            }
             $ids = is_array($ids) ? array_values(array_map('strval', $ids)) : [];
             if ($ids === []) {
-                return null; // 池真实耗尽（本批起点已无候选）
+                return null; // 池真实耗尽（本批窗口起点已无候选）
             }
-            $scanned += count($ids);
+            $poolEndedHere = count($ids) < $this->candidateBatch; // 池尾落在窗口内：后面不再有候选
             shuffle($ids);
 
             // PG 批量复核本批：候选从 Redis 出，权限一律 PG（海 / 公开 / 非本人 / 双向拉黑）
@@ -166,11 +179,15 @@ readonly class CanPool
                 static fn (string $id): bool => $allowed->has($id),
             ));
             if ($candidates === []) {
-                continue; // 本批全被 PG 过滤：在总预算内推进下一批
+                // 本批全被 PG 过滤：若池尾已在本窗口内则确认耗尽，否则推进下一批
+                if ($poolEndedHere) {
+                    return null;
+                }
+                continue;
             }
 
             // 单次 Lua 顺序 SADD 批内首个未捞 ID：Redis 脚本原子执行，并发下同一候选最多被一个请求认领；
-            // 只有实际认领新项才续期 seen Set
+            // 只有实际认领新项才续期 seen Set。返回 ''（显式耗尽值）= 本批全部已捞过；false = 脚本级错误
             $claimed = $redis->command('eval', [
                 "local ttl = tonumber(table.remove(ARGV, 1))\n"
                 . "for _, id in ipairs(ARGV) do\n"
@@ -179,24 +196,34 @@ readonly class CanPool
                 . "    return id\n"
                 . "  end\n"
                 . "end\n"
-                . "return false",
+                . "return ''",
                 [$seenKey, $this->seenTtlSeconds, ...$candidates],
                 1,
             ]);
-            if ($claimed === false || $claimed === null) {
+            if ($claimed === false) {
+                throw new RuntimeException('捞罐候选认领失败（Redis 脚本错误）');
+            }
+            if ($claimed === '' || $claimed === null) {
+                if ($poolEndedHere) {
+                    return null;
+                }
                 continue; // 本批全部已捞过：推进下一批
             }
 
             $can = Can::query()->whereKey((string) $claimed)->first();
             if ($can === null || $can->visibility !== Can::VISIBILITY_PUBLIC) {
-                // 认领后候选已不可见（Redis 投影滞后）：在总预算内推进，afterCommit 投影会修正
+                // 认领后候选已不可见（Redis 投影滞后）：若池尾已在本窗口内则确认耗尽，
+                // 否则推进下一批；afterCommit 投影会修正滞后
+                if ($poolEndedHere) {
+                    return null;
+                }
                 continue;
             }
 
             return CanPresenter::renderMany([$can], $this->identity, $viewerId)[0];
         }
 
-        return null; // 总扫描预算耗尽（默认 600 条）：本次请求按候选耗尽处理
+        return null; // 批数预算耗尽（默认 3 批 / 600 个窗口位置）：本次请求按候选耗尽处理
     }
 
     /**
@@ -287,12 +314,18 @@ readonly class CanPool
             // 临时键容量上限（批间已增量修剪，这里兜底收尾）
             $redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]);
             // 原子换入 + PERSIST：RENAME 会把临时键的 1 小时 TTL 带到 live 键，
-            // 不在同一 Lua 里 PERSIST 则整池一小时后无故丢失（事务级两步不可接受，须原子）
-            $redis->command('eval', [
+            // 不在同一 Lua 里 PERSIST 则整池一小时后无故丢失（事务级两步不可接受，须原子）。
+            // 脚本必须显式确认成功（返回 1）：RENAME / PERSIST 任一失败（如 WRONGTYPE、
+            // 源键缺失）时 phpredis eval 返回 false，未检查会把换入失败误报为重建成功
+            $swapped = $redis->command('eval', [
                 "redis.call('RENAME', KEYS[1], KEYS[2])\nredis.call('PERSIST', KEYS[2])\nreturn 1",
                 [$temp, $live],
                 2,
             ]);
+            if ($swapped !== 1) {
+                // 抛出后由 finally 清理临时键；live 键未被触碰（换入前失败语义：旧池保留，可重跑）
+                throw new RuntimeException('捞罐池重建换入失败（旧池保留，可重跑）');
+            }
         } finally {
             // 换入前失败 / 中断路径清理临时键（成功时 rename 已移走临时键，del 为无害空操作）
             try {
