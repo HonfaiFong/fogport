@@ -123,4 +123,28 @@ final class SeasSeedPlanTest extends TestCase
 
         self::assertCount(1, $plan['conflicts']);
     }
+
+    /** 缺省字段先归一化再比较：首次按默认值插入后，同一配置二次运行必须跳过而不是假报冲突 */
+    public function testOmittedFieldsNormalizeBeforeComparisonSoRepeatRunsSkip(): void
+    {
+        // 省略 name / warning_banner / allow_real_only / sort_order：首次规划为按默认值插入
+        $first = SeasSeedCommand::plan(new Collection(), [['id' => 9001, 'slug' => 'dev-a']]);
+        self::assertSame([], $first['conflicts']);
+        self::assertSame([
+            'id' => 9001,
+            'slug' => 'dev-a',
+            'name' => '',
+            'warning_banner' => null,
+            'allow_real_only' => false,
+            'sort_order' => 0,
+        ], $first['toInsert'][0], '缺省字段按默认值归一化后写入');
+
+        // 既有行正是首次写入的归一化结果：同一配置二次运行必须跳过（可重复）
+        $existing = $this->existing(9001, 'dev-a', '');
+        $existing->sort_order = 0;
+        $second = SeasSeedCommand::plan(new Collection([$existing]), [['id' => 9001, 'slug' => 'dev-a']]);
+        self::assertSame([], $second['conflicts'], '同一配置不得因缺省字段假报冲突');
+        self::assertSame([], $second['toInsert']);
+        self::assertCount(1, $second['skipped']);
+    }
 }

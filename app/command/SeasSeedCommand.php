@@ -119,15 +119,18 @@ final class SeasSeedCommand extends Command
                 continue;
             }
 
+            // 先归一化再做比较与插入：两侧用同一份数据，缺省字段的默认值在两次运行间稳定
+            // （否则「首次按默认值插入、二次按原始缺失值比较」会假报冲突）
+            $normalized = self::normalize($row);
             $existingById = $byId->get($id);
             $existingBySlug = $bySlug->get($slug);
 
             if ($existingById === null && $existingBySlug === null) {
-                $toInsert[] = self::normalize($row);
+                $toInsert[] = $normalized;
                 continue;
             }
             if ($existingById !== null && $existingBySlug !== null) {
-                if (self::sameRow($existingById, $row)) {
+                if (self::sameRow($existingById, $normalized)) {
                     $skipped[] = "$label";
                     continue;
                 }
@@ -141,7 +144,7 @@ final class SeasSeedCommand extends Command
         return ['toInsert' => $toInsert, 'skipped' => $skipped, 'conflicts' => $conflicts];
     }
 
-    /** 与既有行逐字段比较（bool 归一，banner null 等价） */
+    /** 与既有行逐字段比较（bool 归一，banner null 等价）。$row 必须已经 normalize */
     private static function sameRow(Sea $existing, array $row): bool
     {
         foreach (self::FIELDS as $field) {
