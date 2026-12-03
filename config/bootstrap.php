@@ -8,6 +8,8 @@
  */
 
 return [
+    // 生产启动守卫：APP_ENV=production 时拒绝弱密钥 / 调试开关（见 app/bootstrap/ProductionGuard.php）
+    app\bootstrap\ProductionGuard::class,
     // 注册 Illuminate Database：查询构造器、Eloquent、DB Facade
     app\bootstrap\Database::class,
 ];

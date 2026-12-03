@@ -1,8 +1,12 @@
 <?php
 /**
  * HTTP、双优先级队列消费池、Crontab 与 Monitor 统一使用 Event 驱动。
- * 单机 WebSocket 由 webman/push 插件启动。
+ * 单机 WebSocket 由 webman/push 插件启动（固定 1 进程）。
  * 慢 I/O 与高时效推送各用独立队列和进程池。
+ *
+ * 进程数可经环境变量调整（留空用默认值，须为正整数）：
+ * HTTP_WORKER_COUNT（默认 4）、QUEUE_FAST_CONSUMER_COUNT / QUEUE_SLOW_CONSUMER_COUNT（默认各 1）。
+ * WS 与 Crontab 固定 1 进程。文档按实际启用项统计进程，见 README「进程模型」。
  */
 
 use support\Log;
@@ -12,12 +16,22 @@ use Workerman\Events\Event;
 
 global $argv;
 
+// 正整数环境变量：非法值一律回退默认
+$positiveInt = static function (string $key, int $default): int {
+    $value = filter_var(env($key, $default), FILTER_VALIDATE_INT);
+
+    return $value === false || $value < 1 ? $default : $value;
+};
+
+// 生产环境关闭 Monitor 文件热重载（启动守卫另行校验 APP_ENV=production 下的调试开关）
+$isProduction = (string) env('APP_ENV', 'local') === 'production';
+
 return [
     // 主 HTTP 服务：高频 CRUD，保持 Event 驱动
     'webman' => [
         'handler' => Http::class,
         'listen' => 'http://0.0.0.0:8787',
-        'count' => cpu_count() * 4,
+        'count' => $positiveInt('HTTP_WORKER_COUNT', 4),
         'user' => '',
         'group' => '',
         'reusePort' => false,
@@ -36,7 +50,7 @@ return [
     'consumer_fast' => [
         'handler' => Webman\RedisQueue\Process\Consumer::class,
         'enable' => filter_var(env('QUEUE_FAST_ENABLED', false), FILTER_VALIDATE_BOOL),
-        'count' => 4,
+        'count' => $positiveInt('QUEUE_FAST_CONSUMER_COUNT', 1),
         'eventLoop' => Event::class,
         'constructor' => [
             'consumer_dir' => base_path() . '/app/queue/redis/fast'
@@ -47,7 +61,7 @@ return [
     'consumer_slow' => [
         'handler' => Webman\RedisQueue\Process\Consumer::class,
         'enable' => filter_var(env('QUEUE_SLOW_ENABLED', false), FILTER_VALIDATE_BOOL),
-        'count' => 4,
+        'count' => $positiveInt('QUEUE_SLOW_CONSUMER_COUNT', 1),
         'eventLoop' => Event::class,
         'constructor' => [
             'consumer_dir' => base_path() . '/app/queue/redis/slow'
@@ -64,6 +78,7 @@ return [
     // File update detection and automatic reload
     'monitor' => [
         'handler' => app\process\Monitor::class,
+        'enable' => !$isProduction,
         'reloadable' => false,
         'eventLoop' => Event::class,
         'constructor' => [

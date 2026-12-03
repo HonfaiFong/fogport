@@ -15,6 +15,9 @@
 use support\Request;
 
 return [
+    // 运行环境标识（local / production）。production 时启动守卫与进程配置收紧，见
+    // app\bootstrap\ProductionGuard 与 config/process.php 的 Monitor 开关
+    'env' => (string) env('APP_ENV', 'local'),
     // 安全默认：未显式设置 APP_DEBUG=true 时不向客户端暴露任何底层错误信息
     'debug' => filter_var(env('APP_DEBUG', false), FILTER_VALIDATE_BOOL),
     'error_reporting' => E_ALL,
