@@ -293,7 +293,7 @@ Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、�
 ### 7.2 部署约束
 
 - **`.env` 覆盖进程环境变量**：webman 的每个 Worker 启动时用 `Dotenv::createUnsafeMutable` 重新加载项目 `.env`，`.env` 里的值会覆盖容器 / 进程注入的同名变量。配置必须落在 `.env`，或确保部署环境没有 `.env` 文件（Phinx CLI 在 `phinx.php` 里按同一优先级读取，见对照测试 `tests/Unit/PhinxConfigTest.php`）
-- **`APP_ENV=production` 启动守卫**（`app\bootstrap\ProductionGuard`）：`APP_ENV=production` 时每个 Worker 启动校验 JWT_ACCESS_SECRET、SCOPED_TOKEN_SECRET、IDENTITY_BAN_MARKER_SECRET、SAFETY_FINGERPRINT_SECRET 非空、≥32 字节且不是 `.env.example` 的开发占位值；DB/Redis 密码非空且非占位值；启用 WS 时 PUSH_APP_KEY/PUSH_APP_SECRET 非空；`APP_DEBUG=true` 直接拒绝。任一违反即抛异常拒绝启动。`APP_ENV` 非 production 时不做任何校验（本地开发照常）
+- **`APP_ENV=production` 启动守卫**（`app\bootstrap\ProductionGuard`）：`APP_ENV=production` 时每个 Worker 启动与 `start`/`reload`/`migrate` 预检校验 JWT_ACCESS_SECRET、SCOPED_TOKEN_SECRET、IDENTITY_BAN_MARKER_SECRET、SAFETY_FINGERPRINT_SECRET 非空、≥32 字节且不是 `.env.example` 的开发占位值；DB/Redis 密码非空且非占位值；启用 WS 时 PUSH_APP_KEY 非空非占位且 PUSH_APP_SECRET 非空非占位、≥32 字节；开启微信登录时校验 WECHAT_APP_ID / WECHAT_APP_SECRET 非空非占位；开启 QQ 登录时校验 QQ_APP_ID 非空非占位；`APP_DEBUG=true` 直接拒绝。任一违反即抛异常拒绝启动。`APP_ENV` 非 production 时不做任何校验（本地开发照常）
 - **Monitor 与进程数**：`APP_ENV=production` 关闭 Monitor 热重载进程；HTTP/快/慢队列进程数由 `HTTP_WORKER_COUNT`（默认 4）、`QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）调整，WS 与 Crontab 固定 1。Compose 编排与迁移顺序见仓库根 `compose.prod.yaml` 与 README
 - **`APP_DEBUG` 必须为 false**：`config/app.php` 的 `debug` 由 `APP_DEBUG` 解析，未设置或无法识别一律按 false。只有显式 `true` / `1` 时未预期异常的原始消息才会进入响应；生产兜底错误固定为「服务器内部错误，请稍后重试」并带 `trace_id`，完整堆栈只进日志
 - **`JWT_ACCESS_SECRET`**：留空或少于 32 字节时鉴权接口返回 500（日志里有原因），其余接口不受影响；轮换会使所有 Access Token 立即失效（Refresh Token 不受影响）

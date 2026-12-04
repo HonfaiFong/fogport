@@ -33,7 +33,7 @@ if (in_array($command, ['start', 'restart', 'reload'], true)) {
             Dotenv\Dotenv::createUnsafeMutable(__DIR__)->load();
         }
         Webman\Config::clear();
-        Webman\Config::load(config_path(), ['route', 'container']);
+        support\App::loadAllConfig(['route', 'container']);
         app\bootstrap\ProductionGuard::start(null);
     } catch (app\bootstrap\ProductionGuardException $e) {
         // 字段级清单不含配置值，原样输出
