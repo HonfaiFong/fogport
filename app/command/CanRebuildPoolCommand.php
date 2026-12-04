@@ -17,9 +17,9 @@ use Throwable;
  * 捞罐池按海分批重建命令（可重跑，幂等）。
  *
  * 用途：池键丢失 / 大面积投影漂移 / 首次部署时的故障恢复入口。
- * 流程：分批累积到临时键（批间修剪）→ 修剪容量上限 → 单次 Lua 原子换入（先 TYPE 校验与
- * RENAME 权限预检，再 PERSIST+RENAME；RENAME 异常时脚本内恢复临时 TTL）→ 换入后 resync
- * 近期变更收敛并再次修剪。
+ * 流程：分批累积到临时键（同一 Lua 脚本预检 EXPIRE ACL 并设置 1h TTL，批间修剪）→ 修剪容量上限 →
+ * 单次 Lua 原子换入（TYPE 校验 + ZCARD 非空 + 单源 ZUNIONSTORE 复制至 live 并清除目标 TTL，
+ * 保留临时键有限 TTL）→ 换入后 resync 近期变更收敛并再次修剪。
  *
  * 三类结果语义（与 CanPool::rebuildSea / 04-can 一致）：
  * - 已确认换入前失败（扫描 / 累积 / 空海清理被服务端明确拒收 / 换入前被服务端明确拒绝）：旧池保留原样，本命令报错退出，可重跑；
@@ -82,7 +82,7 @@ class CanRebuildPoolCommand extends Command
                 if ($count === 0) {
                     $output->writeln("<info>sea $seaId: 累积 0 罐头，已清理空海旧池（若有并发发布将经 resync 或定时恢复收敛）</info>");
                 } else {
-                    $output->writeln("<info>sea $seaId: 累积 $count 罐头，池已原子换入（PERSIST 永久化；换入后修剪或恢复异常仅记 warning 并由定时恢复收敛）</info>");
+                    $output->writeln("<info>sea $seaId: 累积 $count 罐头，池已原子换入（正式池无 TTL；换入后修剪或恢复异常仅记 warning 并由定时恢复收敛）</info>");
                 }
             } catch (PoolSwapUncertainException $e) {
                 // 服务端未确认：严禁回报「旧池保留」

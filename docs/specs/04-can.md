@@ -200,12 +200,12 @@
 - 源码上界（由循环结构决定，候选阶段）：无批内竞态失效时每批 1 次批量复核 + 至多 1 次认领重读（总计 PG 查询 ≤ `2 + 2B` = 8，Redis 往返 ≤ `2B`）；发生认领后竞态失效时在同一批剩余合法候选中顺延尝试，总读取候选仍不超过 `3 × 200 = 600`。命中出站的渲染阶段（`CanPresenter`）单条结果最多再加 3 次 PG 查询（参加者批量、共鸣状态、作者批量）。
 - 实测（独立收集的查询日志，隔离测试库；口径：**只统计 `CanPool::pick` 一次调用的 PG 查询**，不含 HTTP 鉴权 / 限流）：**8 次** = 海存在 1 + 拉黑并集 1 + 批量复核 3（首批全被拉黑过滤 → 次批复核 + 命中罐认领重读，`cans` 共 3 条）+ 出站渲染 3（`can_participants` / `can_likes` / `users` 批量各 1）。逐条核对，未提出新索引。
 
-**故障语义**：候选耗尽 / 全被 PG 过滤 / 批数预算耗尽 → `200 {item: null}`（不是错误）；Redis 命令级错误显式区分——`zRevRange` 返回 `false`（空池返回空数组，二者不相等）与认领脚本返回 `false`（耗尽返回空串，二者不相等）都抛 `RuntimeException`，由全局异常处理器输出统一信封（500 `INTERNAL_ERROR`），绝不把驱动错误误报为空结果；错误消息只含操作语义，不带服务地址 / 凭据 / 业务原文。重建命令的换入脚本只有显式返回 `1` 才进入修复段、空海 `DEL` 只有返回整数（含 `0`）才确认成功；仅当服务端明确拒收且确认未换入/未删除时抛出并保留旧池（可重跑），无确认且无明确拒收证据时归为结果未确认并抛出（不保证旧池状态），日志与 CLI 不输出服务端错误原文。
+**故障语义**：候选耗尽 / 全被 PG 过滤 / 批数预算耗尽 → `200 {item: null}`（不是错误）；Redis 命令级错误显式区分——`zRevRange` 返回 `false`（空池返回空数组，二者不相等）与认领脚本返回 `false`（耗尽返回空串，二者不相等）都抛 `RuntimeException`，由全局异常处理器输出统一信封（500 `INTERNAL_ERROR`），绝不把驱动错误误报为空结果；错误消息只含操作语义，不带服务地址 / 凭据 / 业务原文。重建命令的换入脚本只有显式返回 `'SWAPPED'` 才进入修复段、返回 `'NOT_SWAPPED'` 归为确认未换入、空海 `DEL` 只有返回非负整数（含 `0`）才确认成功；仅当服务端明确拒收且确认未换入/未删除时抛出并保留旧池（可重跑），无确认且无明确拒收证据时归为结果未确认并抛出（不保证旧池状态），日志与 CLI 不输出服务端错误原文。
 
 **维护（所有者：Crontab 进程 / 运维命令）**：
 - Crontab 每小时 `pruneAndRestore()` / `pruneAndRestoreWithSummary()`：**逐海先恢复再修剪，按海隔离失败**——每海先按 `updated_at` 恢复默认 **120 分钟**恢复窗口（`pool.restore_window_minutes`）内变更罐头的投影（公开 → ZADD 当前分，非公开 → 清残留），再按分数修剪只保留最高 `keep_top`（5000）。顺序保证最终修剪成功时池收敛至 `keep_top` 上限；单海失败只记录 `sea_id`、阶段（`restore` / `prune`）与脱敏异常类别（不落连接异常原文），不阻断其余情绪海，由 Crontab 根据汇总区分成功（`info`）、部分失败（`warning`）、失败（`error`），下个周期自愈。
 - **超窗与丢池恢复**：每小时恢复只覆盖默认 **120 分钟**内的 `updated_at` 变更；对于超过 120 分钟恢复窗口的历史变更或候选池丢失场景，必须执行 `php webman can:rebuild-pool [--sea=ID]` 从 PostgreSQL 重跑恢复。
-- 按海分批重建入口（幂等可重跑）：`php webman can:rebuild-pool [--sea=ID] [--chunk=500]`（`chunk` 校验 1~5000、`sea` 必须存在）。流程：分批累积到独立临时键（`sea:pool:{id}:rebuild:{rand}`，写入即续 1 小时 TTL，**批间修剪**使构建期峰值受 `keep_top + 批大小` 约束）→ 临时键修剪容量上限 → **单次 Lua 原子换入**（先 `pcall TYPE` 校验 `zset`；在 `PERSIST` 去掉 1 小时 TTL 前先用 Redis 7 `redis.acl_check_cmd` 校验 `RENAME` 权限，无权即提前返回 `NOT_SWAPPED` 并保留临时 TTL；再用 `pcall` 执行 `PERSIST` 与 `RENAME`，若 `RENAME` 仍遇运行时错误失败则在脚本内为临时键恢复 TTL 后再返回 `NOT_SWAPPED`，避免即使 `finally DEL` 亦失败时临时键因 `TTL=-1` 永久残留；正常换入返回 `1` 后 live 永久化 `TTL = -1`）→ 换入后按重建起点 `resyncRecent` 收敛并发写 → 收敛后再修剪（最终修剪成功时收敛至 `keep_top`；若换入后 `resyncRecent` 或最终修剪失败则记 warning，由后续定时维护收敛）。空海 `DEL` 沿用同一确认判定契约：`0` / 正整数均成功，明确服务端前置拒收报「旧池保留」，未获确证的 `false` / 传输异常报「换入结果未确认」；成功清掉 live 后同样走 `resyncRecent` 补回并发发布。
+- 按海分批重建入口（幂等可重跑）：`php webman can:rebuild-pool [--sea=ID] [--chunk=500]`（`chunk` 校验 1~5000、`sea` 必须存在）。流程：分批经 `WRITE_TEMP_SCRIPT` 累积到独立临时键（`sea:pool:{id}:rebuild:{rand}`；同一 Lua 脚本先用 Redis 7 `redis.acl_check_cmd` 预检 `EXPIRE` / `ZADD` 权限后再写并续 1 小时 TTL，内部按 500 条分片避开 Lua 5.1 `unpack` 栈上限；**批间修剪**使构建期峰值受 `keep_top + 批大小` 约束）→ 临时键修剪容量上限 → **单次 Lua 原子换入**（先 `pcall TYPE` 校验 `zset` 且 `ZCARD >= 1`，再用单源 `ZUNIONSTORE` 将已裁剪临时池复制到 live：Redis `*STORE` 自动清除 live TTL 使其 `TTL = -1`，同时临时源全程保留有限 TTL；换入成功后尽力 `DEL` 清理临时键并返回 `'SWAPPED'`；`TYPE` 不符或 `ZUNIONSTORE` 被拒时返回 `'NOT_SWAPPED'`，live 未动且临时键保持有限 TTL）→ 换入后按重建起点 `resyncRecent` 收敛并发写 → 收敛后再修剪（最终修剪成功时收敛至 `keep_top`；若换入后 `resyncRecent` 或最终修剪失败则记 warning，由后续定时维护收敛）。空海 `DEL` 沿用同一确认判定契约：`0` / 正整数均成功，明确服务端前置拒收报「旧池保留」，未获确证的 `false` / 传输异常报「换入结果未确认」；成功清掉 live 后同样走 `resyncRecent` 补回并发发布。
 - 三类结果语义（代码 / CLI / 文档一致）：
   - **已知换入前失败（旧池保留）**：扫描、临时键写入/修剪、空海 `DEL` 或换入脚本被服务端明确拒收（`NOT_SWAPPED` / `NOPERM` / `READONLY` 等）→ live 键未被触碰，**旧池保留**原样，应用抛 `RuntimeException`、CLI 报错「旧池保留，可重跑」并退出失败（不输出服务端错误原文）；临时键由 `finally` 清理，且因前置保护即使 `DEL` 失败也维持有限 TTL 自动消亡。
   - **换入结果未确认（结果不明）**：向 Redis 发出换入 `EVAL` 或空海 `DEL` 后未收到服务端明确结果（如连接断开、读超时、未收到回复、或无服务端前置拒收证据的 `false`）→ 应用抛 `PoolSwapUncertainException`、CLI 输出「**换入结果未确认**，不保证旧池状态，可重跑」并退出失败（严禁保证旧池保留）。
@@ -234,9 +234,12 @@
   - `LikeApiTest`：点赞 / 取消幂等与原子计数、`liked_by_me` 批查、可见性 404、限流、多进程并发重复点赞恰好计数一次
   - `CanPoolTest`：评分公式（红利 / 衰减 / 封顶）、按 PG 状态投影（发布 / 删除 / 评论计数 / 恢复 PUBLIC）、
     候选过滤（私有 / 本人 / 拉黑 / 漂移成员）、seen 去重与 TTL 续期、多进程并发捞取不重复投递、
-    真短批快照停止与下请求命中 / 满批同请求继续 / 600 条预算保护、修剪保留最高分与窗口恢复、
-    按海重建幂等与故障分类（PERSIST / RENAME+DEL ACL 拒收与临时 TTL 保留、未收到已执行换入回复、
-    空海 DEL=0/丢确认/ACL 拒收区分、换入后修剪 false 超限记 warning 且不作容量承诺）、暗隐藏经事件移出池、pick HTTP 边界（鉴权 / 严格入参 / 404 / 空池 / 限流）
+    真短批快照停止与下请求命中 / 满批同请求继续 / 600 条预算保护 / 短批剩余候选重试 / 双向拉黑竞态、
+    修剪保留最高分与窗口恢复 / 两海隔离与 Crontab 汇总、
+    按海重建幂等与故障分类（WRITE_TEMP_SCRIPT 首次 EXPIRE ACL 预检与 5000 条分片写入 /
+    ZUNIONSTORE 清除 live TTL 并保留临时 TTL / ZUNIONSTORE+DEL ACL 拒收与临时 TTL 保留 / 未收到已执行换入回复 /
+    空海 DEL=0/丢确认/ACL 拒收区分 / 换入后修剪 false 超限记 warning 且不作容量承诺 / 超窗后重建）、
+    暗隐藏经事件移出池、pick HTTP 边界（鉴权 / 严格入参 / 404 / 空池 / 限流）
   - `CanReportTest` / `CommentReportTest`：CAN / COMMENT 载体接生产 TargetRegistry——可见性解析、固定标签、
     拉黑 / 隐藏不可报、达阈值自动处置（暗隐藏 / 折叠 + reply_count 同步）、处置器对状态不符目标返回 null
 - 容器装配契约（`tests/Unit/ContainerTest.php`）：Can 系服务单例、控制器构造注入与每请求重建。

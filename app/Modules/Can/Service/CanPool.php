@@ -39,10 +39,13 @@ use Throwable;
  *   可重跑的按海分批重建入口 rebuildSea()（命令 can:rebuild-pool）。
  *
  * 本服务无状态：Redis 连接按操作现取（严禁缓存进属性），容器装配 singleton。
- * 允许继承（非 final）：仅为了故障注入测试覆写 writeTempMember 模拟重建中途失败。
+ * 允许继承（非 final）：仅为了故障注入测试覆写 writeTempChunk / resyncRecent / claimCandidates 模拟竞态或中途失败。
  */
 readonly class CanPool
 {
+    /** 重建临时池过期时间（秒） */
+    public const int TEMP_TTL_SECONDS = 3600;
+
     /** 反马太红利：零回复罐头的加分（秒） */
     public const int FRESH_BONUS = 14400;
 
@@ -52,40 +55,62 @@ readonly class CanPool
     public const int REPLY_DECAY_CAP = 21600;
 
     /**
+     * 临时池写入与 TTL 保护 Lua 脚本（KEYS[1]=temp, ARGV[1]=ttl, ARGV[2..]=score,member...）：
+     * 1. 在首次 ZADD 前用 Redis 7 redis.acl_check_cmd 核对 EXPIRE 与 ZADD 权限，避免无权限时落出 TTL=-1 孤儿键；
+     * 2. 每片最多 500 条（1000 个参数）分次调用 ZADD，避开 Lua 5.1 unpack 栈上限；
+     * 3. 同一脚本执行 EXPIRE 续期，保证临时键始终带有限 TTL；
+     * 4. 返回 'OK' 或显式 'DENIED' 状态字面量。
+     */
+    public const string WRITE_TEMP_SCRIPT = <<<'LUA'
+if redis.acl_check_cmd and not redis.acl_check_cmd('EXPIRE', KEYS[1], ARGV[1]) then
+  return 'DENIED'
+end
+if redis.acl_check_cmd and not redis.acl_check_cmd('ZADD', KEYS[1], ARGV[2], ARGV[3]) then
+  return 'DENIED'
+end
+for i = 2, #ARGV, 1000 do
+  local stop = math.min(i + 999, #ARGV)
+  local added = redis.pcall('ZADD', KEYS[1], unpack(ARGV, i, stop))
+  if type(added) == 'table' and added['err'] ~= nil then
+    return 'DENIED'
+  end
+end
+local expired = redis.pcall('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+if type(expired) == 'table' and expired['err'] ~= nil then
+  return 'DENIED'
+end
+if expired ~= 1 then
+  return 'DENIED'
+end
+return 'OK'
+LUA;
+
+    /**
      * 原子换入 Lua 脚本（KEYS[1]=temp, KEYS[2]=live）：
-     * 1. 先检查临时键类型为 zset（含缺失），不符则立即返回 NOT_SWAPPED 拒绝，不触碰任何键；
-     * 2. 在 PERSIST 移除 1h TTL 之前先经 Redis 7 redis.acl_check_cmd 核对 RENAME 权限，
-     *    若 RENAME 无权则提前拒绝，临时键保持原有限 TTL（即使后续 finally DEL 也失败亦不会永久残留）；
-     * 3. 用 pcall 调 PERSIST；若被拒绝则以 NOT_SWAPPED 拒绝（live 未动，TTL 未动）；
-     * 4. 用 pcall 调 RENAME；若在 PERSIST 之后仍因运行时错误失败，立即恢复临时键 TTL 后再返回
-     *    NOT_SWAPPED 错误，避免 TTL=-1 的临时键永久残留；
-     * 5. 全部成功返回 1。
+     * 1. 先检查临时键类型为 zset 且非空（ZCARD >= 1），不符立即返回 'NOT_SWAPPED'，不触碰 live；
+     * 2. 用单源 ZUNIONSTORE 将已裁剪的临时池复制到 live：Redis *STORE 自动清除 live TTL（TTL=-1）
+     *    并原样保留临时键的有限 TTL；若 ZUNIONSTORE 被拒（NOPERM / READONLY / OOM 等），
+     *    pcall 捕获并返回 'NOT_SWAPPED'，live 未动且临时键保持有限 TTL（无需 PERSIST / EXPIRE 兜底）；
+     * 3. 换入成功后尽最大努力 DEL 清理临时键，返回显式状态 'SWAPPED'。
      */
     public const string SWAP_SCRIPT = <<<'LUA'
 local t = redis.pcall('TYPE', KEYS[1])
-if type(t) ~= 'table' then
-  return redis.error_reply('NOT_SWAPPED: unexpected TYPE reply')
+if type(t) ~= 'table' or t['err'] ~= nil or t['ok'] ~= 'zset' then
+  return 'NOT_SWAPPED'
 end
-if t['err'] ~= nil then
-  return redis.error_reply('NOT_SWAPPED: ' .. t['err'])
+local zcard = redis.pcall('ZCARD', KEYS[1])
+if type(zcard) ~= 'number' or zcard < 1 then
+  return 'NOT_SWAPPED'
 end
-if t['ok'] ~= 'zset' then
-  return redis.error_reply('NOT_SWAPPED: rebuild temp key is not a zset')
+local copied = redis.pcall('ZUNIONSTORE', KEYS[2], 1, KEYS[1])
+if type(copied) == 'table' and copied['err'] ~= nil then
+  return 'NOT_SWAPPED'
 end
-if redis.acl_check_cmd and not redis.acl_check_cmd('RENAME', KEYS[1], KEYS[2]) then
-  return redis.error_reply('NOT_SWAPPED: NOPERM User has no permissions to run the rename command')
+if type(copied) ~= 'number' then
+  return 'NOT_SWAPPED'
 end
-local ttl = tonumber(redis.pcall('TTL', KEYS[1]))
-local persisted = redis.pcall('PERSIST', KEYS[1])
-if type(persisted) == 'table' and persisted['err'] ~= nil then
-  return redis.error_reply('NOT_SWAPPED: ' .. persisted['err'])
-end
-local renamed = redis.pcall('RENAME', KEYS[1], KEYS[2])
-if type(renamed) == 'table' and renamed['err'] ~= nil then
-  redis.pcall('EXPIRE', KEYS[1], (ttl and ttl > 0) and ttl or 3600)
-  return redis.error_reply('NOT_SWAPPED: ' .. renamed['err'])
-end
-return 1
+redis.pcall('DEL', KEYS[1])
+return 'SWAPPED'
 LUA;
 
     public function __construct(
@@ -388,29 +413,22 @@ LUA;
     }
 
     /**
-     * 可重跑的按海分批重建（幂等）：分批累积到独立临时键（批间修剪，构建期即受容量约束，
-     * 不全量历史驻留）→ 临时键修剪容量上限 → **单次 Lua 原子换入**（脚本内先校验临时键
-     * 类型，并在 PERSIST 移除 1h TTL 前先用 Redis 7 acl_check_cmd 核对 RENAME 权限，随后
-     * pcall 执行 PERSIST 与 RENAME；若 RENAME 仍失败则脚本内恢复临时键 TTL 后再返回
-     * NOT_SWAPPED 错误）→ 空海清掉 live 并按重建起点 resync 收敛 → 换入后 resync 近期变更
-     * 收敛并发写 → 收敛后再次修剪。
+     * 可重跑的按海分批重建（幂等）：分批累积到独立临时键（单次 Lua 保护 EXPIRE 权限与 1h TTL，
+     * 批间修剪使峰值受 keep_top + 批大小约束）→ 临时键修剪容量上限 → **单次 Lua 原子换入**
+     * （TYPE 校验 zset + ZCARD 非空 + 单源 ZUNIONSTORE 复制至 live 清除目标 TTL、保留临时键有限 TTL，
+     * 返回显式状态 'SWAPPED' / 'NOT_SWAPPED'）→ 空海 DEL 清旧池（整数 0 或正数确认）并 resync →
+     * 换入后 resync 近期变更收敛并发写 → 收敛后再次修剪。
      *
      * 异常与告警语义（三类结果，代码 / CLI / 04-can 一致）：
-     * - **已知换入前失败**（扫描、临时键写入/修剪、空海 DEL 被服务端明确拒收、换入前被服务端
-     *   明确拒绝 NOT_SWAPPED / NOPERM 等）：live 键未被触碰，旧池保留原样，抛 RuntimeException
-     *   （CLI 报「旧池保留，可重跑」）；临时键由 finally 清理 + 保留 TTL 双保险。
+     * - **已知换入前失败**（扫描、临时键写入/修剪、换入脚本显式返回 'NOT_SWAPPED'、空海 DEL 或
+     *   EVAL 被服务端明确拒收 NOPERM / READONLY 等）：live 键未被触碰，旧池保留原样，抛 RuntimeException
+     *   （CLI 报「旧池保留，可重跑」）；临时键由 finally 清理 + 保留有限 TTL 双保险。
      * - **换入结果未确认**（向 Redis 发出换入或空海 DEL 命令后未收到明确执行结果，如网络断开 /
-     *   读超时 / 无服务端前置拒收证据的 false 或异常）：抛 PoolSwapUncertainException（「换入结果未确认」，
+     *   读超时 / 无服务端前置拒收证据的 false 或非预期返回值）：抛 PoolSwapUncertainException（「换入结果未确认」，
      *   CLI 同样报「换入结果未确认」，不保证旧池状态，可重跑）。
      * - **已换入后修复失败**（resync / 收敛后修剪含 zRemRangeByRank 返回 false）：池已切换为新池，
      *   异常只记 warning（不向上抛、不回报「旧池保留」，且不承诺池大小在容量上限内），
      *   由每小时定时恢复（pruneAndRestore）收敛，且重建本身可重跑。
-     *
-     * TTL 语义：Redis RENAME 会把临时键的 1 小时 TTL 带到 live 键——换入必须与 PERSIST 同一 Lua
-     * 原子完成，否则整池一小时后无故丢失；RENAME 被拒或失败时，提前校验 + 脚本内恢复保证临时键
-     * 不因失去 TTL 而永久残留。空海清掉 live 不残留旧池，重建期间的并发发布由 resync 补回。
-     * 排序为重建时刻快照（近似最新），最终一致由换入后 resync 收敛。
-     * 供 `php webman can:rebuild-pool` 与故障恢复使用。
      *
      * @param int $chunk 每批罐头数（1~5000）
      *
@@ -431,10 +449,9 @@ LUA;
         try {
             Can::query()->scopes(['inSea' => [$seaId]])->where('visibility', Can::VISIBILITY_PUBLIC)
                 ->orderBy('id')->chunkById($chunk, function ($cans) use ($redis, $temp, &$count): void {
-                    foreach ($cans as $can) {
-                        $this->writeTempMember($temp, $can);
-                        $count++;
-                    }
+                    $batch = $cans->all();
+                    $this->writeTempChunk($temp, $batch);
+                    $count += count($batch);
                     // 构建期按批修剪：临时池不全量历史驻留，峰值受 keep_top + 批大小约束
                     if ($redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]) === false) {
                         throw new RuntimeException('捞罐池重建批间修剪失败（Redis 命令错误，旧池保留，可重跑）');
@@ -442,7 +459,7 @@ LUA;
                 });
 
             if ($count === 0) {
-                // 空海：清掉 live 不残留旧池（整数 0 与正整数均确认成功）；
+                // 空海：清掉 live 不残留旧池（整数 0 或正整数均确认成功）；
                 // 仅在收到服务端明确前置拒收时确认「旧池保留」，未获确证的 false / 传输异常一律报结果未确认。
                 $preSwapMsg = '捞罐池重建空海清理失败（旧池保留，可重跑）';
                 $uncertainMsg = '捞罐池重建换入结果未确认（空海清理未收到服务端确认，不保证旧池状态，可重跑）';
@@ -452,7 +469,7 @@ LUA;
                 } catch (Throwable $e) {
                     $this->throwSwapFailure($redis, null, $e, $preSwapMsg, $uncertainMsg);
                 }
-                if (!is_int($deleted)) {
+                if (!is_int($deleted) || $deleted < 0) {
                     $this->throwSwapFailure($redis, $deleted, null, $preSwapMsg, $uncertainMsg);
                 }
 
@@ -469,9 +486,9 @@ LUA;
             if ($redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]) === false) {
                 throw new RuntimeException('捞罐池重建收尾修剪失败（Redis 命令错误，旧池保留，可重跑）');
             }
-            // 原子换入：只有脚本显式返回 1 才确认换入成功；
-            // 仅当收到 Redis 服务端明确的换入前拒收（NOT_SWAPPED: / NOPERM / READONLY 等）时
-            // 才可确认「旧池保留」，网络断开 / 超时 / 无服务端前置错误的 false 一律按结果未确认处理。
+            // 原子换入：只有脚本显式返回 'SWAPPED' 才确认换入成功；
+            // 脚本返回 'NOT_SWAPPED' 或 EVAL 本身收到明确 Redis 前置拒收时确认「旧池保留」，
+            // 网络断开 / 超时 / 无服务端前置错误的 false 或异常一律按结果未确认处理。
             $swapPreSwapMsg = '捞罐池重建换入失败（旧池保留，可重跑）';
             $swapUncertainMsg = '捞罐池重建换入结果未确认（服务端未返回确认，不保证旧池状态，可重跑）';
             $this->clearLastRedisError($redis);
@@ -484,11 +501,14 @@ LUA;
             } catch (Throwable $e) {
                 $this->throwSwapFailure($redis, null, $e, $swapPreSwapMsg, $swapUncertainMsg);
             }
-            if ($swapped !== 1) {
+            if ($swapped === 'NOT_SWAPPED') {
+                throw new RuntimeException($swapPreSwapMsg);
+            }
+            if ($swapped !== 'SWAPPED') {
                 $this->throwSwapFailure($redis, $swapped, null, $swapPreSwapMsg, $swapUncertainMsg);
             }
         } finally {
-            // 换入前失败 / 中断路径清理临时键（成功时 rename 已移走临时键，del 为无害空操作）
+            // 换入前失败 / 中断路径清理临时键（成功时脚本内 DEL 已清理，这里兜底无害）
             try {
                 $redis->command('del', [$temp]);
             } catch (Throwable) {
@@ -511,19 +531,38 @@ LUA;
     }
 
     /**
-     * 临时键写入（protected 供故障注入测试覆写）：写入即续 TTL，异常中断的临时键 1 小时内自动消亡
+     * 临时键批量写入（protected 供故障注入测试覆写）：
+     * 同一 Lua 脚本先以 acl_check_cmd 核对 EXPIRE/ZADD 权限，再写入临时池并续期 1 小时 TTL，
+     * 防止首次 ZADD 成功而 EXPIRE 被拒造成临时键永久残留；内部按 500 条分片。
      *
+     * @param iterable<Can> $cans
      * @throws Throwable Redis 故障向上传播（换入前失败，旧池保留）
      */
-    protected function writeTempMember(string $temp, Can $can): void
+    protected function writeTempChunk(string $temp, iterable $cans): void
     {
-        $redis = Redis::connection();
-        // false 是命令级错误（zAdd 正常返回 0/1）；静默吞掉会让损坏的临时池在换入后被误报为成功
-        if ($redis->command('zAdd', [$temp, self::score($can), $can->id]) === false) {
-            throw new RuntimeException('捞罐池重建临时键写入失败（Redis 命令错误，旧池保留，可重跑）');
+        $pairs = [];
+        foreach ($cans as $can) {
+            $pairs[] = (string) self::score($can);
+            $pairs[] = $can->id;
         }
-        if ($redis->command('expire', [$temp, 3600]) === false) {
-            throw new RuntimeException('捞罐池重建临时键续期失败（Redis 命令错误，旧池保留，可重跑）');
+        if ($pairs === []) {
+            return;
+        }
+
+        $redis = Redis::connection();
+        foreach (array_chunk($pairs, 1000) as $slice) {
+            try {
+                $ok = $redis->command('eval', [
+                    self::WRITE_TEMP_SCRIPT,
+                    [$temp, (string) self::TEMP_TTL_SECONDS, ...$slice],
+                    1,
+                ]);
+            } catch (Throwable $e) {
+                throw new RuntimeException('捞罐池重建临时键写入失败（Redis 命令错误，旧池保留，可重跑）', 0, $e);
+            }
+            if ($ok !== 'OK') {
+                throw new RuntimeException('捞罐池重建临时键写入失败（Redis 命令错误，旧池保留，可重跑）');
+            }
         }
     }
 
@@ -572,10 +611,6 @@ LUA;
 
     private function isConfirmedPreSwapFailure(string $message): bool
     {
-        if (str_starts_with($message, 'NOT_SWAPPED:')) {
-            return true;
-        }
-
         foreach ([
             'NOPERM ',
             'READONLY ',

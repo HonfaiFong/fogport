@@ -317,12 +317,12 @@ final class CanPoolTest extends CanTestCase
         $drift = UuidV7::generate();
         $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
 
-        // 故障注入：先把临时键写成 String，再走正常写入路径 → zAdd 命令级 false
+        // 故障注入：先把临时键写成 String，再走正常批量写入路径 → ZADD WRONGTYPE → 显式 DENIED
         $pool = new readonly class($facade, $safety, 200, 3, 604800, 5, 120) extends CanPool {
-            protected function writeTempMember(string $temp, Can $can): void
+            protected function writeTempChunk(string $temp, iterable $cans): void
             {
                 IdentityTestApp::redis()->command('set', [$temp, 'not-a-zset']);
-                parent::writeTempMember($temp, $can);
+                parent::writeTempChunk($temp, $cans);
             }
         };
 
@@ -339,89 +339,102 @@ final class CanPoolTest extends CanTestCase
     }
 
     /**
-     * 换入脚本直接复用 CanPool::SWAP_SCRIPT，验证类型冲突、PERSIST 被拒、
-     * RENAME 与 DEL 同被拒时临时键保持有限 TTL（不会变成 -1 永久残留）、以及脚本内 TTL 恢复兜底。
+     * 直接测试 CanPool::WRITE_TEMP_SCRIPT 与 SWAP_SCRIPT：
+     * - WRITE_TEMP_SCRIPT：缺少 EXPIRE ACL 时在首次 ZADD 前即拒绝，不留下 TTL=-1 孤儿键；5000 条分片写入正常通过并带有限 TTL；
+     * - SWAP_SCRIPT：类型冲突返回 'NOT_SWAPPED'；正常路径单源 ZUNIONSTORE 清除 live 既有 TTL（TTL=-1）并清理临时键；
+     *   ZUNIONSTORE 被 ACL 拒绝返回 'NOT_SWAPPED' 且临时键 TTL 原样保留；DEL 被拒时换入仍成功且临时键保留有限 TTL。
      */
-    public function testSwapScriptFailsClosedOnTypeConflictAndPersistDenial(): void
+    public function testSwapScriptFailsClosedOnTypeConflictAndAclDenial(): void
     {
         $redis = IdentityTestApp::redis();
         $script = CanPool::SWAP_SCRIPT;
+        $writeScript = CanPool::WRITE_TEMP_SCRIPT;
         $live = 'sea:pool:swap-live';
         $temp = 'sea:pool:swap-temp';
 
         // --- 类型冲突：String 临时键 ---
         $redis->command('zAdd', [$live, 9, 'live-member']);
         $redis->command('set', [$temp, 'corrupt']);
-        try {
-            $result = $redis->command('eval', [$script, [$temp, $live], 2]);
-            self::assertFalse($result, '类型冲突必须让脚本失败');
-        } catch (RedisException $e) {
-            self::assertStringContainsString('not a zset', $e->getMessage(), '失败原因须为类型冲突');
-        }
+        $this->assertSame('NOT_SWAPPED', $redis->command('eval', [$script, [$temp, $live], 2]), '类型冲突必须显式返回 NOT_SWAPPED');
         $this->assertSame(\Redis::REDIS_ZSET, (int) $redis->command('type', [$live]), 'live 键仍是 ZSET（未被 String 临时键覆盖）');
         $this->assertSame(\Redis::REDIS_STRING, (int) $redis->command('type', [$temp]), '临时键原样保留（finally 清理路径兜底）');
 
-        // --- 正常路径：zset 临时键 → 永久化 → 换入，live 永不过期 ---
+        // --- 正常路径：live 原带 TTL=120，单源 ZUNIONSTORE 复制临时池至 live 后清除正式键 TTL（-1）并清掉临时键 ---
         $redis->command('del', [$live, $temp]);
         $redis->command('zAdd', [$live, 9, 'old-member']);
-        $redis->command('zAdd', [$temp, 5, 'new-member']);
+        $redis->command('expire', [$live, 120]);
+        $redis->command('zAdd', [$temp, 5.25, 'new-member']);
         $redis->command('expire', [$temp, 3600]);
-        $this->assertSame(1, $redis->command('eval', [$script, [$temp, $live], 2]));
-        $this->assertSame(['new-member'], (array) $redis->command('zRange', [$live, 0, -1]), '换入后 live 为新池');
-        $this->assertSame(-1, (int) $redis->command('ttl', [$live]), '永久化先于换入：live 不携带 TTL');
-        $this->assertSame(0, (int) $redis->command('exists', [$temp]), '临时键随 RENAME 消失');
+        $this->assertSame('SWAPPED', $redis->command('eval', [$script, [$temp, $live], 2]));
+        $this->assertSame(['new-member' => 5.25], (array) $redis->command('zRange', [$live, 0, -1, true]), '换入后 live 为新池且分数保真');
+        $this->assertSame(-1, (int) $redis->command('ttl', [$live]), '*STORE 必须清除正式键原有 TTL');
+        $this->assertSame(0, (int) $redis->command('exists', [$temp]), '临时键随脚本内 DEL 消失');
 
-        // --- PERSIST 被单独拒绝（ACL）：RENAME 未执行，live 原样，临时键 TTL 原样保留 ---
+        // --- WRITE_TEMP_SCRIPT 5000 条大批量写入：避开 Lua 5.1 unpack 栈上限 ---
+        $bulkKey = 'sea:pool:bulk-temp';
+        $bulkArgs = [$bulkKey, '3600'];
+        for ($i = 0; $i < 5000; $i++) {
+            $bulkArgs[] = (string) (1700000000 + $i);
+            $bulkArgs[] = 'bulk-' . $i;
+        }
+        $this->assertSame('OK', $redis->command('eval', [$writeScript, $bulkArgs, 1]));
+        $this->assertSame(5000, (int) $redis->command('zCard', [$bulkKey]));
+        $this->assertGreaterThan(0, (int) $redis->command('ttl', [$bulkKey]));
+        $redis->command('del', [$bulkKey]);
+
+        // --- ACL 测试：ZUNIONSTORE 被拒 / DEL 被拒但 ZUNIONSTORE 成功 / 缺 EXPIRE 禁止首次 ZADD ---
         $redis->command('zAdd', [$temp, 7, 'pending-member']);
         $redis->command('expire', [$temp, 3600]);
         $admin = $redis->client();
         $restricted = null;
-        $renameDeny = null;
+        $noDel = null;
+        $noExpire = null;
         try {
             $restricted = $this->createAclRedisClient(
                 $admin,
                 'fogport_swap_deny',
                 'swap-deny-pwd',
-                ['~fogport:*', '+eval', '+type', '+rename', '+ttl', '+ping', '+select'],
+                ['~fogport:*', '+eval', '+type', '+zcard', '+ping', '+select'],
             );
-
-            try {
-                $denied = $restricted->eval($script, [$temp, $live], 2);
-                self::assertFalse($denied, 'PERSIST 被拒绝必须让脚本失败');
-            } catch (RedisException $e) {
-                self::assertStringContainsStringIgnoringCase('persist', $e->getMessage(), '失败原因须为 PERSIST 被拒');
-            }
+            $this->assertSame('NOT_SWAPPED', $restricted->eval($script, [$temp, $live], 2), 'ZUNIONSTORE 无权必须返回 NOT_SWAPPED');
             $this->assertSame(['new-member'], (array) $redis->command('zRange', [$live, 0, -1]), 'live 未被换入');
-            $this->assertGreaterThan(0, (int) $redis->command('ttl', [$temp]), 'PERSIST 失败时临时键 TTL 原样保留（未被移除）');
+            $this->assertGreaterThan(0, (int) $redis->command('ttl', [$temp]), 'ZUNIONSTORE 被拒时临时键 TTL 原样保留');
 
-            // --- 无 acl_check_cmd 时 RENAME 运行时失败兜底：脚本内恢复临时 TTL（+expire 已授权） ---
-            $renameDeny = $this->createAclRedisClient(
+            // DEL 被拒但 ZUNIONSTORE 有权：live 照常替换且清除旧 TTL，临时源仍保留有限 TTL
+            $redis->command('expire', [$live, 120]);
+            $noDel = $this->createAclRedisClient(
                 $admin,
-                'fogport_rename_fallback',
-                'rename-fb-pwd',
-                ['~fogport:*', '+eval', '+type', '+persist', '+ttl', '+expire', '+ping', '+select'],
+                'fogport_swap_nodel',
+                'swap-nodel-pwd',
+                ['~fogport:*', '+eval', '+type', '+zcard', '+zunionstore', '+ping', '+select'],
             );
-            $fallbackScript = str_replace('redis.acl_check_cmd', 'false', $script);
+            $this->assertSame('SWAPPED', $noDel->eval($script, [$temp, $live], 2));
+            $this->assertSame(['pending-member'], (array) $redis->command('zRange', [$live, 0, -1]));
+            $this->assertSame(-1, (int) $redis->command('ttl', [$live]), '*STORE 清除正式键 TTL');
+            $this->assertGreaterThan(0, (int) $redis->command('ttl', [$temp]), 'DEL 被拒时临时源仍保留有限 TTL');
 
-            try {
-                $denied = $renameDeny->eval($fallbackScript, [$temp, $live], 2);
-                self::assertFalse($denied, 'RENAME 失败必须让脚本失败');
-            } catch (RedisException $e) {
-                self::assertStringContainsString('NOT_SWAPPED:', $e->getMessage(), 'RENAME 失败须返回 NOT_SWAPPED');
-            }
-            $this->assertSame(['new-member'], (array) $redis->command('zRange', [$live, 0, -1]), 'live 仍未被换入');
-            $this->assertGreaterThan(0, (int) $redis->command('ttl', [$temp]), '脚本内恢复 TTL，临时键不残留为 -1');
+            // WRITE_TEMP_SCRIPT：有 +zadd 但无 +expire 时必须在首次 ZADD 前拒绝，绝不生成 TTL=-1 键
+            $noExpireTarget = 'sea:pool:no-expire-temp';
+            $redis->command('del', [$noExpireTarget]);
+            $noExpire = $this->createAclRedisClient(
+                $admin,
+                'fogport_write_noexpire',
+                'write-noexp-pwd',
+                ['~fogport:*', '+eval', '+zadd', '+ping', '+select'],
+            );
+            $this->assertSame('DENIED', $noExpire->eval($writeScript, [$noExpireTarget, '3600', '100', 'member-1'], 1));
+            $this->assertSame(0, (int) $redis->command('exists', [$noExpireTarget]), 'EXPIRE 预检拒收前绝不执行首次 ZADD');
         } finally {
-            foreach (['fogport_swap_deny', 'fogport_rename_fallback'] as $aclUser) {
+            foreach (['fogport_swap_deny', 'fogport_swap_nodel', 'fogport_write_noexpire'] as $aclUser) {
                 try {
                     $admin->rawCommand('ACL', 'DELUSER', $aclUser);
                 } catch (Throwable) {
-                    // 清理失败不影响断言
                 }
             }
             $restricted?->close();
-            $renameDeny?->close();
-            $redis->command('del', [$live, $temp]);
+            $noDel?->close();
+            $noExpire?->close();
+            $redis->command('del', [$live, $temp, 'sea:pool:no-expire-temp']);
         }
     }
 
@@ -695,9 +708,9 @@ final class CanPoolTest extends CanTestCase
         $drift = UuidV7::generate();
         $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
 
-        // 故障注入：扫描照常计数，但临时键从不写入 → RENAME 源键缺失 → 换入脚本失败
+        // 故障注入：扫描照常计数，但临时键从不写入 → 临时键缺失 → 换入脚本返回 NOT_SWAPPED
         $pool = new readonly class($facade, $safety, 200, 3, 604800, 5, 120) extends CanPool {
-            protected function writeTempMember(string $temp, Can $can): void
+            protected function writeTempChunk(string $temp, iterable $cans): void
             {
                 // 不写入：临时键不存在，换入必然失败
             }
@@ -707,7 +720,7 @@ final class CanPoolTest extends CanTestCase
             $pool->rebuildSea(1);
             $this->fail('换入失败必须抛出，而不是继续按成功统计');
         } catch (RuntimeException $e) {
-            // TYPE 校验 / PERSIST / RENAME 的失败都在 RENAME 之前：统一收口为「旧池保留」
+            // TYPE / ZCARD / ZUNIONSTORE 失败都在 live 写入之前：统一收口为「旧池保留」
             $this->assertSame('捞罐池重建换入失败（旧池保留，可重跑）', $e->getMessage());
         }
 
@@ -718,10 +731,10 @@ final class CanPoolTest extends CanTestCase
     }
 
     /**
-     * 真实 Redis 7 ACL 拒绝 PERSIST 与同时拒绝 RENAME+DEL：
-     * - PERSIST 被拒：rebuildSea 与 CLI 均报旧池保留失败，live 原样，finally 清理临时键；
-     * - RENAME 与 DEL 同被拒（保留临时键写入所需的 +expire）：脚本在 PERSIST 前预检 RENAME 并提前拒收，
-     *   PERSIST 不会执行，live 原样；即使 finally DEL 也失败，临时键仍保持有限 TTL（>0，绝不变成 -1 永久残留）。
+     * 真实 Redis 7 ACL 拒绝 EXPIRE 写入权限与同时拒绝 ZUNIONSTORE+DEL：
+     * - EXPIRE 被拒（即使有 +zadd）：WRITE_TEMP_SCRIPT 在首次 ZADD 前即拒收，live 原样且不生成无 TTL 临时键；
+     * - ZUNIONSTORE 与 DEL 同被拒（保留临时键写入所需的 +expire）：SWAP_SCRIPT 返回 'NOT_SWAPPED'，
+     *   live 原样；即使 finally DEL 也失败，临时键仍保持有限 TTL（>0，绝不变成 -1 永久残留）。
      */
     public function testRebuildAclDenialsPreserveLivePoolAndTemporaryKeyTtl(): void
     {
@@ -733,23 +746,24 @@ final class CanPoolTest extends CanTestCase
 
         HttpKernel::boot();
         $admin = $redis->client();
-        $noPersistClient = null;
-        $noRenameDelClient = null;
+        $noExpireClient = null;
+        $noSwapDelClient = null;
 
         try {
-            $noPersistClient = $this->createAclRedisClient(
+            // 1) EXPIRE 被拒（有 +zadd 无 +expire）：首次 ZADD 前即由 acl_check_cmd 拦下，不落出 TTL=-1 临时键
+            $noExpireClient = $this->createAclRedisClient(
                 $admin,
-                'fogport_rb_nopersist',
-                'rb-np-pwd',
-                ['~fogport:*', '+eval', '+type', '+zadd', '+expire', '+zremrangebyrank', '+rename', '+ttl', '+del', '+ping', '+select'],
+                'fogport_rb_noexpire',
+                'rb-ne-pwd',
+                ['~fogport:*', '+eval', '+type', '+zcard', '+zadd', '+zremrangebyrank', '+zunionstore', '+del', '+ping', '+select'],
             );
-            $noPersistConn = new PhpRedisConnection($noPersistClient);
+            $noExpireConn = new PhpRedisConnection($noExpireClient);
 
-            Context::set('redis.connections.default', $noPersistConn);
+            Context::set('redis.connections.default', $noExpireConn);
             try {
                 try {
                     $this->pool->rebuildSea(1);
-                    $this->fail('PERSIST 被拒必须抛出换入前失败');
+                    $this->fail('EXPIRE 被拒必须抛出换入前失败');
                 } catch (RuntimeException $e) {
                     $this->assertNotInstanceOf(PoolSwapUncertainException::class, $e);
                     $this->assertStringContainsString('旧池保留', $e->getMessage());
@@ -762,22 +776,22 @@ final class CanPoolTest extends CanTestCase
             }
             $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $existing]));
             $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $drift]));
-            $this->assertSame([], (array) $redis->command('keys', ['sea:pool:1:rebuild:*']));
+            $this->assertSame([], (array) $redis->command('keys', ['sea:pool:1:rebuild:*']), 'EXPIRE 无权不得创建无 TTL 临时键');
 
-            // 2) RENAME 与 DEL 同被拒（保留临时键写入所需的 +expire，验证 PERSIST 前预检生效，临时键保留有限 TTL）
-            $noRenameDelClient = $this->createAclRedisClient(
+            // 2) ZUNIONSTORE 与 DEL 同被拒（保留临时键写入所需的 +expire，临时键全程保持有限 TTL）
+            $noSwapDelClient = $this->createAclRedisClient(
                 $admin,
-                'fogport_rb_norenamedel',
-                'rb-nrd-pwd',
-                ['~fogport:*', '+eval', '+type', '+zadd', '+expire', '+zremrangebyrank', '+persist', '+ttl', '+ping', '+select'],
+                'fogport_rb_noswapdel',
+                'rb-nsd-pwd',
+                ['~fogport:*', '+eval', '+type', '+zcard', '+zadd', '+expire', '+zremrangebyrank', '+ping', '+select'],
             );
-            $noRenameDelConn = new PhpRedisConnection($noRenameDelClient);
+            $noSwapDelConn = new PhpRedisConnection($noSwapDelClient);
 
-            Context::set('redis.connections.default', $noRenameDelConn);
+            Context::set('redis.connections.default', $noSwapDelConn);
             try {
                 try {
                     $this->pool->rebuildSea(1);
-                    $this->fail('RENAME 被拒必须抛出换入前失败');
+                    $this->fail('ZUNIONSTORE 被拒必须抛出换入前失败');
                 } catch (RuntimeException $e) {
                     $this->assertNotInstanceOf(PoolSwapUncertainException::class, $e);
                     $this->assertStringContainsString('旧池保留', $e->getMessage());
@@ -796,17 +810,17 @@ final class CanPoolTest extends CanTestCase
             foreach ($tempKeys as $rawKey) {
                 $logical = str_starts_with($rawKey, 'fogport:') ? substr($rawKey, strlen('fogport:')) : $rawKey;
                 $ttl = (int) $redis->command('ttl', [$logical]);
-                $this->assertGreaterThan(0, $ttl, 'RENAME 被拒后临时键必须保持有限 TTL，绝不能永久残留为 -1');
+                $this->assertGreaterThan(0, $ttl, 'ZUNIONSTORE 被拒后临时键必须保持有限 TTL，绝不能永久残留为 -1');
             }
         } finally {
-            foreach (['fogport_rb_nopersist', 'fogport_rb_norenamedel'] as $aclUser) {
+            foreach (['fogport_rb_noexpire', 'fogport_rb_noswapdel'] as $aclUser) {
                 try {
                     $admin->rawCommand('ACL', 'DELUSER', $aclUser);
                 } catch (Throwable) {
                 }
             }
-            $noPersistClient?->close();
-            $noRenameDelClient?->close();
+            $noExpireClient?->close();
+            $noSwapDelClient?->close();
         }
     }
 
@@ -836,7 +850,7 @@ final class CanPoolTest extends CanTestCase
                 public function command($method, array $parameters = [])
                 {
                     $result = parent::command($method, $parameters);
-                    if (strtolower($method) === 'eval') {
+                    if (strtolower($method) === 'eval' && ($parameters[0] ?? null) === CanPool::SWAP_SCRIPT) {
                         // 真实 Redis 已原子换入；模拟客户端随后未收到回复
                         if ($this->mode === 'throw_read_error') {
                             throw new RedisException('read error on connection');
@@ -1420,7 +1434,7 @@ final class CanPoolTest extends CanTestCase
         $this->assertSame(1, (int) $redis->command('zCard', ['sea:pool:1']), '临时键整体换入覆盖旧成员');
         $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $public]));
         $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $private]));
-        // RENAME 会继承临时键的 1h TTL，换入必须已 PERSIST：live 池永久存在（真实 Redis 断言）
+        // Redis *STORE 清除目标 TTL：即使旧 live 带 TTL，换入后正式池永久存在（TTL = -1）
         $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']), '换入后 live 池不得携带 TTL');
 
         // 重跑幂等
@@ -1457,9 +1471,9 @@ final class CanPoolTest extends CanTestCase
                 parent::__construct($identity, $safety, $candidateBatch, $candidateBatches, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
             }
 
-            protected function writeTempMember(string $temp, Can $can): void
+            protected function writeTempChunk(string $temp, iterable $cans): void
             {
-                parent::writeTempMember($temp, $can);
+                parent::writeTempChunk($temp, $cans);
                 $size = (int) IdentityTestApp::redis()->command('zCard', [$temp]);
                 if ($size > $this->state['max']) {
                     $this->state->offsetSet('max', $size);
@@ -1471,7 +1485,7 @@ final class CanPoolTest extends CanTestCase
 
         $this->assertSame(7, $count, '返回值为累积扫描数');
         $this->assertSame(5, (int) $redis->command('zCard', ['sea:pool:2']), '重建同样受 keep_top 容量约束');
-        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:2']), '换入后 live 池 PERSIST 永久化');
+        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:2']), '换入后 live 池无 TTL');
         $this->assertLessThanOrEqual(6, $state['max'], '临时池按批修剪：构建期峰值 ≤ keep_top + 批大小（无批剪会到 7）');
         // created 升序 + 同红利 → 分数从新到旧递减：保留的是最新 5 罐，最旧 2 罐被修剪
         foreach (array_slice($ids, 2) as $newestId) {
@@ -1542,7 +1556,7 @@ final class CanPoolTest extends CanTestCase
 
         // 故障注入：重建写入临时键的第一步即抛异常
         $pool = new readonly class($facade, $safety, 200, 3, 604800, 5, 120) extends CanPool {
-            protected function writeTempMember(string $temp, Can $can): void
+            protected function writeTempChunk(string $temp, iterable $cans): void
             {
                 throw new RuntimeException('注入的重建故障');
             }
@@ -1586,14 +1600,14 @@ final class CanPoolTest extends CanTestCase
                 parent::__construct($identity, $safety, $candidateBatch, $candidateBatches, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
             }
 
-            protected function writeTempMember(string $temp, Can $can): void
+            protected function writeTempChunk(string $temp, iterable $cans): void
             {
                 if (!$this->state['fired']) {
                     $this->state->offsetSet('fired', true);
-                    // 模拟重建期间的并发发布：afterCommit 投影写的是 live 键，随后会被 RENAME 覆盖
+                    // 模拟重建期间的并发发布：afterCommit 投影写的是 live 键，随后会被 ZUNIONSTORE 覆盖
                     $this->state->offsetSet('new_can', $this->state['service']->createCan($this->state['author'], 1, '重建期间新罐', 'REAL', null)['id']);
                 }
-                parent::writeTempMember($temp, $can);
+                parent::writeTempChunk($temp, $cans);
             }
         };
 
@@ -1604,11 +1618,11 @@ final class CanPoolTest extends CanTestCase
 
         $this->assertSame(1, $count, '并发罐晚于扫描批次，不计入累积数');
         $this->assertTrue($state['fired']);
-        // 收敛：RENAME 覆盖掉的并发投影被「换入后按重建起点恢复近期变更」补回
+        // 收敛：ZUNIONSTORE 覆盖掉的并发投影被「换入后按重建起点恢复近期变更」补回
         $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $existing]), '既有成员随临时键换入');
         $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', (string) $state['new_can']]), '重建期间并发发布的罐头被收敛补回');
         $this->assertSame(2, (int) $redis->command('zCard', ['sea:pool:1']));
-        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']), '换入后 live 池 PERSIST 永久化');
+        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']), '换入后 live 池无 TTL');
     }
 
     public function testShadowHideRemovesCanFromPoolViaListener(): void
