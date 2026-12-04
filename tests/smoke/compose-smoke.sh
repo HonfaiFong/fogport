@@ -53,25 +53,53 @@ wait_http_404() {
 
 probe_refresh_pg_redis() {
     local url="$1"
+    # 必须为 43 个 base64url 字符（TokenService::REFRESH_TOKEN_PATTERN），才能穿过格式校验并进入 DB::transaction() 查询 PG；
+    # 该固定测试串未写入任何测试库，PG 与 Redis 均健康时返回 HTTP 401 + 业务码 20004。
+    local token="smoke-nonexistent-refresh-token-0123456789a"
+    if [[ ${#token} -ne 43 ]]; then
+        echo "Expected 43-char probe token, got ${#token}" >&2
+        return 1
+    fi
     curl -sS --connect-timeout 2 --max-time 5 \
         -X POST \
         -H 'Content-Type: application/json' \
         -H "X-Forwarded-For: 198.51.100.$((RANDOM % 200 + 10))" \
-        -d '{"refresh_token":"smoke-nonexistent-refresh-token"}' \
-        "$url" 2>/dev/null || true
+        -d "{\"refresh_token\":\"$token\"}" \
+        -w $'\n%{http_code}' \
+        "$url" 2>/dev/null || printf '\n000\n'
+}
+
+parse_probe_response() {
+    local raw="$1"
+    php -r '
+        $raw = $argv[1];
+        $lines = preg_split("/\r?\n/", rtrim($raw, "\r\n"));
+        $status = array_pop($lines);
+        $body = implode("\n", $lines);
+        $json = json_decode($body, true);
+        $code = is_array($json) && array_key_exists("code", $json) ? (string) $json["code"] : "none";
+        echo ($status ?? "000") . " " . $code . "\n";
+    ' "$raw"
 }
 
 wait_pg_redis_reconnect() {
     local url="$1"
     local attempts=20
     local consecutive_ok=0
-    # 覆盖全部 HTTP Worker（默认 4 进程）：连续 8 次返回业务 401（code 20004）确认连接恢复
-    for _ in $(seq 1 "$attempts"); do
-        local body
-        body="$(probe_refresh_pg_redis "$url")"
-        if [[ "$body" == *'"code":20004'* ]]; then
+    local first_probe=""
+    # 连续多轮命中真实 PG+Redis 401/20004 以确认依赖恢复后请求可正常通过（单容器多 Worker 下不宣称覆盖全部进程）
+    for i in $(seq 1 "$attempts"); do
+        local raw parsed status code
+        raw="$(probe_refresh_pg_redis "$url")"
+        parsed="$(parse_probe_response "$raw")"
+        read -r status code <<<"$parsed"
+        if [[ -z "$first_probe" ]]; then
+            first_probe="status=$status code=$code"
+        fi
+        if [[ "$status" == "401" && "$code" == "20004" ]]; then
             consecutive_ok=$((consecutive_ok + 1))
-            if (( consecutive_ok >= 8 )); then
+            if (( consecutive_ok >= 4 )); then
+                echo "  reconnect ok (attempt 1: $first_probe; settled at attempt $i: status=$status code=$code)"
                 return 0
             fi
         else
@@ -79,7 +107,7 @@ wait_pg_redis_reconnect() {
             sleep 1
         fi
     done
-    echo "App workers did not recover PG+Redis connectivity at $url" >&2
+    echo "App did not recover real PG+Redis 401/20004 probe at $url (attempt 1: $first_probe)" >&2
     return 1
 }
 
@@ -357,14 +385,30 @@ echo "[5/5] Prod 完整启动、端口暴露、reload 预检、重建持久化�
         exit 1
     fi
 
-    # 依赖恢复后应用重连演练（不重建 app）：重启 PG + Redis，验证同 app 容器恢复 PG+Redis 业务查询
+    # 依赖恢复后应用重连演练（不重建 app）：
+    # 1) 正常基准：真实 43 字符不存在 token 走过 Redis 限流与 PG 查询，返回 HTTP 401 + code 20004；
+    # 2) 负对照：仅停 postgres（redis 保持在线），探针不得再返回 401/20004（证明确实依赖 PG）；
+    # 3) 恢复：拉起 postgres 并重启 redis，验证同 app 容器重新可用（HTTP 401 + code 20004）。
     recreated_app_cid="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml ps -q app)"
-    before_reconnect="$(probe_refresh_pg_redis "http://127.0.0.1:${PROD_HTTP_PORT}/v1/auth/refresh")"
-    [[ "$before_reconnect" == *'"code":20004'* ]] || {
-        echo "Expected pre-restart PG+Redis probe to return TOKEN_REVOKED (20004), got: $before_reconnect" >&2
+    before_raw="$(probe_refresh_pg_redis "http://127.0.0.1:${PROD_HTTP_PORT}/v1/auth/refresh")"
+    read -r before_status before_code <<<"$(parse_probe_response "$before_raw")"
+    [[ "$before_status" == "401" && "$before_code" == "20004" ]] || {
+        echo "Expected pre-stop PG+Redis probe to return HTTP 401 code 20004, got status=$before_status code=$before_code raw=$before_raw" >&2
         exit 1
     }
-    docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml restart postgres redis >/dev/null
+    echo "  baseline probe: status=$before_status code=$before_code"
+
+    docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml stop postgres >/dev/null
+    neg_raw="$(probe_refresh_pg_redis "http://127.0.0.1:${PROD_HTTP_PORT}/v1/auth/refresh")"
+    read -r neg_status neg_code <<<"$(parse_probe_response "$neg_raw")"
+    if [[ "$neg_status" == "401" || "$neg_code" == "20004" ]]; then
+        echo "Negative control failed: probe returned 401/20004 while postgres was stopped (status=$neg_status code=$neg_code)" >&2
+        exit 1
+    fi
+    echo "  negative control (postgres stopped, redis up): status=$neg_status code=$neg_code"
+
+    docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml start postgres >/dev/null
+    docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml restart redis >/dev/null
     docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml up -d --no-recreate --wait postgres redis >/dev/null
     wait_pg_redis_reconnect "http://127.0.0.1:${PROD_HTTP_PORT}/v1/auth/refresh"
     after_reconnect_cid="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml ps -q app)"

@@ -12,7 +12,6 @@ use app\Modules\Can\Presenter\CanPresenter;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use Carbon\CarbonImmutable;
-use Illuminate\Redis\Connections\PhpRedisConnection;
 use RuntimeException;
 use support\Log;
 use support\Redis;
