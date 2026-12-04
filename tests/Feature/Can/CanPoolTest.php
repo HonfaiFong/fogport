@@ -377,13 +377,12 @@ final class CanPoolTest extends CanTestCase
         $restricted = null;
         $renameDeny = null;
         try {
-            $admin->rawCommand('ACL', 'SETUSER', 'fogport_swap_deny', 'on', '>swap-deny-pwd',
-                '~fogport:*', '+eval', '+type', '+rename', '+ttl', '+ping', '+select');
-            $config = IdentityTestApp::redisConfig();
-            $restricted = new \Redis();
-            $restricted->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
-            $restricted->rawCommand('AUTH', 'fogport_swap_deny', 'swap-deny-pwd');
-            $restricted->setOption(\Redis::OPT_PREFIX, 'fogport:');
+            $restricted = $this->createAclRedisClient(
+                $admin,
+                'fogport_swap_deny',
+                'swap-deny-pwd',
+                ['~fogport:*', '+eval', '+type', '+rename', '+ttl', '+ping', '+select'],
+            );
 
             try {
                 $denied = $restricted->eval($script, [$temp, $live], 2);
@@ -395,12 +394,12 @@ final class CanPoolTest extends CanTestCase
             $this->assertGreaterThan(0, (int) $redis->command('ttl', [$temp]), 'PERSIST 失败时临时键 TTL 原样保留（未被移除）');
 
             // --- 无 acl_check_cmd 时 RENAME 运行时失败兜底：脚本内恢复临时 TTL（+expire 已授权） ---
-            $admin->rawCommand('ACL', 'SETUSER', 'fogport_rename_fallback', 'on', '>rename-fb-pwd',
-                '~fogport:*', '+eval', '+type', '+persist', '+ttl', '+expire', '+ping', '+select');
-            $renameDeny = new \Redis();
-            $renameDeny->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
-            $renameDeny->rawCommand('AUTH', 'fogport_rename_fallback', 'rename-fb-pwd');
-            $renameDeny->setOption(\Redis::OPT_PREFIX, 'fogport:');
+            $renameDeny = $this->createAclRedisClient(
+                $admin,
+                'fogport_rename_fallback',
+                'rename-fb-pwd',
+                ['~fogport:*', '+eval', '+type', '+persist', '+ttl', '+expire', '+ping', '+select'],
+            );
             $fallbackScript = str_replace('redis.acl_check_cmd', 'false', $script);
 
             try {
@@ -720,8 +719,8 @@ final class CanPoolTest extends CanTestCase
     /**
      * 真实 Redis 7 ACL 拒绝 PERSIST 与同时拒绝 RENAME+DEL：
      * - PERSIST 被拒：rebuildSea 与 CLI 均报旧池保留失败，live 原样，finally 清理临时键；
-     * - RENAME 与 DEL 同被拒（且未授 EXPIRE）：脚本在 PERSIST 前即拒收，live 原样，
-     *   即使 finally 清理失败，临时键仍保持有限 TTL（>0，绝不变成 -1 永久残留）。
+     * - RENAME 与 DEL 同被拒（保留临时键写入所需的 +expire）：脚本在 PERSIST 前预检 RENAME 并提前拒收，
+     *   PERSIST 不会执行，live 原样；即使 finally DEL 也失败，临时键仍保持有限 TTL（>0，绝不变成 -1 永久残留）。
      */
     public function testRebuildAclDenialsPreserveLivePoolAndTemporaryKeyTtl(): void
     {
@@ -733,24 +732,16 @@ final class CanPoolTest extends CanTestCase
 
         HttpKernel::boot();
         $admin = $redis->client();
-        $config = IdentityTestApp::redisConfig();
         $noPersistClient = null;
         $noRenameDelClient = null;
 
         try {
-            $admin->rawCommand(
-                'ACL', 'SETUSER', 'fogport_rb_nopersist', 'on', '>rb-np-pwd',
-                '~fogport:*', '+eval', '+type', '+zadd', '+expire', '+zremrangebyrank', '+rename', '+ttl', '+del', '+ping', '+select',
+            $noPersistClient = $this->createAclRedisClient(
+                $admin,
+                'fogport_rb_nopersist',
+                'rb-np-pwd',
+                ['~fogport:*', '+eval', '+type', '+zadd', '+expire', '+zremrangebyrank', '+rename', '+ttl', '+del', '+ping', '+select'],
             );
-            $admin->rawCommand(
-                'ACL', 'SETUSER', 'fogport_rb_norenamedel', 'on', '>rb-nrd-pwd',
-                '~fogport:*', '+eval', '+type', '+zadd', '+expire', '+zremrangebyrank', '+persist', '+ttl', '+ping', '+select',
-            );
-
-            $noPersistClient = new \Redis();
-            $noPersistClient->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
-            $noPersistClient->rawCommand('AUTH', 'fogport_rb_nopersist', 'rb-np-pwd');
-            $noPersistClient->setOption(\Redis::OPT_PREFIX, 'fogport:');
             $noPersistConn = new PhpRedisConnection($noPersistClient);
 
             Context::set('redis.connections.default', $noPersistConn);
@@ -772,11 +763,13 @@ final class CanPoolTest extends CanTestCase
             $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $drift]));
             $this->assertSame([], (array) $redis->command('keys', ['sea:pool:1:rebuild:*']));
 
-            // 2) RENAME 与 DEL 同被拒（未授 EXPIRE，验证 PERSIST 前预检生效，临时键保留有限 TTL）
-            $noRenameDelClient = new \Redis();
-            $noRenameDelClient->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
-            $noRenameDelClient->rawCommand('AUTH', 'fogport_rb_norenamedel', 'rb-nrd-pwd');
-            $noRenameDelClient->setOption(\Redis::OPT_PREFIX, 'fogport:');
+            // 2) RENAME 与 DEL 同被拒（保留临时键写入所需的 +expire，验证 PERSIST 前预检生效，临时键保留有限 TTL）
+            $noRenameDelClient = $this->createAclRedisClient(
+                $admin,
+                'fogport_rb_norenamedel',
+                'rb-nrd-pwd',
+                ['~fogport:*', '+eval', '+type', '+zadd', '+expire', '+zremrangebyrank', '+persist', '+ttl', '+ping', '+select'],
+            );
             $noRenameDelConn = new PhpRedisConnection($noRenameDelClient);
 
             Context::set('redis.connections.default', $noRenameDelConn);
@@ -963,14 +956,14 @@ final class CanPoolTest extends CanTestCase
         $stale = UuidV7::generate();
         $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
         $admin = $redis->client();
-        $config = IdentityTestApp::redisConfig();
         $noDelClient = null;
         try {
-            $admin->rawCommand('ACL', 'SETUSER', 'fogport_empty_del_deny', 'on', '>del-deny-pwd', '~fogport:*', '+ping', '+select');
-            $noDelClient = new \Redis();
-            $noDelClient->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
-            $noDelClient->rawCommand('AUTH', 'fogport_empty_del_deny', 'del-deny-pwd');
-            $noDelClient->setOption(\Redis::OPT_PREFIX, 'fogport:');
+            $noDelClient = $this->createAclRedisClient(
+                $admin,
+                'fogport_empty_del_deny',
+                'del-deny-pwd',
+                ['~fogport:*', '+ping', '+select'],
+            );
             $noDelConn = new PhpRedisConnection($noDelClient);
 
             Context::set('redis.connections.default', $noDelConn);
@@ -1429,5 +1422,53 @@ final class CanPoolTest extends CanTestCase
         $response = $this->kernel()->request('POST', '/v1/cans/pick', ['token' => $bob['token'], 'remoteIp' => '198.18.99.7', 'json' => ['sea_id' => 1]]);
         $this->assertSame(429, $response->status());
         $this->assertSame(ErrorCode::RATE_LIMITED, $response->json()['code']);
+    }
+
+    /**
+     * 创建并连接带指定 Redis ACL 规则的独立客户端，按 CONNECT -> AUTH -> SELECT -> OPT_PREFIX 顺序对齐测试配置。
+     *
+     * @param list<string> $rules
+     */
+    private function createAclRedisClient(\Redis $admin, string $username, string $password, array $rules): \Redis
+    {
+        $config = IdentityTestApp::redisConfig();
+        $this->assertIsArray($config, '必须配置 IDENTITY_TEST_REDIS_* 才能建立测试 ACL 连接');
+
+        $this->assertTrue(
+            $admin->rawCommand('ACL', 'SETUSER', $username, 'on', '>' . $password, ...$rules),
+            "ACL SETUSER 必须成功：$username",
+        );
+
+        $client = new \Redis();
+        try {
+            $this->assertTrue(
+                $client->connect((string) $config['host'], (int) ($config['port'] ?? 6379)),
+                "Redis CONNECT 必须成功：$username",
+            );
+            $this->assertTrue(
+                $client->rawCommand('AUTH', $username, $password),
+                "Redis AUTH 必须成功：$username",
+            );
+            $this->assertTrue(
+                $client->rawCommand('SELECT', (int) ($config['database'] ?? 0)),
+                "Redis SELECT 必须成功：$username",
+            );
+
+            $prefix = (string) ($config['options']['prefix'] ?? '');
+            if ($prefix !== '') {
+                $this->assertTrue(
+                    $client->setOption(\Redis::OPT_PREFIX, $prefix),
+                    "Redis OPT_PREFIX 设置必须成功：$username",
+                );
+            }
+        } catch (Throwable $e) {
+            try {
+                $client->close();
+            } catch (Throwable) {
+            }
+            throw $e;
+        }
+
+        return $client;
     }
 }
