@@ -68,7 +68,7 @@ return [
         ]
     ],
 
-    // 定时任务：清理失效会话，预留捞罐池与闪聊队列清理
+    // 定时任务：每日清理失效会话，每小时逐海先恢复再修剪捞罐池
     'crontab' => [
         'handler' => app\process\Crontab::class,
         'count' => 1,

@@ -15,7 +15,7 @@ use Workerman\Worker;
  *
  * 这是「Laravel 风格」的接入点，一次性注册以下能力：
  * - Capsule 连接池（按 config/database.php 的 connections 定义）
- * - 全局 Facade 根容器，使 DB::table(...)、DB::transaction(...) 等静态门面可用
+ * - 全局 Facade 根容器，使 DB::transaction(...)、DB::afterCommit(...) 与 Schema 等静态门面可用（业务读写一律走 Model::query()）
  * - Eloquent ORM 与事件分发器（模型事件、观察者依赖它）
  *
  * 常驻内存注意：本方法在每个 Worker 进程中执行一次，绝不可在此缓存请求用户态。

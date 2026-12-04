@@ -17,8 +17,7 @@ use Workerman\Crontab\Crontab as WorkermanCrontab;
  *   按海隔离失败并由 Crontab 汇总区分成功 / 部分失败 / 失败（默认恢复窗口 120 分钟；
  *   超窗变更或候选池丢失用 php webman can:rebuild-pool [--sea=ID] 重跑）；
  * - 每天 04:15：直接调用 TokenService::pruneStaleSessions() 清理失效会话（批大小 1000、
- *   吊销保留 7 天、过期保留 1 天、单次最多 50 批，均为 TokenService 内置默认值）；
- * - 每分钟：清理闪聊队列 fogport:flash:queue:{tag} 中超时（>30s）的等待节点（待 Chat 里程碑）。
+ *   吊销保留 7 天、过期保留 1 天、单次最多 50 批，均为 TokenService 内置默认值）。
  *
  * 单活调度假设：本进程为单机部署（count=1）里唯一的 Crontab Worker；同一时间同一库
  * 只有一个调度实例在跑（多机部署时只允许一台启用本进程，PROJECT_SPEC 2.2）。因此
@@ -30,25 +29,30 @@ class Crontab
     {
         $this->registerSessionCleanup();
         $this->registerCanPoolMaintenance();
-
-        // 每分钟清理超时闪聊节点
-        new WorkermanCrontab('* * * * *', static function (): void {
-            // TODO: ZREMRANGEBYSCORE 移除入队时间早于 now-30s 的节点（待 Chat 闪聊里程碑）
-        });
     }
 
     private function registerSessionCleanup(): void
     {
         new WorkermanCrontab('15 4 * * *', static function (): void {
-            try {
-                $deleted = TokenService::pruneStaleSessions();
-                if ($deleted > 0) {
-                    Log::info('session cleanup completed', ['deleted' => $deleted]);
-                }
-            } catch (Throwable $e) {
-                Log::error('session cleanup failed', ['exception' => $e]);
-            }
+            self::runSessionCleanup();
         });
+    }
+
+    /** 清理失效会话，异常日志仅记脱敏类名避免泄露连接或凭据原文 */
+    public static function runSessionCleanup(?callable $prune = null): ?int
+    {
+        try {
+            $deleted = $prune !== null ? (int) $prune() : TokenService::pruneStaleSessions();
+            if ($deleted > 0) {
+                Log::info('session cleanup completed', ['deleted' => $deleted]);
+            }
+
+            return $deleted;
+        } catch (Throwable $e) {
+            Log::error('session cleanup failed', ['exception' => $e::class]);
+
+            return null;
+        }
     }
 
     /** 每小时逐海先恢复再修剪捞罐池，按汇总区分成功 / 部分失败 / 失败（日志仅记海 ID、阶段与脱敏异常类别） */

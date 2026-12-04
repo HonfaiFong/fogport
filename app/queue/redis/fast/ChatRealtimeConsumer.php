@@ -9,8 +9,8 @@ use Webman\RedisQueue\Consumer;
 /**
  * 实时提醒消费者（独立进程池，Event 驱动）。
  *
- * 队列 `chat-realtime` 承载私聊消息 / 亮相的 WS 提醒任务。频道查询与事件发布是
- * 两次同步 HTTP，放这里与业务 Worker 隔离；投递失败只影响提醒，客户端经
+ * 队列 `chat-realtime` 承载私聊消息 / 亮相的 WS 提醒任务。按会话成员向私有频道发布
+ * 事件的同步回环 HTTP 放这里与业务 Worker 隔离（不做发送前频道查询）；投递失败只影响提醒，客户端经
  * HTTP after_seq 补齐。消费者只做反序列化与委托：
  * 容器现场解析 ChatRealtimeService（无状态单例，不在消费者属性里缓存）。
  */

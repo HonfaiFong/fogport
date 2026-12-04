@@ -13,7 +13,7 @@ use support\Log;
 use Throwable;
 
 /**
- * 实时提醒消费（chat-realtime 队列）：把频道查询与事件发布两次同步 HTTP 隔离出业务 Worker。
+ * 实时提醒消费（chat-realtime 队列）：把按目标循环的事件发布同步回环 HTTP 隔离出业务 Worker（不做发送前频道查询）。
  *
  * 帧合约：payload data={}，禁止会话 ID、序号、正文与任何身份进入实时帧；
  * 客户端收到后统一走 HTTP after_seq / 会话接口补齐（既有失效订阅存在残余提示窗口，

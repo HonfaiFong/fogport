@@ -3,11 +3,14 @@
 namespace tests\Feature\Identity;
 
 use app\Modules\Identity\Service\TokenService;
+use app\process\Crontab;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
+use tests\Support\InterceptLogs;
 
 /**
  * 失效会话清理（TokenService::pruneStaleSessions）。
@@ -52,6 +55,31 @@ final class SessionCleanupTest extends IdentityTestCase
         $this->assertSame(2, self::rowCount('user_refresh_tokens'));
         $this->assertSame(1, TokenService::pruneStaleSessions(batchSize: 2, maxBatches: 2));
         $this->assertSame(1, self::rowCount('user_refresh_tokens'));
+    }
+
+    public function testCrontabSessionCleanupSanitizesExceptionLogs(): void
+    {
+        $userId = $this->registerVia()['user']['id'];
+        $this->createSession($userId, CarbonImmutable::now()->subDays(2));
+
+        $logs = InterceptLogs::default();
+        $logs->reset();
+
+        $deleted = Crontab::runSessionCleanup();
+        $this->assertSame(1, $deleted);
+        $this->assertTrue($logs->hasInfoThatContains('session cleanup completed'));
+
+        $logs->reset();
+        $failed = Crontab::runSessionCleanup(static function (): int {
+            throw new RuntimeException('postgres://fogport:secret-password@db:5432/fogport');
+        });
+        $this->assertNull($failed);
+        $this->assertTrue($logs->hasErrorThatContains('session cleanup failed'));
+        $records = $logs->getRecords();
+        $this->assertCount(1, $records);
+        $payload = is_object($records[0]) && method_exists($records[0], 'toArray') ? $records[0]->toArray() : $records[0];
+        $this->assertSame(['exception' => RuntimeException::class], $payload['context']);
+        $this->assertStringNotContainsString('secret-password', (string) json_encode($payload, JSON_UNESCAPED_UNICODE));
     }
 
     #[DataProvider('invalidCleanupArguments')]

@@ -39,7 +39,7 @@ use Webman\RedisQueue\Redis;
  * - 已读只需用户对锁保护关系，轻量读 last_seq 做未来水位裁决，条件更新推进单行水位；
  * - 读路径无锁：拉黑判定查 PG 真值，已拉黑会话对双方隐藏（统一 404）；
  * - 敏感词初筛（纯 CPU DFA）与请求解析在事务前；渲染、Redis 投递、实时 HTTP 全部在事务后；
- * - 实时提醒经 DB::afterCommit 投递 chat-realtime 队列（两次同步 HTTP 隔离出业务 Worker），
+ * - 实时提醒经 DB::afterCommit 投递 chat-realtime 队列（同步回环推送 HTTP 隔离出业务 Worker，不做发送前频道查询），
  *   WS 或 consumer_fast 关闭时不投递避免积压；投递失败只影响提醒，HTTP after_seq 仍可补齐。
  * 本服务无状态（不持连接），容器装配 singleton。
  */
@@ -376,7 +376,7 @@ final readonly class MessageService
     }
 
     /**
-     * 提交后投递实时提醒任务：频道查询 + 发布两次同步 HTTP 隔离到 chat-realtime 消费进程。
+     * 提交后投递实时提醒任务：把回环事件发布 HTTP 隔离到 chat-realtime 消费进程（不做发送前频道查询）。
      * 任务只携带内部标识（事件、会话、亮相者），推送目标由消费者按会话成员行现场裁决；
      * WS 关闭、consumer_fast 关闭或推送凭据缺失时不投递避免积压；
      * 客户端拒绝（send 返回 false）与投递异常都只按失败告警，不影响已提交的 HTTP 结果，

@@ -19,7 +19,7 @@ use Webman\Push\PushException;
  * after_seq 补齐；离线 Push 是独立链路）。
  *
  * 返回值语义：true = 发布被回环 API 接受（不承诺在线送达）；false = WS 禁用 / 凭据未配置
- * （调用方静默转投既有链路）；查询或发布失败抛异常（真实失败不由本类吞掉）。
+ * （调用方静默转投既有链路）；发布失败抛异常（真实失败不由本类吞掉）。
  */
 final class RealtimePusher
 {

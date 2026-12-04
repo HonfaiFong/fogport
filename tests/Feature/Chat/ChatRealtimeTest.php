@@ -81,7 +81,7 @@ final class ChatRealtimeTest extends ChatTestCase
         );
         $this->assertStringNotContainsString('提醒正文绝不进帧', json_encode($jobs[0]));
 
-        // 消费者（consumer_fast 同款薄壳 → 服务）把两次同步 HTTP 发到双方私有频道：data={}
+        // 消费者（consumer_fast 同款薄壳 → 服务）向双方私有频道发起回环推送：data={}
         // （推送目标按成员 user_id 排序裁决，帧顺序与角色无关，按集合断言）
         $this->consumeQueue();
         [$first, $second] = $this->events();
