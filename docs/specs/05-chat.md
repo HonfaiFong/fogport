@@ -89,7 +89,7 @@
   新建与复用同口径）；对端用其在 `can_participants` 的单帖身份。REAL 成员从创建起可见且无系统
   亮相消息；PERSONA 成员初始脱敏，仅本人可在本会话不可逆亮相。
 - **重复建聊**：同来源同身份 → 复用（200）；发起方换初始身份 → 409 `CONVERSATION_IDENTITY_LOCKED`
-  （对端身份锁定在 can_participants，不会漂移）。已建会话独立于来源后续隐藏 / 删除。
+  （对端身份锁定在 can_participants，不会漂移）。新建与复用同样校验对端活跃（封禁 / 注销 → 404）；已建会话独立于来源后续隐藏 / 删除。
 - **对端渲染**：经 `IdentityFacadeInterface::renderConversationPeersBatch()` 批量读 +
   `AuthorPresenter::renderConversationPeer` 白名单：未亮相同意只出 `mode/display_name/avatar_code/
   mood_tag`（分身对端 JSON 绝不含 user_id / persona_id / 跨场景标识）；亮相同意出真身白名单

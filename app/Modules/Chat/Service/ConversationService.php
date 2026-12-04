@@ -85,6 +85,11 @@ final readonly class ConversationService
                 throw new BusinessException(ErrorCode::NOT_FOUND, '目标不存在或不可发起', 404);
             }
 
+            // 创建与复用统一对端活跃复核：封禁 / 注销目标停止新增通信与入口复用，统一 404
+            if (!$this->identity->isUserActive($locked->targetUserId)) {
+                throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
+            }
+
             $pairKey = self::pairKey($locked->sourceType, $locked->sourceId, $userId, $locked->targetUserId);
             $existing = Conversation::query()->where('pair_key', $pairKey)->first();
             if ($existing !== null) {
@@ -96,11 +101,6 @@ final readonly class ConversationService
                 }
 
                 return [$existing, false];
-            }
-
-            // 创建：封禁 / 注销目标停止新增通信
-            if (!$this->identity->isUserActive($locked->targetUserId)) {
-                throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
             }
 
             $now = CarbonImmutable::now();

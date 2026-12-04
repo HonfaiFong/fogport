@@ -255,7 +255,7 @@ final class ChatApiTest extends ChatTestCase
             'my_identity_mode' => 'REAL',
         ], 403);
 
-        // 对端封禁 / 注销：目标停止新增通信 404
+        // 对端封禁 / 注销：新建与复用均停止入口，统一 404
         DB::table('users')->where('id', $initiator['id'])->update(['status' => 1]);
         DB::table('users')->where('id', $author['id'])->update(['status' => 3]);
         $this->postRaw($initiator, '/v1/conversations/from-content', [
@@ -269,6 +269,81 @@ final class ChatApiTest extends ChatTestCase
             'source_id' => $can['id'],
             'my_identity_mode' => 'REAL',
         ], 404);
+    }
+
+    public function testReuseFromContentRejectsBannedPeerWhileKeepingMemberHistoryReadable(): void
+    {
+        $fixture = $this->makeConversation();
+        $conversationId = $fixture['conversation']['id'];
+        $this->sendViaHttp($fixture['author'], $conversationId, ['body' => ['text' => '封禁前消息']]);
+        $initiatorPersona = $this->createPersonaViaHttp($fixture['initiator'], '试探分身');
+
+        // 封禁对端后：from-content 复用同身份与换身份均统一 404（不回显旧会话，也不泄露 409 冲突）
+        DB::table('users')->where('id', $fixture['author']['id'])->update(['status' => 3]);
+        $this->postRaw($fixture['initiator'], '/v1/conversations/from-content', [
+            'source_type' => 'CAN',
+            'source_id' => $fixture['can']['id'],
+            'my_identity_mode' => 'REAL',
+        ], 404);
+        $this->postRaw($fixture['initiator'], '/v1/conversations/from-content', [
+            'source_type' => 'CAN',
+            'source_id' => $fixture['can']['id'],
+            'my_identity_mode' => 'PERSONA',
+            'my_persona_id' => $initiatorPersona['id'],
+        ], 404);
+        $this->assertSame(1, DB::table('conversations')->count());
+
+        // 既有成员直读历史、已读与拉黑隔离保持原契约
+        $messages = $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages");
+        $this->assertSame('封禁前消息', $messages['items'][0]['body']['text']);
+        $this->assertCount(1, $this->getJson($fixture['initiator'], '/v1/conversations')['items']);
+        $this->postRaw($fixture['initiator'], "/v1/conversations/$conversationId/read", ['last_read_seq' => '1'], 200);
+
+        $block = $this->blocks->blockUsersInternal($fixture['initiator']['id'], $fixture['author']['id'], 'CAN', '一条罐头');
+        $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages", 404);
+        $this->blocks->unblock($fixture['initiator']['id'], $block['id']);
+
+        // 解封恢复活跃后，同身份可重新复用原会话，换身份仍 409
+        DB::table('users')->where('id', $fixture['author']['id'])->update(['status' => 1]);
+        $reused = $this->createConversationViaHttp($fixture['initiator'], 'CAN', $fixture['can']['id'], [], 200);
+        $this->assertSame($conversationId, $reused['id']);
+        $this->postRaw($fixture['initiator'], '/v1/conversations/from-content', [
+            'source_type' => 'CAN',
+            'source_id' => $fixture['can']['id'],
+            'my_identity_mode' => 'PERSONA',
+            'my_persona_id' => $initiatorPersona['id'],
+        ], 409);
+    }
+
+    public function testReuseFromContentRejectsDeletedPeerWhileKeepingMemberHistoryReadable(): void
+    {
+        $fixture = $this->makeConversation();
+        $conversationId = $fixture['conversation']['id'];
+        $this->sendViaHttp($fixture['author'], $conversationId, ['body' => ['text' => '注销前消息']]);
+        $initiatorPersona = $this->createPersonaViaHttp($fixture['initiator'], '试探分身');
+
+        // 拉黑后对端注销（模拟 identity.user_deleted 清理拉黑、罐头继续公开）：
+        // 存续成员可直读历史（对端占位「已注销用户」），但 from-content 复用入口一律 404
+        $this->blocks->blockUsersInternal($fixture['initiator']['id'], $fixture['author']['id'], 'CAN', '一条罐头');
+        $this->deleteUserRow($fixture['author']['id']);
+        $this->blocks->cleanupForDeletedUser($fixture['author']['id']);
+
+        $this->postRaw($fixture['initiator'], '/v1/conversations/from-content', [
+            'source_type' => 'CAN',
+            'source_id' => $fixture['can']['id'],
+            'my_identity_mode' => 'REAL',
+        ], 404);
+        $this->postRaw($fixture['initiator'], '/v1/conversations/from-content', [
+            'source_type' => 'CAN',
+            'source_id' => $fixture['can']['id'],
+            'my_identity_mode' => 'PERSONA',
+            'my_persona_id' => $initiatorPersona['id'],
+        ], 404);
+
+        $messages = $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages");
+        $this->assertSame('注销前消息', $messages['items'][0]['body']['text']);
+        $this->assertSame('已注销用户', $messages['peer']['display_name']);
+        $this->assertCount(1, $this->getJson($fixture['initiator'], '/v1/conversations')['items']);
     }
 
     public function testListOrdersByRecentActivityWithUnreadAndDomainBoundCursor(): void
