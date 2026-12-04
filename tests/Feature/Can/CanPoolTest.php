@@ -455,24 +455,24 @@ final class CanPoolTest extends CanTestCase
 
 
     /**
-     * 同一捞取请求内的短批 + 池增长：在首批 Redis 读取返回后、第二批读取之前，
-     * 向池中插入新候选（通过在 Context 层装饰 support\Redis 连接记录读取窗口并
-     * 注入增长，不为测试扩展生产接口）。断言：固定窗口 [0,1]→[2,3] 恰好各读一次、
-     * 增长候选在同请求内被第二批读到并认领。
+     * 同一捞取请求内的满批后池增长：初始池恰好 2 条（等于批容量 2，属于满批而非短批），
+     * 在首批 Redis 读取返回后、第二批读取之前向池中插入新候选（通过在 Context 层装饰
+     * support\Redis 连接记录读取窗口并注入增长，不为测试扩展生产接口）。
+     * 断言：满批时同请求继续推进固定窗口 [0,1]→[2,3]，增长候选被第二批读到并认领。
      */
-    public function testSameRequestGrowthIsServedByTheNextFixedWindow(): void
+    public function testSameRequestFullBatchContinuationServesGrowthFromNextFixedWindow(): void
     {
         $author = $this->makeCanUser();
         $reader = $this->makeCanUser();
         $pool = $this->smallPool(); // 每批 2、最多 3 批
         $redis = IdentityTestApp::redis();
         // 增长候选是「先创建、池投影后被移出」的真实罐头（PG 复核必须通过）；后创建的两罐
-        // 更新（分数更高），恰好占据首批窗口 [0,1]
-        $growthA = $this->cans->createCan($author['id'], 1, '同请求增长罐一', 'REAL', null)['id'];
-        $growthB = $this->cans->createCan($author['id'], 1, '同请求增长罐二', 'REAL', null)['id'];
-        $first = $this->cans->createCan($author['id'], 1, '短批旧罐一', 'REAL', null)['id'];
-        $second = $this->cans->createCan($author['id'], 1, '短批旧罐二', 'REAL', null)['id'];
-        // 读者已捞过初始两罐：首批全部已 seen，必须推进第二批
+        // 更新（分数更高），恰好占满首批窗口 [0,1]（2 条 = 批容量 2）
+        $growthA = $this->cans->createCan($author['id'], 1, '同请求满批增长罐一', 'REAL', null)['id'];
+        $growthB = $this->cans->createCan($author['id'], 1, '同请求满批增长罐二', 'REAL', null)['id'];
+        $first = $this->cans->createCan($author['id'], 1, '满批旧罐一', 'REAL', null)['id'];
+        $second = $this->cans->createCan($author['id'], 1, '满批旧罐二', 'REAL', null)['id'];
+        // 读者已捞过初始两罐：首批全部已 seen，满批必须推进第二批
         $redis->command('sAdd', array_merge([CanPool::seenKey($reader['id'])], [$first, $second]));
         // 模拟「增长尚未发生」的起点：池中移出两个增长候选
         $redis->command('zRem', ['sea:pool:1', $growthA, $growthB]);
@@ -515,12 +515,81 @@ final class CanPoolTest extends CanTestCase
             Context::set('redis.connections.default', null);
         }
 
-        $this->assertNotNull($item, '同请求内的新增候选必须被下一固定窗口读到');
+        $this->assertNotNull($item, '满批时同请求内的新增候选必须被下一固定窗口读到');
         $this->assertContains($item['id'], [$growthA, $growthB], '捞到的是注入的增长候选');
         // 窗口记录：第一批 [0,1]、第二批 [2,3]，恰好各读一次（无重复读取、无越界窗口）
         $this->assertSame([[0, 1], [2, 3]], array_values((array) $windows), '固定窗口按偏移各读一次');
         $seen = (array) $redis->command('sMembers', [CanPool::seenKey($reader['id'])]);
         $this->assertEqualsCanonicalizing([$first, $second, $item['id']], array_values($seen), '初始两罐与增长候选都已认领');
+    }
+
+    /**
+     * 真短批快照语义（1 条 / 批容量 2）：首次 zRevRange([0,1]) 仅返回 1 条（< 批容量 2，
+     * 说明当时已扫到池尾），返回后即使同请求内向池注入新候选，本次 pick 也不再发后续窗口、
+     * 立即停止并返回 null；下一请求重新从池顶读取时正常捞到新增候选。
+     */
+    public function testShortBatchStopsSameRequestAndGrowthIsServedByNextRequest(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $pool = $this->smallPool(); // 每批 2、最多 3 批
+        $redis = IdentityTestApp::redis();
+
+        $growth = $this->cans->createCan($author['id'], 1, '短批后新增罐', 'REAL', null)['id'];
+        $only = $this->cans->createCan($author['id'], 1, '真短批唯一旧罐', 'REAL', null)['id'];
+        $redis->command('sAdd', [CanPool::seenKey($reader['id']), $only]);
+        // 池起点只有 1 条（< 批容量 2）：真正的短批
+        $redis->command('zRem', ['sea:pool:1', $growth]);
+        $this->assertSame(1, (int) $redis->command('zCard', ['sea:pool:1']));
+
+        $state = new ArrayObject(['windows' => [], 'injected' => false]);
+        HttpKernel::boot();
+        $real = \support\Redis::instance()->connection('default');
+        $decorated = new class($real, $state, $growth) extends PhpRedisConnection {
+            public function __construct($real, public ArrayObject $state, private readonly string $growth)
+            {
+                parent::__construct($real->client());
+            }
+
+            public function command($method, array $parameters = [])
+            {
+                if ($method !== 'zRevRange') {
+                    return parent::command($method, $parameters);
+                }
+                $windows = $this->state['windows'];
+                $windows[] = [(int) $parameters[1], (int) $parameters[2]];
+                $this->state['windows'] = $windows;
+
+                $result = parent::command($method, $parameters);
+                // 同一次请求的首次范围返回后立即加入新候选（不延长本次循环，不突破快照停止语义）
+                if (!$this->state['injected']) {
+                    $this->state['injected'] = true;
+                    $this->client->zAdd($parameters[0], 1.0, $this->growth);
+                }
+
+                return $result;
+            }
+        };
+
+        Context::set('redis.connections.default', $decorated);
+        try {
+            $firstAttempt = $pool->pick($reader['id'], 1);
+            $firstWindows = $state['windows'];
+
+            $state['windows'] = [];
+            $nextAttempt = $pool->pick($reader['id'], 1);
+            $nextWindows = $state['windows'];
+        } finally {
+            Context::set('redis.connections.default', null);
+        }
+
+        $this->assertNull($firstAttempt, '真短批扫到池尾后本请求必须立即停止并返回 null');
+        $this->assertSame([[0, 1]], $firstWindows, '真短批只读一次 [0,1]，绝不再发 [2,3] 或重扫');
+        $this->assertNotNull($nextAttempt, '下一请求必须能读到新增候选');
+        $this->assertSame($growth, $nextAttempt['id']);
+        $this->assertSame([[0, 1]], $nextWindows, '下一请求按固定窗口从池顶读取');
+        $seen = (array) $redis->command('sMembers', [CanPool::seenKey($reader['id'])]);
+        $this->assertEqualsCanonicalizing([$only, $growth], array_values($seen));
     }
 
     /** 生产默认预算（3×200=600）：第 601 条即使完全合法也绝不进入本次搜索 */
@@ -555,10 +624,9 @@ final class CanPoolTest extends CanTestCase
     }
 
     /**
-     * 短批窗口与请求间池增长（注意范围：本用例的增长发生在两次请求之间，不覆盖
-     * 同一请求内的交错——那由 testSameRequestGrowthIsServedByTheNextFixedWindow
-     * 以 Context 层连接装饰在首批读取后注入增长来覆盖）：部分批不放大读取范围，
-     * 池增长后按固定窗口命中新增候选。
+     * 短批窗口与请求间池增长（同请求真短批交错见 testShortBatchStopsSameRequestAndGrowthIsServedByNextRequest，
+     * 同请求满批继续见 testSameRequestFullBatchContinuationServesGrowthFromNextFixedWindow）：
+     * 部分批不放大读取范围，池增长后按固定窗口命中新增候选。
      */
     public function testShortBatchDoesNotEnlargeWindowsAndGrowthIsServedByFixedWindows(): void
     {
