@@ -4,6 +4,7 @@ namespace app\command;
 
 use app\Modules\Can\Model\Sea;
 use app\Modules\Can\Service\CanPool;
+use app\Modules\Can\Service\PoolSwapUncertainException;
 use support\Container;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -16,12 +17,14 @@ use Throwable;
  * 捞罐池按海分批重建命令（可重跑，幂等）。
  *
  * 用途：池键丢失 / 大面积投影漂移 / 首次部署时的故障恢复入口。
- * 流程：分批累积到临时键（批间修剪）→ 修剪容量上限 → 单次 Lua 原子 RENAME+PERSIST 换入 live 键
- * → 换入后 resync 近期变更收敛并再次修剪。
+ * 流程：分批累积到临时键（批间修剪）→ 修剪容量上限 → 单次 Lua 原子换入（先 TYPE 校验与
+ * RENAME 权限预检，再 PERSIST+RENAME；RENAME 异常时脚本内恢复临时 TTL）→ 换入后 resync
+ * 近期变更收敛并再次修剪。
  *
- * 两段式异常语义（与 CanPool::rebuildSea 一致）：
- * - 换入之前失败（扫描 / 累积 / 换入本身）：旧池保留原样，本命令报错退出，可重跑；
- * - 换入之后修复失败（resync / 收敛后修剪）：池已切换为新池，只记 warning 由每小时定时恢复收敛，
+ * 三类结果语义（与 CanPool::rebuildSea / 04-can 一致）：
+ * - 已确认换入前失败（扫描 / 累积 / 空海清理 false / 换入前被服务端明确拒绝）：旧池保留原样，本命令报错退出，可重跑；
+ * - 换入结果未确认（向服务端发出换入 / 空海清理命令后未收到明确执行结果）：输出「换入结果未确认」，不保证旧池状态，本命令报错退出，可重跑；
+ * - 已换入后修复失败（resync / 收敛后修剪含返回 false）：池已切换为新池，只记 warning 由每小时定时恢复收敛，
  *   命令按成功返回（可重跑进一步收敛）。
  *
  * 用法：
@@ -29,7 +32,7 @@ use Throwable;
  *   php webman can:rebuild-pool --sea=1         只重建指定海
  *   php webman can:rebuild-pool --chunk=1000    调整分批大小
  */
-#[AsCommand('can:rebuild-pool', '按海分批重建捞罐候选池（幂等，可重跑；换入前失败旧池保留）')]
+#[AsCommand('can:rebuild-pool', '按海分批重建捞罐候选池（幂等，可重跑；确认换入前失败旧池保留，未确认不保旧池）')]
 class CanRebuildPoolCommand extends Command
 {
     protected function configure(): void
@@ -75,10 +78,15 @@ class CanRebuildPoolCommand extends Command
         foreach ($seaIds as $seaId) {
             try {
                 $count = $pool->rebuildSea((int) $seaId, $chunk);
-                // 换入已原子完成；换入后的 resync 修复若失败只记 warning（不回报到命令），由定时恢复收敛
+                // 换入已原子完成；换入后的 resync 修复 / 修剪若失败只记 warning（不回报到命令），由定时恢复收敛
                 $output->writeln("<info>sea $seaId: 累积 $count 罐头，池已原子换入（PERSIST 永久化，容量上限内）</info>");
+            } catch (PoolSwapUncertainException $e) {
+                // 服务端未确认：严禁回报「旧池保留」
+                $output->writeln("<error>sea $seaId 重建失败（换入结果未确认，不保证旧池状态，可重跑）：" . $e::class . '</error>');
+
+                return Command::FAILURE;
             } catch (Throwable $e) {
-                // 仅换入之前失败会到这里：live 键全程未被触碰，旧池保留，可重跑
+                // 仅确认换入之前失败会到这里：live 键未被触碰，旧池保留，可重跑
                 $output->writeln("<error>sea $seaId 重建失败（换入前失败，旧池保留，可重跑）：" . $e::class . '</error>');
 
                 return Command::FAILURE;

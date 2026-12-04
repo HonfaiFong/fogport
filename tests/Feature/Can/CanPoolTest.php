@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace tests\Feature\Can;
 
+use app\command\CanRebuildPoolCommand;
 use app\exception\ErrorCode;
 use app\Modules\Can\Model\Can;
 use app\Modules\Can\Service\CanPool;
 use app\Modules\Can\Service\CanService;
 use app\Modules\Can\Service\CommentService;
+use app\Modules\Can\Service\PoolSwapUncertainException;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\Modules\Safety\Service\ReportService;
@@ -16,6 +18,8 @@ use app\Modules\Safety\Service\TargetRegistry;
 use app\support\UuidV7;
 use ArrayObject;
 use Illuminate\Redis\Connections\PhpRedisConnection;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
 use Webman\Context;
 use Carbon\Carbon;
 use Carbon\CarbonImmutable;
@@ -25,6 +29,8 @@ use RuntimeException;
 use support\Container;
 use tests\Support\HttpKernel;
 use tests\Support\IdentityTestApp;
+use tests\Support\InterceptLogs;
+use Throwable;
 
 /**
  * 随机捞罐候选池：评分公式、按 PG 状态投影、候选过滤（候选从 Redis 出、权限归 PG）、
@@ -332,25 +338,17 @@ final class CanPoolTest extends CanTestCase
     }
 
     /**
-     * 换入脚本的两类失败都不触碰 live 键（直接用原始连接逐条验证脚本语义，
-     * 脚本文本与 CanPool::rebuildSea 的换入脚本一致）：
-     * - 临时键类型冲突（String）：error_reply 在任何写之前返回，live 原样；
-     * - PERSIST 被拒绝（ACL 单独拒绝）：RENAME 尚未执行，live 原样，临时键 TTL 原样保留。
+     * 换入脚本直接复用 CanPool::SWAP_SCRIPT，验证类型冲突、PERSIST 被拒、
+     * RENAME 与 DEL 同被拒时临时键保持有限 TTL（不会变成 -1 永久残留）、以及脚本内 TTL 恢复兜底。
      */
     public function testSwapScriptFailsClosedOnTypeConflictAndPersistDenial(): void
     {
         $redis = IdentityTestApp::redis();
-        $script = "local t = redis.call('TYPE', KEYS[1])\n"
-            . "if t['ok'] ~= 'zset' then\n"
-            . "  return redis.error_reply('rebuild temp key is not a zset')\n"
-            . "end\n"
-            . "redis.call('PERSIST', KEYS[1])\n"
-            . "redis.call('RENAME', KEYS[1], KEYS[2])\n"
-            . "return 1";
+        $script = CanPool::SWAP_SCRIPT;
         $live = 'sea:pool:swap-live';
         $temp = 'sea:pool:swap-temp';
 
-        // --- 类型冲突：String 临时键（phpredis 对 EVAL 错误抛 RedisException，部分驱动返回 false）---
+        // --- 类型冲突：String 临时键 ---
         $redis->command('zAdd', [$live, 9, 'live-member']);
         $redis->command('set', [$temp, 'corrupt']);
         try {
@@ -359,7 +357,6 @@ final class CanPoolTest extends CanTestCase
         } catch (RedisException $e) {
             self::assertStringContainsString('not a zset', $e->getMessage(), '失败原因须为类型冲突');
         }
-        // 失败后按类型断言：live 仍是 ZSET（未被 String 临时键覆盖），temp 仍是 String（原样保留）
         $this->assertSame(\Redis::REDIS_ZSET, (int) $redis->command('type', [$live]), 'live 键仍是 ZSET（未被 String 临时键覆盖）');
         $this->assertSame(\Redis::REDIS_STRING, (int) $redis->command('type', [$temp]), '临时键原样保留（finally 清理路径兜底）');
 
@@ -374,11 +371,11 @@ final class CanPoolTest extends CanTestCase
         $this->assertSame(0, (int) $redis->command('exists', [$temp]), '临时键随 RENAME 消失');
 
         // --- PERSIST 被单独拒绝（ACL）：RENAME 未执行，live 原样，临时键 TTL 原样保留 ---
-        // 重建带 TTL 的 zset 临时键（上一段正常换入已把 temp RENAME 成 live）
         $redis->command('zAdd', [$temp, 7, 'pending-member']);
         $redis->command('expire', [$temp, 3600]);
         $admin = $redis->client();
         $restricted = null;
+        $renameDeny = null;
         try {
             $admin->rawCommand('ACL', 'SETUSER', 'fogport_swap_deny', 'on', '>swap-deny-pwd',
                 '~fogport:*', '+eval', '+type', '+rename', '+ttl', '+ping', '+select');
@@ -396,13 +393,34 @@ final class CanPoolTest extends CanTestCase
             }
             $this->assertSame(['new-member'], (array) $redis->command('zRange', [$live, 0, -1]), 'live 未被换入');
             $this->assertGreaterThan(0, (int) $redis->command('ttl', [$temp]), 'PERSIST 失败时临时键 TTL 原样保留（未被移除）');
-        } finally {
+
+            // --- 无 acl_check_cmd 时 RENAME 运行时失败兜底：脚本内恢复临时 TTL（+expire 已授权） ---
+            $admin->rawCommand('ACL', 'SETUSER', 'fogport_rename_fallback', 'on', '>rename-fb-pwd',
+                '~fogport:*', '+eval', '+type', '+persist', '+ttl', '+expire', '+ping', '+select');
+            $renameDeny = new \Redis();
+            $renameDeny->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
+            $renameDeny->rawCommand('AUTH', 'fogport_rename_fallback', 'rename-fb-pwd');
+            $renameDeny->setOption(\Redis::OPT_PREFIX, 'fogport:');
+            $fallbackScript = str_replace('redis.acl_check_cmd', 'false', $script);
+
             try {
-                $admin->rawCommand('ACL', 'DELUSER', 'fogport_swap_deny');
-            } catch (Throwable) {
-                // 清理失败不影响断言
+                $denied = $renameDeny->eval($fallbackScript, [$temp, $live], 2);
+                self::assertFalse($denied, 'RENAME 失败必须让脚本失败');
+            } catch (RedisException $e) {
+                self::assertStringContainsString('NOT_SWAPPED:', $e->getMessage(), 'RENAME 失败须返回 NOT_SWAPPED');
+            }
+            $this->assertSame(['new-member'], (array) $redis->command('zRange', [$live, 0, -1]), 'live 仍未被换入');
+            $this->assertGreaterThan(0, (int) $redis->command('ttl', [$temp]), '脚本内恢复 TTL，临时键不残留为 -1');
+        } finally {
+            foreach (['fogport_swap_deny', 'fogport_rename_fallback'] as $aclUser) {
+                try {
+                    $admin->rawCommand('ACL', 'DELUSER', $aclUser);
+                } catch (Throwable) {
+                    // 清理失败不影响断言
+                }
             }
             $restricted?->close();
+            $renameDeny?->close();
             $redis->command('del', [$live, $temp]);
         }
     }
@@ -629,6 +647,273 @@ final class CanPoolTest extends CanTestCase
         $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $existing]), '失败后既有成员保留');
         $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $drift]), '失败后 live 池不被破坏');
         $this->assertSame([], (array) $redis->command('keys', ['sea:pool:1:rebuild:*']), '临时键已被清理');
+    }
+
+    /**
+     * 真实 Redis 7 ACL 拒绝 PERSIST 与同时拒绝 RENAME+DEL：
+     * - PERSIST 被拒：rebuildSea 与 CLI 均报旧池保留失败，live 原样，finally 清理临时键；
+     * - RENAME 与 DEL 同被拒（且未授 EXPIRE）：脚本在 PERSIST 前即拒收，live 原样，
+     *   即使 finally 清理失败，临时键仍保持有限 TTL（>0，绝不变成 -1 永久残留）。
+     */
+    public function testRebuildAclDenialsPreserveLivePoolAndTemporaryKeyTtl(): void
+    {
+        $author = $this->makeCanUser();
+        $existing = $this->cans->createCan($author['id'], 1, '既有罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+        $drift = UuidV7::generate();
+        $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
+
+        HttpKernel::boot();
+        $admin = $redis->client();
+        $config = IdentityTestApp::redisConfig();
+        $noPersistClient = null;
+        $noRenameDelClient = null;
+
+        try {
+            $admin->rawCommand(
+                'ACL', 'SETUSER', 'fogport_rb_nopersist', 'on', '>rb-np-pwd',
+                '~fogport:*', '+eval', '+type', '+zadd', '+expire', '+zremrangebyrank', '+rename', '+ttl', '+del', '+ping', '+select',
+            );
+            $admin->rawCommand(
+                'ACL', 'SETUSER', 'fogport_rb_norenamedel', 'on', '>rb-nrd-pwd',
+                '~fogport:*', '+eval', '+type', '+zadd', '+expire', '+zremrangebyrank', '+persist', '+ttl', '+ping', '+select',
+            );
+
+            $noPersistClient = new \Redis();
+            $noPersistClient->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
+            $noPersistClient->rawCommand('AUTH', 'fogport_rb_nopersist', 'rb-np-pwd');
+            $noPersistClient->setOption(\Redis::OPT_PREFIX, 'fogport:');
+            $noPersistConn = new PhpRedisConnection($noPersistClient);
+
+            Context::set('redis.connections.default', $noPersistConn);
+            try {
+                try {
+                    $this->pool->rebuildSea(1);
+                    $this->fail('PERSIST 被拒必须抛出换入前失败');
+                } catch (RuntimeException $e) {
+                    $this->assertNotInstanceOf(PoolSwapUncertainException::class, $e);
+                    $this->assertStringContainsString('旧池保留', $e->getMessage());
+                }
+                $tester = new CommandTester(new CanRebuildPoolCommand());
+                $this->assertSame(Command::FAILURE, $tester->execute(['--sea' => '1']));
+                $this->assertStringContainsString('旧池保留', $tester->getDisplay());
+            } finally {
+                Context::set('redis.connections.default', null);
+            }
+            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $existing]));
+            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $drift]));
+            $this->assertSame([], (array) $redis->command('keys', ['sea:pool:1:rebuild:*']));
+
+            // 2) RENAME 与 DEL 同被拒（未授 EXPIRE，验证 PERSIST 前预检生效，临时键保留有限 TTL）
+            $noRenameDelClient = new \Redis();
+            $noRenameDelClient->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
+            $noRenameDelClient->rawCommand('AUTH', 'fogport_rb_norenamedel', 'rb-nrd-pwd');
+            $noRenameDelClient->setOption(\Redis::OPT_PREFIX, 'fogport:');
+            $noRenameDelConn = new PhpRedisConnection($noRenameDelClient);
+
+            Context::set('redis.connections.default', $noRenameDelConn);
+            try {
+                try {
+                    $this->pool->rebuildSea(1);
+                    $this->fail('RENAME 被拒必须抛出换入前失败');
+                } catch (RuntimeException $e) {
+                    $this->assertNotInstanceOf(PoolSwapUncertainException::class, $e);
+                    $this->assertStringContainsString('旧池保留', $e->getMessage());
+                }
+                $tester = new CommandTester(new CanRebuildPoolCommand());
+                $this->assertSame(Command::FAILURE, $tester->execute(['--sea' => '1']));
+                $this->assertStringContainsString('旧池保留', $tester->getDisplay());
+            } finally {
+                Context::set('redis.connections.default', null);
+            }
+
+            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $existing]));
+            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $drift]));
+            $tempKeys = (array) $redis->command('keys', ['sea:pool:1:rebuild:*']);
+            $this->assertNotEmpty($tempKeys, 'DEL 被拒时临时键会滞留，等待 TTL 过期');
+            foreach ($tempKeys as $rawKey) {
+                $logical = str_starts_with($rawKey, 'fogport:') ? substr($rawKey, strlen('fogport:')) : $rawKey;
+                $ttl = (int) $redis->command('ttl', [$logical]);
+                $this->assertGreaterThan(0, $ttl, 'RENAME 被拒后临时键必须保持有限 TTL，绝不能永久残留为 -1');
+            }
+        } finally {
+            foreach (['fogport_rb_nopersist', 'fogport_rb_norenamedel'] as $aclUser) {
+                try {
+                    $admin->rawCommand('ACL', 'DELUSER', $aclUser);
+                } catch (Throwable) {
+                }
+            }
+            $noPersistClient?->close();
+            $noRenameDelClient?->close();
+        }
+    }
+
+    /**
+     * 服务端已执行换入但客户端未收到回复（如 read error 或驱动返回 false）：
+     * 应用层抛 PoolSwapUncertainException、CLI 输出「换入结果未确认」且严禁保证「旧池保留」。
+     */
+    public function testRebuildReportsUncertainOutcomeWhenClientMissesExecutedSwapReply(): void
+    {
+        $author = $this->makeCanUser();
+        $fresh = $this->cans->createCan($author['id'], 1, '新池罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+        HttpKernel::boot();
+        $real = \support\Redis::instance()->connection('default');
+
+        foreach (['throw_read_error', 'return_false'] as $mode) {
+            $drift = UuidV7::generate();
+            $redis->command('del', ['sea:pool:1']);
+            $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
+
+            $decorated = new class($real, $mode) extends PhpRedisConnection {
+                public function __construct($real, private readonly string $mode)
+                {
+                    parent::__construct($real->client());
+                }
+
+                public function command($method, array $parameters = [])
+                {
+                    $result = parent::command($method, $parameters);
+                    if (strtolower($method) === 'eval') {
+                        // 真实 Redis 已原子换入；模拟客户端随后未收到回复
+                        if ($this->mode === 'throw_read_error') {
+                            throw new RedisException('read error on connection');
+                        }
+
+                        return false;
+                    }
+
+                    return $result;
+                }
+            };
+
+            Context::set('redis.connections.default', $decorated);
+            try {
+                try {
+                    $this->pool->rebuildSea(1);
+                    $this->fail("模式 {$mode} 必须抛出换入结果未确认异常");
+                } catch (PoolSwapUncertainException $e) {
+                    $this->assertStringContainsString('换入结果未确认', $e->getMessage());
+                    $this->assertStringNotContainsString('旧池保留', $e->getMessage());
+                }
+                // 真实 Redis 上的 live 已被换入，说明不得报错为「旧池保留」
+                $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $fresh]));
+                $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $drift]));
+                $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']));
+
+                // 重埋旧成员并用 CLI 验证同样输出「换入结果未确认」
+                $redis->command('del', ['sea:pool:1']);
+                $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
+                $tester = new CommandTester(new CanRebuildPoolCommand());
+                $this->assertSame(Command::FAILURE, $tester->execute(['--sea' => '1']));
+                $display = $tester->getDisplay();
+                $this->assertStringContainsString('换入结果未确认', $display);
+                $this->assertStringNotContainsString('旧池保留', $display);
+            } finally {
+                Context::set('redis.connections.default', null);
+            }
+        }
+    }
+
+    /** 空海 DEL=0 正常成功；DEL=false 中止并报失败、旧池残留保留、CLI 非零退出 */
+    public function testRebuildEmptySeaDistinguishesZeroFromFalseDel(): void
+    {
+        $this->makeSea(3);
+        $redis = IdentityTestApp::redis();
+        HttpKernel::boot();
+
+        // 1) live 键本不存在时 DEL 返回 0：空海重建正常成功
+        $redis->command('del', ['sea:pool:3']);
+        $this->assertSame(0, $this->pool->rebuildSea(3));
+
+        // 2) DEL 返回 false：中止并报失败，旧池残留保留，CLI 报失败
+        $stale = UuidV7::generate();
+        $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
+        $real = \support\Redis::instance()->connection('default');
+        $decorated = new class($real) extends PhpRedisConnection {
+            public function __construct($real)
+            {
+                parent::__construct($real->client());
+            }
+
+            public function command($method, array $parameters = [])
+            {
+                if (strtolower($method) === 'del' && ($parameters[0] ?? null) === 'sea:pool:3') {
+                    return false;
+                }
+
+                return parent::command($method, $parameters);
+            }
+        };
+
+        Context::set('redis.connections.default', $decorated);
+        try {
+            try {
+                $this->pool->rebuildSea(3);
+                $this->fail('空海 DEL=false 必须中止并抛出失败');
+            } catch (RuntimeException $e) {
+                $this->assertNotInstanceOf(PoolSwapUncertainException::class, $e);
+                $this->assertStringContainsString('旧池保留', $e->getMessage());
+            }
+            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:3', $stale]), 'DEL=false 时旧成员仍在');
+
+            $tester = new CommandTester(new CanRebuildPoolCommand());
+            $this->assertSame(Command::FAILURE, $tester->execute(['--sea' => '3']));
+            $this->assertStringContainsString('旧池保留', $tester->getDisplay());
+        } finally {
+            Context::set('redis.connections.default', null);
+        }
+    }
+
+    /** 换入后修剪 zRemRangeByRank 返回 false：保留已换入状态、走 warning 日志路径、CLI 成功 */
+    public function testRebuildPostSwapPruneFalseLogsWarningAndKeepsSwappedPool(): void
+    {
+        $author = $this->makeCanUser();
+        $fresh = $this->cans->createCan($author['id'], 1, '换入新罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+        $drift = UuidV7::generate();
+        $redis->command('del', ['sea:pool:1']);
+        $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
+
+        HttpKernel::boot();
+        $logs = InterceptLogs::default();
+        $logs->reset();
+        $real = \support\Redis::instance()->connection('default');
+        $decorated = new class($real) extends PhpRedisConnection {
+            public function __construct($real)
+            {
+                parent::__construct($real->client());
+            }
+
+            public function command($method, array $parameters = [])
+            {
+                if (strtolower($method) === 'zremrangebyrank' && ($parameters[0] ?? null) === 'sea:pool:1') {
+                    return false;
+                }
+
+                return parent::command($method, $parameters);
+            }
+        };
+
+        Context::set('redis.connections.default', $decorated);
+        try {
+            $count = $this->pool->rebuildSea(1);
+            $this->assertSame(1, $count);
+            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $fresh]), '新池已换入');
+            $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $drift]), '旧漂移成员已被换掉');
+            $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']));
+            $this->assertTrue($logs->hasWarningThatContains('can pool rebuild resync failed'), '换入后修剪 false 必须记 warning');
+
+            $logs->reset();
+            $redis->command('del', ['sea:pool:1']);
+            $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
+            $tester = new CommandTester(new CanRebuildPoolCommand());
+            $this->assertSame(Command::SUCCESS, $tester->execute(['--sea' => '1']));
+            $this->assertStringContainsString('池已原子换入', $tester->getDisplay());
+            $this->assertTrue($logs->hasWarningThatContains('can pool rebuild resync failed'));
+        } finally {
+            Context::set('redis.connections.default', null);
+        }
     }
 
     public function testConcurrentPicksClaimDistinctCansForSameUser(): void

@@ -12,6 +12,8 @@ use app\Modules\Can\Presenter\CanPresenter;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use Carbon\CarbonImmutable;
+use Illuminate\Redis\Connections\PhpRedisConnection;
+use RedisException;
 use RuntimeException;
 use support\Log;
 use support\Redis;
@@ -48,6 +50,43 @@ readonly class CanPool
     public const int REPLY_DECAY = 1800;
 
     public const int REPLY_DECAY_CAP = 21600;
+
+    /**
+     * 原子换入 Lua 脚本（KEYS[1]=temp, KEYS[2]=live）：
+     * 1. 先检查临时键类型为 zset（含缺失），不符则立即返回 NOT_SWAPPED 拒绝，不触碰任何键；
+     * 2. 在 PERSIST 移除 1h TTL 之前先经 Redis 7 redis.acl_check_cmd 核对 RENAME 权限，
+     *    若 RENAME 无权则提前拒绝，临时键保持原有限 TTL（即使后续 finally DEL 也失败亦不会永久残留）；
+     * 3. 用 pcall 调 PERSIST；若被拒绝则以 NOT_SWAPPED 拒绝（live 未动，TTL 未动）；
+     * 4. 用 pcall 调 RENAME；若在 PERSIST 之后仍因运行时错误失败，立即恢复临时键 TTL 后再返回
+     *    NOT_SWAPPED 错误，避免 TTL=-1 的临时键永久残留；
+     * 5. 全部成功返回 1。
+     */
+    public const string SWAP_SCRIPT = <<<'LUA'
+local t = redis.pcall('TYPE', KEYS[1])
+if type(t) ~= 'table' then
+  return redis.error_reply('NOT_SWAPPED: unexpected TYPE reply')
+end
+if t['err'] ~= nil then
+  return redis.error_reply('NOT_SWAPPED: ' .. t['err'])
+end
+if t['ok'] ~= 'zset' then
+  return redis.error_reply('NOT_SWAPPED: rebuild temp key is not a zset')
+end
+if redis.acl_check_cmd and not redis.acl_check_cmd('RENAME', KEYS[1], KEYS[2]) then
+  return redis.error_reply('NOT_SWAPPED: NOPERM User has no permissions to run the rename command')
+end
+local ttl = tonumber(redis.pcall('TTL', KEYS[1]))
+local persisted = redis.pcall('PERSIST', KEYS[1])
+if type(persisted) == 'table' and persisted['err'] ~= nil then
+  return redis.error_reply('NOT_SWAPPED: ' .. persisted['err'])
+end
+local renamed = redis.pcall('RENAME', KEYS[1], KEYS[2])
+if type(renamed) == 'table' and renamed['err'] ~= nil then
+  redis.pcall('EXPIRE', KEYS[1], (ttl and ttl > 0) and ttl or 3600)
+  return redis.error_reply('NOT_SWAPPED: ' .. renamed['err'])
+end
+return 1
+LUA;
 
     public function __construct(
         private IdentityFacadeInterface $identity,
@@ -288,18 +327,25 @@ readonly class CanPool
     /**
      * 可重跑的按海分批重建（幂等）：分批累积到独立临时键（批间修剪，构建期即受容量约束，
      * 不全量历史驻留）→ 临时键修剪容量上限 → **单次 Lua 原子换入**（脚本内先校验临时键
-     * 类型，再 PERSIST 去掉临时 TTL，最后 RENAME 换入——失败必然发生在 RENAME 之前，
-     * live 键未被触碰）→ 空海同样按重建起点 resync 收敛 → 换入后 resync 近期变更收敛
-     * 并发写 → 收敛后再修剪。
+     * 类型，并在 PERSIST 移除 1h TTL 前先用 Redis 7 acl_check_cmd 核对 RENAME 权限，随后
+     * pcall 执行 PERSIST 与 RENAME；若 RENAME 仍失败则脚本内恢复临时键 TTL 后再返回
+     * NOT_SWAPPED 错误）→ 空海清掉 live 并按重建起点 resync 收敛 → 换入后 resync 近期变更
+     * 收敛并发写 → 收敛后再次修剪。
      *
-     * 异常语义（两段式，CLI / PHPDoc 一致）：
-     * - **换入之前失败**（扫描、临时键写入、修剪、换入本身）：live 键全程未被触碰，旧池保留原样，
-     *   异常向上抛（CLI 报「旧池保留，可重跑」）；临时键由 finally 清理 + 1 小时 TTL 双保险。
-     * - **换入之后修复失败**（resync / 收敛后修剪）：池已切换为新池，异常只记 warning
-     *   （不回报「旧池保留」），由每小时定时恢复（pruneAndRestore）收敛，且重建本身可重跑。
+     * 异常与告警语义（三类结果，代码 / CLI / 04-can 一致）：
+     * - **已知换入前失败**（扫描、临时键写入/修剪、空海 DEL 返回 false 或确认前置拒收、换入前被服务端
+     *   明确拒绝 NOT_SWAPPED / NOPERM 等）：live 键未被触碰，旧池保留原样，抛 RuntimeException
+     *   （CLI 报「旧池保留，可重跑」）；临时键由 finally 清理 + 保留 TTL 双保险。
+     * - **换入结果未确认**（向 Redis 发出换入或空海 DEL 命令后未收到明确执行结果，如网络断开 /
+     *   读超时 / 非 1 且无服务端前置拒收证据）：抛 PoolSwapUncertainException（「换入结果未确认」，
+     *   CLI 同样报「换入结果未确认」，不保证旧池状态，可重跑）。
+     * - **已换入后修复失败**（resync / 收敛后修剪含 zRemRangeByRank 返回 false）：池已切换为新池，
+     *   异常只记 warning（不向上抛、不回报「旧池保留」），由每小时定时恢复（pruneAndRestore）收敛，
+     *   且重建本身可重跑。
      *
      * TTL 语义：Redis RENAME 会把临时键的 1 小时 TTL 带到 live 键——换入必须与 PERSIST 同一 Lua
-     * 原子完成，否则整池一小时后无故丢失。空海清掉 live 不残留旧池，重建期间的并发发布由 resync 补回。
+     * 原子完成，否则整池一小时后无故丢失；RENAME 被拒或失败时，提前校验 + 脚本内恢复保证临时键
+     * 不因失去 TTL 而永久残留。空海清掉 live 不残留旧池，重建期间的并发发布由 resync 补回。
      * 排序为重建时刻快照（近似最新），最终一致由换入后 resync 收敛。
      * 供 `php webman can:rebuild-pool` 与故障恢复使用。
      *
@@ -307,7 +353,8 @@ readonly class CanPool
      *
      * @return int 累积进临时键的公开罐头数（换入后受 keep_top 容量约束，池内可能更少）
      *
-     * @throws Throwable 换入之前失败（旧池保留）；换入之后的修复失败只记 warning 不上抛
+     * @throws PoolSwapUncertainException 服务端未确认换入结果（不保证旧池状态）
+     * @throws Throwable 已确认换入前失败（旧池保留）；已换入后的修复失败只记 warning 不上抛
      */
     public function rebuildSea(int $seaId, int $chunk = 500): int
     {
@@ -332,9 +379,24 @@ readonly class CanPool
                 });
 
             if ($count === 0) {
-                // 空海：清掉 live 不残留旧池；重建期间的并发发布同样按窗口 resync 补回。
-                // del 已发生，resync 失败属于「换入后修复失败」语义：只记 warning（定时恢复收敛），不向上抛
-                $redis->command('del', [$live]);
+                // 空海：清掉 live 不残留旧池（0 也是成功；仅命令级 false 或异常按失败/结果未确认处理）；
+                // 重建期间的并发发布同样按窗口 resync 补回。
+                $this->clearLastRedisError($redis);
+                try {
+                    $deleted = $redis->command('del', [$live]);
+                } catch (Throwable $e) {
+                    if ($e instanceof RedisException && $this->isConfirmedPreSwapFailure($e->getMessage())) {
+                        throw new RuntimeException('捞罐池重建空海清理失败（旧池保留，可重跑）', 0, $e);
+                    }
+                    throw new PoolSwapUncertainException('捞罐池重建换入结果未确认（空海清理未收到服务端确认，不保证旧池状态，可重跑）', 0, $e);
+                }
+                if ($deleted === false) {
+                    throw new RuntimeException('捞罐池重建空海清理失败（Redis 命令错误，旧池保留，可重跑）');
+                }
+                if (!is_int($deleted)) {
+                    throw new PoolSwapUncertainException('捞罐池重建换入结果未确认（空海清理未收到整数确认，不保证旧池状态，可重跑）');
+                }
+
                 try {
                     $this->resyncRecent($seaId, $startedAt);
                 } catch (Throwable $e) {
@@ -348,41 +410,35 @@ readonly class CanPool
             if ($redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]) === false) {
                 throw new RuntimeException('捞罐池重建收尾修剪失败（Redis 命令错误，旧池保留，可重跑）');
             }
-            // 原子换入：单脚本内先校验临时键类型 → PERSIST 临时键（去掉 1h TTL）→ RENAME 换入
-            // live 键。失败顺序设计使「脚本失败 ⇒ live 键未被触碰」恒成立：
-            // - 临时键类型不是 zset（含键缺失）：error_reply 在任何写之前返回——不会用损坏的
-            //   临时键覆盖 live 池；
-            // - PERSIST 被拒绝 / 失败：RENAME 尚未执行，live 原样保留，临时键 TTL 原样保留；
-            // - 正常路径：PERSIST 后 RENAME，live 键永久化且不带 TTL（RENAME 若把 TTL 带入
-            //   live 则整池一小时后无故丢失，必须先永久化再换入，且须同一 Lua 原子完成）。
-            // 脚本必须显式返回成功值（!==1 即抛）：命令级错误时 phpredis eval 返回 false，
-            // 未检查会把换入失败误报为重建成功
+            // 原子换入：只有脚本显式返回 1 才确认换入成功；
+            // 仅当收到 Redis 服务端明确的换入前拒收（NOT_SWAPPED: / NOPERM / READONLY 等）时
+            // 才可确认「旧池保留」，网络断开 / 超时 / 无服务端前置错误的 false 一律按结果未确认处理。
+            $this->clearLastRedisError($redis);
             try {
                 $swapped = $redis->command('eval', [
-                    "local t = redis.call('TYPE', KEYS[1])\n"
-                    . "if t['ok'] ~= 'zset' then\n"
-                    . "  return redis.error_reply('rebuild temp key is not a zset')\n"
-                    . "end\n"
-                    . "redis.call('PERSIST', KEYS[1])\n"
-                    . "redis.call('RENAME', KEYS[1], KEYS[2])\n"
-                    . "return 1",
+                    self::SWAP_SCRIPT,
                     [$temp, $live],
                     2,
                 ]);
             } catch (Throwable $e) {
-                // 脚本级错误（类型冲突 / PERSIST 被拒绝等）发生在 RENAME 之前，live 未被触碰
-                throw new RuntimeException('捞罐池重建换入失败（旧池保留，可重跑）', 0, $e);
+                if ($e instanceof RedisException && $this->isConfirmedPreSwapFailure($e->getMessage())) {
+                    throw new RuntimeException('捞罐池重建换入失败（旧池保留，可重跑）', 0, $e);
+                }
+                throw new PoolSwapUncertainException('捞罐池重建换入结果未确认（服务端未返回确认，不保证旧池状态，可重跑）', 0, $e);
             }
             if ($swapped !== 1) {
-                // 抛出后由 finally 清理临时键；live 键未被触碰（换入前失败语义：旧池保留，可重跑）
-                throw new RuntimeException('捞罐池重建换入失败（旧池保留，可重跑）');
+                $lastError = $this->lastRedisError($redis);
+                if ($swapped === false && $lastError !== null && $this->isConfirmedPreSwapFailure($lastError)) {
+                    throw new RuntimeException('捞罐池重建换入失败（旧池保留，可重跑）');
+                }
+                throw new PoolSwapUncertainException('捞罐池重建换入结果未确认（服务端未返回确认，不保证旧池状态，可重跑）');
             }
         } finally {
             // 换入前失败 / 中断路径清理临时键（成功时 rename 已移走临时键，del 为无害空操作）
             try {
                 $redis->command('del', [$temp]);
             } catch (Throwable) {
-                // 临时键另有 1 小时 TTL 兜底
+                // 未换入路径下临时键仍保留有限 TTL 兜底
             }
         }
 
@@ -390,7 +446,9 @@ readonly class CanPool
         try {
             $this->resyncRecent($seaId, $startedAt);
             // resync 可能再超 cap：收敛后再次修剪（与 pruneAndRestore 的「恢复后修剪」同序）
-            $redis->command('zRemRangeByRank', [$live, 0, -($this->keepTop + 1)]);
+            if ($redis->command('zRemRangeByRank', [$live, 0, -($this->keepTop + 1)]) === false) {
+                throw new RuntimeException('捞罐池重建后修剪失败（Redis 命令错误）');
+            }
         } catch (Throwable $e) {
             Log::warning('can pool rebuild resync failed', ['sea_id' => $seaId, 'exception' => $e::class]);
         }
@@ -428,6 +486,56 @@ readonly class CanPool
             });
 
         return $restored;
+    }
+
+    private function isConfirmedPreSwapFailure(string $message): bool
+    {
+        if (str_starts_with($message, 'NOT_SWAPPED:')) {
+            return true;
+        }
+
+        foreach ([
+            'NOPERM ',
+            'READONLY ',
+            'LOADING ',
+            'MISCONF ',
+            'BUSY ',
+            'OOM ',
+            'NOSCRIPT ',
+            'CROSSSLOT ',
+            'WRONGTYPE ',
+            'ERR ACL failure',
+        ] as $prefix) {
+            if (str_starts_with($message, $prefix)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function clearLastRedisError(object $redis): void
+    {
+        if ($redis instanceof PhpRedisConnection) {
+            $client = $redis->client();
+            if (is_object($client) && method_exists($client, 'clearLastError')) {
+                $client->clearLastError();
+            }
+        }
+    }
+
+    private function lastRedisError(object $redis): ?string
+    {
+        if ($redis instanceof PhpRedisConnection) {
+            $client = $redis->client();
+            if (is_object($client) && method_exists($client, 'getLastError')) {
+                $error = $client->getLastError();
+
+                return is_string($error) && $error !== '' ? $error : null;
+            }
+        }
+
+        return null;
     }
 
     private function logProjectionFailure(string $canId, Throwable $e): void
