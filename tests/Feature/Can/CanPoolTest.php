@@ -896,8 +896,8 @@ final class CanPoolTest extends CanTestCase
      * 1) live 键不存在返回 0：服务与 CLI 均成功（文案写「已清理空海旧池」，不误报 PERSIST / 容量上限）；
      * 2) 真实 Redis 先执行 DEL（live 键已被删除）随后客户端丢失回复收到 false 或读异常：
      *    必须报「换入结果未确认」，绝不声称「旧池保留」；
-     * 3) 真实 Redis ACL 明确拒绝 DEL（NOPERM，含 RedisException 与 false+lastError 两条路径）：
-     *    live 键仍保留，服务与 CLI 报「旧池保留」。
+     * 3) DEL 命令边界遇到 Redis 异常（如 ACL NOPERM 拒收），不再做消息文本或驱动猜测：
+     *    统一归为结果未确认（PoolSwapUncertainException），真实 Redis 旧池原样未动、恢复权限后可重跑。
      */
     public function testRebuildEmptySeaDistinguishesZeroFromFalseDel(): void
     {
@@ -967,7 +967,8 @@ final class CanPoolTest extends CanTestCase
             }
         }
 
-        // 3) 真实 Redis 7 ACL 明确拒绝 DEL（NOPERM，-del 但保留 +select）：live 原样保留，服务与 CLI 均报「旧池保留」
+        // 3) 空海 DEL 遇 RedisException（如 ACL NOPERM 拒收）：不分析驱动错误文本，边界统一归为换入结果未确认；
+        //    live 未动，恢复权限后可重跑收敛
         $stale = UuidV7::generate();
         $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
         $admin = $redis->client();
@@ -985,20 +986,24 @@ final class CanPoolTest extends CanTestCase
             try {
                 try {
                     $this->pool->rebuildSea(3);
-                    $this->fail('ACL 拒绝 DEL 必须报旧池保留失败');
-                } catch (RuntimeException $e) {
-                    $this->assertNotInstanceOf(PoolSwapUncertainException::class, $e);
-                    $this->assertStringContainsString('旧池保留', $e->getMessage());
+                    $this->fail('空海 DEL 抛 RedisException 必须归为换入结果未确认');
+                } catch (PoolSwapUncertainException $e) {
+                    $this->assertStringContainsString('换入结果未确认', $e->getMessage());
+                    $this->assertStringNotContainsString('旧池保留', $e->getMessage());
                 }
-                $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:3', $stale]), 'ACL 拒绝时 live 原样保留');
+                $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:3', $stale]), 'NOPERM 下 Redis 旧池未被删除');
 
                 $tester = new CommandTester(new CanRebuildPoolCommand());
                 $this->assertSame(Command::FAILURE, $tester->execute(['--sea' => '3']));
-                $this->assertStringContainsString('旧池保留', $tester->getDisplay());
+                $this->assertStringContainsString('换入结果未确认', $tester->getDisplay());
+                $this->assertStringNotContainsString('旧池保留', $tester->getDisplay());
                 $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:3', $stale]));
             } finally {
                 Context::set('redis.connections.default', null);
             }
+
+            $this->assertSame(0, $this->pool->rebuildSea(3));
+            $this->assertSame(0, (int) $redis->command('exists', ['sea:pool:3']), '恢复正常连接重跑后空海旧池被清除');
         } finally {
             try {
                 $admin->rawCommand('ACL', 'DELUSER', 'fogport_empty_del_deny');
@@ -1329,7 +1334,11 @@ final class CanPoolTest extends CanTestCase
             $this->assertSame(5, (int) $redis->command('zCard', ['sea:pool:2']), 'sea 1 失败不得阻断 sea 2 修剪');
             $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:2', $recent2]), 'sea 2 近期罐已恢复');
             $this->assertTrue($logs->hasWarningThatContains('can pool maintenance partially failed'));
-            $this->assertTrue($logs->hasWarningThatContains('can pool sea maintenance failed'));
+            $this->assertFalse($logs->hasWarningThatContains('can pool sea maintenance failed'), 'failures 已含海与阶段诊断，不再重复逐海写同一失败日志');
+            $partialRecords = $logs->getRecords();
+            $this->assertCount(1, $partialRecords);
+            $partialPayload = is_object($partialRecords[0]) && method_exists($partialRecords[0], 'toArray') ? $partialRecords[0]->toArray() : $partialRecords[0];
+            $this->assertSame([['sea_id' => 1, 'stage' => 'prune', 'exception' => RuntimeException::class]], $partialPayload['context']['failures']);
 
             // 2) 全失败：sea 1 在 restore 抛带敏感字异常，sea 2 在 prune 返回 false；日志不泄露异常原文
             $logs->reset();
@@ -1373,8 +1382,14 @@ final class CanPoolTest extends CanTestCase
                 ['sea_id' => 2, 'stage' => 'prune', 'exception' => RuntimeException::class],
             ], $summary['failures']);
             $this->assertTrue($logs->hasErrorThatContains('can pool maintenance failed'));
+            $this->assertFalse($logs->hasWarningThatContains('can pool sea maintenance failed'), '全失败汇总不再与 per-sea 重复记日志');
+            $this->assertCount(1, $logs->getRecords());
             foreach ($logs->getRecords() as $record) {
                 $payload = is_object($record) && method_exists($record, 'toArray') ? $record->toArray() : $record;
+                $this->assertSame([
+                    ['sea_id' => 1, 'stage' => 'restore', 'exception' => RuntimeException::class],
+                    ['sea_id' => 2, 'stage' => 'prune', 'exception' => RuntimeException::class],
+                ], $payload['context']['failures']);
                 $this->assertStringNotContainsString('secret-dsn-pg-host-leak', json_encode($payload, JSON_UNESCAPED_UNICODE));
             }
 

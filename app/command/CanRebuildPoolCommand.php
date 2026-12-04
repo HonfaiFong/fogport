@@ -22,10 +22,10 @@ use Throwable;
  * 保留临时键有限 TTL）→ 换入后 resync 近期变更收敛并再次修剪。
  *
  * 三类结果语义（与 CanPool::rebuildSea / 04-can 一致）：
- * - 已确认换入前失败（扫描 / 累积 / 空海清理被服务端明确拒收 / 换入前被服务端明确拒绝）：旧池保留原样，本命令报错退出，可重跑；
- * - 换入结果未确认（向服务端发出换入 / 空海清理命令后未收到明确执行结果，含无前置拒收证据的 false）：输出「换入结果未确认」，不保证旧池状态，本命令报错退出，可重跑；
- * - 已换入后修复失败（resync / 收敛后修剪含返回 false）：池已切换为新池，只记 warning 由每小时定时恢复收敛，
- *   命令按成功返回但不承诺池大小已在容量上限内（可重跑进一步收敛）。
+ * - 已确认换入前失败（扫描 / 累积 / 换入脚本明示 'NOT_SWAPPED'）：旧池保留原样，本命令报错退出，可重跑；
+ * - 换入结果未确认（换入 EVAL / 空海 DEL 遇异常、false 或未知回执）：输出「换入结果未确认」，不保证旧池状态，本命令报错退出，可重跑；
+ * - 已换入后修复失败（resync / 收敛后修剪含返回 false）：池已切换为新池，只记 warning，120 分钟窗口内可由定时维护重试，
+ *   命令按成功返回但不承诺池大小已在容量上限内（超窗或持续超限须重跑本命令收敛）。
  *
  * 用法：
  *   php webman can:rebuild-pool                 重建全部情绪海
@@ -78,11 +78,11 @@ class CanRebuildPoolCommand extends Command
         foreach ($seaIds as $seaId) {
             try {
                 $count = $pool->rebuildSea((int) $seaId, $chunk);
-                // 换入/清理已确认完成；后续 resync 修复或修剪若失败只记 warning（不回报到命令，也不承诺池已在容量上限内），由定时恢复收敛
+                // 换入/清理已确认完成；后续 resync 修复或修剪若失败只记 warning（不回报到命令，也不承诺池已在容量上限内）
                 if ($count === 0) {
-                    $output->writeln("<info>sea $seaId: 累积 0 罐头，已清理空海旧池（若有并发发布将经 resync 或定时恢复收敛）</info>");
+                    $output->writeln("<info>sea $seaId: 累积 0 罐头，已清理空海旧池（并发发布经 resync 或 120 分钟窗口内定时维护重试，超窗须重跑本命令）</info>");
                 } else {
-                    $output->writeln("<info>sea $seaId: 累积 $count 罐头，池已原子换入（正式池无 TTL；换入后修剪或恢复异常仅记 warning 并由定时恢复收敛）</info>");
+                    $output->writeln("<info>sea $seaId: 累积 $count 罐头，池已原子换入（正式池无 TTL；换入后修复异常仅记 warning，120 分钟窗口内可重试，超窗或超限重跑本命令）</info>");
                 }
             } catch (PoolSwapUncertainException $e) {
                 // 服务端未确认：严禁回报「旧池保留」

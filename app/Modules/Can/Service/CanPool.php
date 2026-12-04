@@ -13,7 +13,6 @@ use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use Carbon\CarbonImmutable;
 use Illuminate\Redis\Connections\PhpRedisConnection;
-use RedisException;
 use RuntimeException;
 use support\Log;
 use support\Redis;
@@ -360,16 +359,13 @@ LUA;
             $since = CarbonImmutable::now('UTC')->subMinutes($this->restoreWindowMinutes);
             $seaIds = Sea::query()->orderBy('id')->pluck('id')->all();
         } catch (Throwable $e) {
-            $failure = ['sea_id' => null, 'stage' => 'prepare', 'exception' => $e::class];
-            Log::warning('can pool sea maintenance failed', $failure);
-
             return [
                 'status' => 'failed',
                 'total_seas' => 0,
                 'succeeded' => 0,
                 'failed' => 1,
                 'restored' => 0,
-                'failures' => [$failure],
+                'failures' => [['sea_id' => null, 'stage' => 'prepare', 'exception' => $e::class]],
             ];
         }
 
@@ -379,19 +375,18 @@ LUA;
             try {
                 $restored += $this->resyncRecent($seaId, $since);
                 $stage = 'prune';
-                // 返回移除条数（0=无可修剪），false 是命令级错误：仅标记本海失败（下海继续、下周期自愈）
+                // 返回移除条数（0=无可修剪），false 是命令级错误：仅标记本海失败（下海继续；
+                // 120 分钟窗口内的近期变更可在下周期重试恢复，超窗需执行 can:rebuild-pool）
                 if ($redis->command('zRemRangeByRank', [self::poolKey($seaId), 0, -($this->keepTop + 1)]) === false) {
                     throw new RuntimeException('捞罐池修剪失败（Redis 命令错误）');
                 }
                 $succeeded++;
             } catch (Throwable $e) {
-                $failure = [
+                $failures[] = [
                     'sea_id' => $seaId,
                     'stage' => $stage,
                     'exception' => $e::class,
                 ];
-                $failures[] = $failure;
-                Log::warning('can pool sea maintenance failed', $failure);
             }
         }
 
@@ -420,19 +415,19 @@ LUA;
      * 换入后 resync 近期变更收敛并发写 → 收敛后再次修剪。
      *
      * 异常与告警语义（三类结果，代码 / CLI / 04-can 一致）：
-     * - **已知换入前失败**（扫描、临时键写入/修剪、换入脚本显式返回 'NOT_SWAPPED'、空海 DEL 或
-     *   EVAL 被服务端明确拒收 NOPERM / READONLY 等）：live 键未被触碰，旧池保留原样，抛 RuntimeException
-     *   （CLI 报「旧池保留，可重跑」）；临时键由 finally 清理 + 保留有限 TTL 双保险。
-     * - **换入结果未确认**（向 Redis 发出换入或空海 DEL 命令后未收到明确执行结果，如网络断开 /
-     *   读超时 / 无服务端前置拒收证据的 false 或非预期返回值）：抛 PoolSwapUncertainException（「换入结果未确认」，
+     * - **已知换入前失败**（扫描、临时键写入/修剪、换入脚本显式返回 'NOT_SWAPPED'）：
+     *   live 键未被触碰，旧池保留原样，抛 RuntimeException（CLI 报「旧池保留，可重跑」）；
+     *   临时键由 finally 清理 + 保留有限 TTL 双保险。
+     * - **换入结果未确认**（向 Redis 发出换入 EVAL 或空海 DEL 命令后抛出异常、返回 false
+     *   或非预期返回值，不做错误字符串/驱动猜测）：抛 PoolSwapUncertainException（「换入结果未确认」，
      *   CLI 同样报「换入结果未确认」，不保证旧池状态，可重跑）。
      * - **已换入后修复失败**（resync / 收敛后修剪含 zRemRangeByRank 返回 false）：池已切换为新池，
      *   异常只记 warning（不向上抛、不回报「旧池保留」，且不承诺池大小在容量上限内），
-     *   由每小时定时恢复（pruneAndRestore）收敛，且重建本身可重跑。
+     *   120 分钟窗口内可由定时维护重试，超限/超窗变更须重跑 can:rebuild-pool 收敛。
      *
      * @param int $chunk 每批罐头数（1~5000）
      *
-     * @return int 累积进临时键的公开罐头数（正常收敛受 keep_top 容量约束；换入后修剪失败时可能超限，待定时恢复收敛）
+     * @return int 累积进临时键的公开罐头数（正常收敛受 keep_top 容量约束；换入后修剪失败时可能超限，需重跑或在窗口内重试收敛）
      *
      * @throws PoolSwapUncertainException 服务端未确认换入结果（不保证旧池状态）
      * @throws Throwable 已确认换入前失败（旧池保留）；已换入后的修复失败只记 warning 不上抛
@@ -459,18 +454,16 @@ LUA;
                 });
 
             if ($count === 0) {
-                // 空海：清掉 live 不残留旧池（整数 0 或正整数均确认成功）；
-                // 仅在收到服务端明确前置拒收时确认「旧池保留」，未获确证的 false / 传输异常一律报结果未确认。
-                $preSwapMsg = '捞罐池重建空海清理失败（旧池保留，可重跑）';
+                // 空海：直接 DEL 并仅以非负整数回执（含 0）确认清理；
+                // 变更命令边界遇异常、false 或未知回执统一归为未确认（不校验驱动错误文本）。
                 $uncertainMsg = '捞罐池重建换入结果未确认（空海清理未收到服务端确认，不保证旧池状态，可重跑）';
-                $this->clearLastRedisError($redis);
                 try {
                     $deleted = $redis->command('del', [$live]);
                 } catch (Throwable $e) {
-                    $this->throwSwapFailure($redis, null, $e, $preSwapMsg, $uncertainMsg);
+                    throw new PoolSwapUncertainException($uncertainMsg, 0, $e);
                 }
                 if (!is_int($deleted) || $deleted < 0) {
-                    $this->throwSwapFailure($redis, $deleted, null, $preSwapMsg, $uncertainMsg);
+                    throw new PoolSwapUncertainException($uncertainMsg);
                 }
 
                 try {
@@ -486,12 +479,10 @@ LUA;
             if ($redis->command('zRemRangeByRank', [$temp, 0, -($this->keepTop + 1)]) === false) {
                 throw new RuntimeException('捞罐池重建收尾修剪失败（Redis 命令错误，旧池保留，可重跑）');
             }
-            // 原子换入：只有脚本显式返回 'SWAPPED' 才确认换入成功；
-            // 脚本返回 'NOT_SWAPPED' 或 EVAL 本身收到明确 Redis 前置拒收时确认「旧池保留」，
-            // 网络断开 / 超时 / 无服务端前置错误的 false 或异常一律按结果未确认处理。
+            // 原子换入：仅脚本显式返回 'SWAPPED' 确认成功、'NOT_SWAPPED' 确认前置拒绝保留旧池；
+            // 变更命令边界遇异常、false 或非预期返回值统一归为未确认（不校验错误消息前缀）。
             $swapPreSwapMsg = '捞罐池重建换入失败（旧池保留，可重跑）';
             $swapUncertainMsg = '捞罐池重建换入结果未确认（服务端未返回确认，不保证旧池状态，可重跑）';
-            $this->clearLastRedisError($redis);
             try {
                 $swapped = $redis->command('eval', [
                     self::SWAP_SCRIPT,
@@ -499,13 +490,13 @@ LUA;
                     2,
                 ]);
             } catch (Throwable $e) {
-                $this->throwSwapFailure($redis, null, $e, $swapPreSwapMsg, $swapUncertainMsg);
+                throw new PoolSwapUncertainException($swapUncertainMsg, 0, $e);
             }
             if ($swapped === 'NOT_SWAPPED') {
                 throw new RuntimeException($swapPreSwapMsg);
             }
             if ($swapped !== 'SWAPPED') {
-                $this->throwSwapFailure($redis, $swapped, null, $swapPreSwapMsg, $swapUncertainMsg);
+                throw new PoolSwapUncertainException($swapUncertainMsg);
             }
         } finally {
             // 换入前失败 / 中断路径清理临时键（成功时脚本内 DEL 已清理，这里兜底无害）
@@ -516,7 +507,7 @@ LUA;
             }
         }
 
-        // ---- 换入已完成：以下为「换入后修复段」，失败只记 warning（已切换，可重跑 / 定时恢复收敛） ----
+        // ---- 换入已完成：以下为「换入后修复段」，失败只记 warning（已切换；120 分钟窗口内可重试，超窗/超限重跑重建） ----
         try {
             $this->resyncRecent($seaId, $startedAt);
             // resync 可能再超 cap：收敛后再次修剪（与 pruneAndRestore 的「恢复后修剪」同序）
@@ -579,80 +570,6 @@ LUA;
             });
 
         return $restored;
-    }
-
-    /**
-     * 仅判定空海 DEL / Lua 换入失败时的服务端拒收证据：
-     * 只有捕获到明确 Redis 前置拒收异常或 lastError 命中拒收前缀时，方可确认「旧池保留」；
-     * 其余异常（如读超时/断连）或无服务端前置拒收证据的 false / 非预期返回值，一律抛 PoolSwapUncertainException。
-     */
-    private function throwSwapFailure(
-        object $redis,
-        mixed $result,
-        ?Throwable $error,
-        string $preSwapMessage,
-        string $uncertainMessage,
-    ): never {
-        if ($error !== null) {
-            if ($error instanceof RedisException && $this->isConfirmedPreSwapFailure($error->getMessage())) {
-                throw new RuntimeException($preSwapMessage, 0, $error);
-            }
-
-            throw new PoolSwapUncertainException($uncertainMessage, 0, $error);
-        }
-
-        $lastError = $this->lastRedisError($redis);
-        if ($result === false && $lastError !== null && $this->isConfirmedPreSwapFailure($lastError)) {
-            throw new RuntimeException($preSwapMessage);
-        }
-
-        throw new PoolSwapUncertainException($uncertainMessage);
-    }
-
-    private function isConfirmedPreSwapFailure(string $message): bool
-    {
-        foreach ([
-            'NOPERM ',
-            'READONLY ',
-            'LOADING ',
-            'MISCONF ',
-            'BUSY ',
-            'OOM ',
-            'NOSCRIPT ',
-            'CROSSSLOT ',
-            'WRONGTYPE ',
-            'ERR ACL failure',
-        ] as $prefix) {
-            if (str_starts_with($message, $prefix)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private function clearLastRedisError(object $redis): void
-    {
-        if ($redis instanceof PhpRedisConnection) {
-            $client = $redis->client();
-            if (is_object($client) && method_exists($client, 'clearLastError')) {
-                $client->clearLastError();
-            }
-        }
-    }
-
-    private function lastRedisError(object $redis): ?string
-    {
-        if ($redis instanceof PhpRedisConnection) {
-            $client = $redis->client();
-            if (is_object($client) && method_exists($client, 'getLastError')) {
-                $error = $client->getLastError();
-
-                return is_string($error) && $error !== '' ? $error : null;
-            }
-        }
-
-        return null;
     }
 
     private function logProjectionFailure(string $canId, Throwable $e): void
