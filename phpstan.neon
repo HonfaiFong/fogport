@@ -1,0 +1,16 @@
+parameters:
+    level: 1
+    paths:
+        - app/bootstrap
+        - app/command
+        - app/process
+        - app/support
+        - app/exception
+        - app/middleware
+        - app/model
+        - app/Modules/Identity/Service
+        - app/Modules/Safety/Service
+        - app/Modules/Can/Service
+        - app/Modules/Chat/Service
+    bootstrapFiles:
+        - support/Request.php

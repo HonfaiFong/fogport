@@ -44,7 +44,7 @@ jobs:
         with:
           php-version: '8.3'
           extensions: pdo_pgsql, pgsql, redis, event, pcntl, sockets, bcmath
-          tools: composer:v2
+          tools: composer:v2, phpstan:2.1.17
           coverage: none
         env:
           fail-fast: 'true'
@@ -74,6 +74,9 @@ jobs:
           git restore --worktree -- start.php windows.php webman
           git ls-files -z -- '*.php' | xargs -0 -n 1 php -l
           php -l webman
+
+      - name: Run PHPStan
+        run: phpstan analyse --no-progress
 
       - name: Run unit tests
         run: vendor/bin/phpunit --testsuite Unit
