@@ -333,15 +333,15 @@ LUA;
      * 收敛并发写 → 收敛后再次修剪。
      *
      * 异常与告警语义（三类结果，代码 / CLI / 04-can 一致）：
-     * - **已知换入前失败**（扫描、临时键写入/修剪、空海 DEL 返回 false 或确认前置拒收、换入前被服务端
+     * - **已知换入前失败**（扫描、临时键写入/修剪、空海 DEL 被服务端明确拒收、换入前被服务端
      *   明确拒绝 NOT_SWAPPED / NOPERM 等）：live 键未被触碰，旧池保留原样，抛 RuntimeException
      *   （CLI 报「旧池保留，可重跑」）；临时键由 finally 清理 + 保留 TTL 双保险。
      * - **换入结果未确认**（向 Redis 发出换入或空海 DEL 命令后未收到明确执行结果，如网络断开 /
-     *   读超时 / 非 1 且无服务端前置拒收证据）：抛 PoolSwapUncertainException（「换入结果未确认」，
+     *   读超时 / 无服务端前置拒收证据的 false 或异常）：抛 PoolSwapUncertainException（「换入结果未确认」，
      *   CLI 同样报「换入结果未确认」，不保证旧池状态，可重跑）。
      * - **已换入后修复失败**（resync / 收敛后修剪含 zRemRangeByRank 返回 false）：池已切换为新池，
-     *   异常只记 warning（不向上抛、不回报「旧池保留」），由每小时定时恢复（pruneAndRestore）收敛，
-     *   且重建本身可重跑。
+     *   异常只记 warning（不向上抛、不回报「旧池保留」，且不承诺池大小在容量上限内），
+     *   由每小时定时恢复（pruneAndRestore）收敛，且重建本身可重跑。
      *
      * TTL 语义：Redis RENAME 会把临时键的 1 小时 TTL 带到 live 键——换入必须与 PERSIST 同一 Lua
      * 原子完成，否则整池一小时后无故丢失；RENAME 被拒或失败时，提前校验 + 脚本内恢复保证临时键
@@ -351,7 +351,7 @@ LUA;
      *
      * @param int $chunk 每批罐头数（1~5000）
      *
-     * @return int 累积进临时键的公开罐头数（换入后受 keep_top 容量约束，池内可能更少）
+     * @return int 累积进临时键的公开罐头数（正常收敛受 keep_top 容量约束；换入后修剪失败时可能超限，待定时恢复收敛）
      *
      * @throws PoolSwapUncertainException 服务端未确认换入结果（不保证旧池状态）
      * @throws Throwable 已确认换入前失败（旧池保留）；已换入后的修复失败只记 warning 不上抛
@@ -379,22 +379,18 @@ LUA;
                 });
 
             if ($count === 0) {
-                // 空海：清掉 live 不残留旧池（0 也是成功；仅命令级 false 或异常按失败/结果未确认处理）；
-                // 重建期间的并发发布同样按窗口 resync 补回。
+                // 空海：清掉 live 不残留旧池（整数 0 与正整数均确认成功）；
+                // 仅在收到服务端明确前置拒收时确认「旧池保留」，未获确证的 false / 传输异常一律报结果未确认。
+                $preSwapMsg = '捞罐池重建空海清理失败（旧池保留，可重跑）';
+                $uncertainMsg = '捞罐池重建换入结果未确认（空海清理未收到服务端确认，不保证旧池状态，可重跑）';
                 $this->clearLastRedisError($redis);
                 try {
                     $deleted = $redis->command('del', [$live]);
                 } catch (Throwable $e) {
-                    if ($e instanceof RedisException && $this->isConfirmedPreSwapFailure($e->getMessage())) {
-                        throw new RuntimeException('捞罐池重建空海清理失败（旧池保留，可重跑）', 0, $e);
-                    }
-                    throw new PoolSwapUncertainException('捞罐池重建换入结果未确认（空海清理未收到服务端确认，不保证旧池状态，可重跑）', 0, $e);
-                }
-                if ($deleted === false) {
-                    throw new RuntimeException('捞罐池重建空海清理失败（Redis 命令错误，旧池保留，可重跑）');
+                    $this->throwSwapFailure($redis, null, $e, $preSwapMsg, $uncertainMsg);
                 }
                 if (!is_int($deleted)) {
-                    throw new PoolSwapUncertainException('捞罐池重建换入结果未确认（空海清理未收到整数确认，不保证旧池状态，可重跑）');
+                    $this->throwSwapFailure($redis, $deleted, null, $preSwapMsg, $uncertainMsg);
                 }
 
                 try {
@@ -413,6 +409,8 @@ LUA;
             // 原子换入：只有脚本显式返回 1 才确认换入成功；
             // 仅当收到 Redis 服务端明确的换入前拒收（NOT_SWAPPED: / NOPERM / READONLY 等）时
             // 才可确认「旧池保留」，网络断开 / 超时 / 无服务端前置错误的 false 一律按结果未确认处理。
+            $swapPreSwapMsg = '捞罐池重建换入失败（旧池保留，可重跑）';
+            $swapUncertainMsg = '捞罐池重建换入结果未确认（服务端未返回确认，不保证旧池状态，可重跑）';
             $this->clearLastRedisError($redis);
             try {
                 $swapped = $redis->command('eval', [
@@ -421,17 +419,10 @@ LUA;
                     2,
                 ]);
             } catch (Throwable $e) {
-                if ($e instanceof RedisException && $this->isConfirmedPreSwapFailure($e->getMessage())) {
-                    throw new RuntimeException('捞罐池重建换入失败（旧池保留，可重跑）', 0, $e);
-                }
-                throw new PoolSwapUncertainException('捞罐池重建换入结果未确认（服务端未返回确认，不保证旧池状态，可重跑）', 0, $e);
+                $this->throwSwapFailure($redis, null, $e, $swapPreSwapMsg, $swapUncertainMsg);
             }
             if ($swapped !== 1) {
-                $lastError = $this->lastRedisError($redis);
-                if ($swapped === false && $lastError !== null && $this->isConfirmedPreSwapFailure($lastError)) {
-                    throw new RuntimeException('捞罐池重建换入失败（旧池保留，可重跑）');
-                }
-                throw new PoolSwapUncertainException('捞罐池重建换入结果未确认（服务端未返回确认，不保证旧池状态，可重跑）');
+                $this->throwSwapFailure($redis, $swapped, null, $swapPreSwapMsg, $swapUncertainMsg);
             }
         } finally {
             // 换入前失败 / 中断路径清理临时键（成功时 rename 已移走临时键，del 为无害空操作）
@@ -486,6 +477,34 @@ LUA;
             });
 
         return $restored;
+    }
+
+    /**
+     * 仅判定空海 DEL / Lua 换入失败时的服务端拒收证据：
+     * 只有捕获到明确 Redis 前置拒收异常或 lastError 命中拒收前缀时，方可确认「旧池保留」；
+     * 其余异常（如读超时/断连）或无服务端前置拒收证据的 false / 非预期返回值，一律抛 PoolSwapUncertainException。
+     */
+    private function throwSwapFailure(
+        object $redis,
+        mixed $result,
+        ?Throwable $error,
+        string $preSwapMessage,
+        string $uncertainMessage,
+    ): never {
+        if ($error !== null) {
+            if ($error instanceof RedisException && $this->isConfirmedPreSwapFailure($error->getMessage())) {
+                throw new RuntimeException($preSwapMessage, 0, $error);
+            }
+
+            throw new PoolSwapUncertainException($uncertainMessage, 0, $error);
+        }
+
+        $lastError = $this->lastRedisError($redis);
+        if ($result === false && $lastError !== null && $this->isConfirmedPreSwapFailure($lastError)) {
+            throw new RuntimeException($preSwapMessage);
+        }
+
+        throw new PoolSwapUncertainException($uncertainMessage);
     }
 
     private function isConfirmedPreSwapFailure(string $message): bool

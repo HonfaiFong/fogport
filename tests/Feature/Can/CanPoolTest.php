@@ -883,7 +883,14 @@ final class CanPoolTest extends CanTestCase
         }
     }
 
-    /** 空海 DEL=0 正常成功；DEL=false 中止并报失败、旧池残留保留、CLI 非零退出 */
+    /**
+     * 空海 DEL 判定矩阵：
+     * 1) live 键不存在返回 0：服务与 CLI 均成功（文案写「已清理空海旧池」，不误报 PERSIST / 容量上限）；
+     * 2) 真实 Redis 先执行 DEL（live 键已被删除）随后客户端丢失回复收到 false 或读异常：
+     *    必须报「换入结果未确认」，绝不声称「旧池保留」；
+     * 3) 真实 Redis ACL 明确拒绝 DEL（NOPERM，含 RedisException 与 false+lastError 两条路径）：
+     *    live 键仍保留，服务与 CLI 报「旧池保留」。
+     */
     public function testRebuildEmptySeaDistinguishesZeroFromFalseDel(): void
     {
         $this->makeSea(3);
@@ -893,51 +900,119 @@ final class CanPoolTest extends CanTestCase
         // 1) live 键本不存在时 DEL 返回 0：空海重建正常成功
         $redis->command('del', ['sea:pool:3']);
         $this->assertSame(0, $this->pool->rebuildSea(3));
+        $tester = new CommandTester(new CanRebuildPoolCommand());
+        $this->assertSame(Command::SUCCESS, $tester->execute(['--sea' => '3']));
+        $emptyDisplay = $tester->getDisplay();
+        $this->assertStringContainsString('已清理空海旧池', $emptyDisplay);
+        $this->assertStringNotContainsString('PERSIST', $emptyDisplay);
+        $this->assertStringNotContainsString('容量上限内', $emptyDisplay);
 
-        // 2) DEL 返回 false：中止并报失败，旧池残留保留，CLI 报失败
-        $stale = UuidV7::generate();
-        $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
+        // 2) 真实执行 DEL 后客户端丢失回复（false 与 read error）：live 已消失，必须报结果未确认
         $real = \support\Redis::instance()->connection('default');
-        $decorated = new class($real) extends PhpRedisConnection {
-            public function __construct($real)
-            {
-                parent::__construct($real->client());
-            }
+        foreach (['return_false', 'throw_read_error'] as $mode) {
+            $stale = UuidV7::generate();
+            $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
 
-            public function command($method, array $parameters = [])
-            {
-                if (strtolower($method) === 'del' && ($parameters[0] ?? null) === 'sea:pool:3') {
-                    return false;
+            $decorated = new class($real, $mode) extends PhpRedisConnection {
+                public function __construct($real, private readonly string $mode)
+                {
+                    parent::__construct($real->client());
                 }
 
-                return parent::command($method, $parameters);
-            }
-        };
+                public function command($method, array $parameters = [])
+                {
+                    $result = parent::command($method, $parameters);
+                    if (strtolower($method) === 'del' && ($parameters[0] ?? null) === 'sea:pool:3') {
+                        // 真实 Redis 已删除 live 键；模拟客户端随后未收到回复
+                        if ($this->mode === 'throw_read_error') {
+                            throw new RedisException('read error on connection');
+                        }
 
-        Context::set('redis.connections.default', $decorated);
-        try {
+                        return false;
+                    }
+
+                    return $result;
+                }
+            };
+
+            Context::set('redis.connections.default', $decorated);
             try {
-                $this->pool->rebuildSea(3);
-                $this->fail('空海 DEL=false 必须中止并抛出失败');
-            } catch (RuntimeException $e) {
-                $this->assertNotInstanceOf(PoolSwapUncertainException::class, $e);
-                $this->assertStringContainsString('旧池保留', $e->getMessage());
-            }
-            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:3', $stale]), 'DEL=false 时旧成员仍在');
+                try {
+                    $this->pool->rebuildSea(3);
+                    $this->fail("模式 {$mode} 下空海 DEL 丢确认必须抛出换入结果未确认");
+                } catch (PoolSwapUncertainException $e) {
+                    $this->assertStringContainsString('换入结果未确认', $e->getMessage());
+                    $this->assertStringNotContainsString('旧池保留', $e->getMessage());
+                }
+                $this->assertSame(0, (int) $redis->command('exists', ['sea:pool:3']), 'live 键已在真实 Redis 被删除');
 
-            $tester = new CommandTester(new CanRebuildPoolCommand());
-            $this->assertSame(Command::FAILURE, $tester->execute(['--sea' => '3']));
-            $this->assertStringContainsString('旧池保留', $tester->getDisplay());
+                // 重建旧键并用 CLI 验收退出状态、输出与实际状态
+                $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
+                $tester = new CommandTester(new CanRebuildPoolCommand());
+                $this->assertSame(Command::FAILURE, $tester->execute(['--sea' => '3']));
+                $display = $tester->getDisplay();
+                $this->assertStringContainsString('换入结果未确认', $display);
+                $this->assertStringNotContainsString('旧池保留', $display);
+                $this->assertSame(0, (int) $redis->command('exists', ['sea:pool:3']));
+            } finally {
+                Context::set('redis.connections.default', null);
+            }
+        }
+
+        // 3) 真实 Redis 7 ACL 明确拒绝 DEL（NOPERM，-del 但保留 +select）：live 原样保留，服务与 CLI 均报「旧池保留」
+        $stale = UuidV7::generate();
+        $redis->command('zAdd', ['sea:pool:3', 88888, $stale]);
+        $admin = $redis->client();
+        $config = IdentityTestApp::redisConfig();
+        $noDelClient = null;
+        try {
+            $admin->rawCommand('ACL', 'SETUSER', 'fogport_empty_del_deny', 'on', '>del-deny-pwd', '~fogport:*', '+ping', '+select');
+            $noDelClient = new \Redis();
+            $noDelClient->connect((string) $config['host'], (int) ($config['port'] ?? 6379));
+            $noDelClient->rawCommand('AUTH', 'fogport_empty_del_deny', 'del-deny-pwd');
+            $noDelClient->setOption(\Redis::OPT_PREFIX, 'fogport:');
+            $noDelConn = new PhpRedisConnection($noDelClient);
+
+            Context::set('redis.connections.default', $noDelConn);
+            try {
+                try {
+                    $this->pool->rebuildSea(3);
+                    $this->fail('ACL 拒绝 DEL 必须报旧池保留失败');
+                } catch (RuntimeException $e) {
+                    $this->assertNotInstanceOf(PoolSwapUncertainException::class, $e);
+                    $this->assertStringContainsString('旧池保留', $e->getMessage());
+                }
+                $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:3', $stale]), 'ACL 拒绝时 live 原样保留');
+
+                $tester = new CommandTester(new CanRebuildPoolCommand());
+                $this->assertSame(Command::FAILURE, $tester->execute(['--sea' => '3']));
+                $this->assertStringContainsString('旧池保留', $tester->getDisplay());
+                $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:3', $stale]));
+            } finally {
+                Context::set('redis.connections.default', null);
+            }
         } finally {
-            Context::set('redis.connections.default', null);
+            try {
+                $admin->rawCommand('ACL', 'DELUSER', 'fogport_empty_del_deny');
+            } catch (Throwable) {
+            }
+            $noDelClient?->close();
         }
     }
 
-    /** 换入后修剪 zRemRangeByRank 返回 false：保留已换入状态、走 warning 日志路径、CLI 成功 */
+    /**
+     * 换入后修剪 zRemRangeByRank 返回 false（真实超限 keep_top=5 却有 6 条近期数据）：
+     * 使用标准 CanPool（keep_top=5）与时钟控制使 6 条罐头均满足 resyncRecent 窗口，
+     * 仅拦截 live 键的 zRemRangeByRank 返回 false（临时池两次修剪照常执行）；
+     * 验证 CLI 退出 0、输出确认换入且不作「容量上限内」承诺、live zCard=6、TTL=-1、warning 存在。
+     */
     public function testRebuildPostSwapPruneFalseLogsWarningAndKeepsSwappedPool(): void
     {
         $author = $this->makeCanUser();
-        $fresh = $this->cans->createCan($author['id'], 1, '换入新罐', 'REAL', null)['id'];
+        $ids = [];
+        for ($i = 0; $i < 6; $i++) {
+            $ids[] = $this->cans->createCan($author['id'], 1, "超限近期罐 $i", 'REAL', null)['id'];
+        }
         $redis = IdentityTestApp::redis();
         $drift = UuidV7::generate();
         $redis->command('del', ['sea:pool:1']);
@@ -963,24 +1038,46 @@ final class CanPoolTest extends CanTestCase
             }
         };
 
+        $container = Container::instance();
+        $originalPool = $container->make(CanPool::class);
+        // 绑定 keep_top=5 的标准 CanPool（无子类覆写），并用测试时钟使 6 条近期罐全部进入 resyncRecent
+        $container->instance(CanPool::class, $this->pool);
         Context::set('redis.connections.default', $decorated);
+        CarbonImmutable::setTestNow(CarbonImmutable::now('UTC')->subMinutes(1));
         try {
-            $count = $this->pool->rebuildSea(1);
-            $this->assertSame(1, $count);
-            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $fresh]), '新池已换入');
-            $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $drift]), '旧漂移成员已被换掉');
-            $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']));
-            $this->assertTrue($logs->hasWarningThatContains('can pool rebuild resync failed'), '换入后修剪 false 必须记 warning');
-
-            $logs->reset();
-            $redis->command('del', ['sea:pool:1']);
-            $redis->command('zAdd', ['sea:pool:1', 88888, $drift]);
             $tester = new CommandTester(new CanRebuildPoolCommand());
             $this->assertSame(Command::SUCCESS, $tester->execute(['--sea' => '1']));
-            $this->assertStringContainsString('池已原子换入', $tester->getDisplay());
+            $display = $tester->getDisplay();
+            $this->assertStringContainsString('累积 6 罐头，池已原子换入', $display);
+            $this->assertStringNotContainsString('容量上限内', $display, '修剪失败时不作容量上限承诺');
+
+            $this->assertTrue($logs->hasWarningThatContains('can pool rebuild resync failed'), '换入后修剪 false 必须记 warning');
+            $this->assertSame(6, (int) $redis->command('zCard', ['sea:pool:1']), 'keep_top=5 但修剪失败后实际池大小为 6');
+            $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $drift]), '旧漂移成员已被换掉');
+            foreach ($ids as $id) {
+                $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $id]), '6 条近期成员全部已在池中');
+            }
+            $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']));
+
+            // 服务层同场景断言：同样保留已换入池并记 warning，不抛异常
+            $logs->reset();
+            $this->assertSame(6, $this->pool->rebuildSea(1));
+            $this->assertSame(6, (int) $redis->command('zCard', ['sea:pool:1']));
             $this->assertTrue($logs->hasWarningThatContains('can pool rebuild resync failed'));
         } finally {
+            CarbonImmutable::setTestNow();
             Context::set('redis.connections.default', null);
+            $container->instance(CanPool::class, $originalPool);
+        }
+
+        // 恢复正常修剪后重跑 CLI：最终修剪成功时收敛到 keep_top=5
+        $container->instance(CanPool::class, $this->pool);
+        try {
+            $tester = new CommandTester(new CanRebuildPoolCommand());
+            $this->assertSame(Command::SUCCESS, $tester->execute(['--sea' => '1']));
+            $this->assertSame(5, (int) $redis->command('zCard', ['sea:pool:1']));
+        } finally {
+            $container->instance(CanPool::class, $originalPool);
         }
     }
 
