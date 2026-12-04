@@ -4,6 +4,7 @@ namespace app\Modules\Identity\Service;
 
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
+use Closure;
 use Illuminate\Redis\Connections\Connection;
 use JsonException;
 
@@ -52,7 +53,8 @@ final class TicketStore
         return raw
         LUA;
 
-    public function __construct(private readonly Connection $redis, private readonly int $ttl)
+    /** @param Closure(): Connection $redisProvider 延迟获取当前可用的 Redis 连接（仅在实际读写时调用） */
+    public function __construct(private readonly Closure $redisProvider, private readonly int $ttl)
     {
     }
 
@@ -66,7 +68,7 @@ final class TicketStore
     public function issue(string $kind, array $payload): string
     {
         $nonce = self::randomNonce();
-        $this->redis->command('setex', [$this->key($kind, $nonce), $this->ttl, json_encode($payload, JSON_THROW_ON_ERROR)]);
+        $this->connection()->command('setex', [$this->key($kind, $nonce), $this->ttl, json_encode($payload, JSON_THROW_ON_ERROR)]);
 
         return $nonce;
     }
@@ -114,12 +116,17 @@ final class TicketStore
         }
 
         /** @noinspection PhpPossiblePolymorphicInvocationInspection Webman 配置使用 PhpRedis，连接支持 eval。 */
-        $raw = $this->redis->eval(self::CONSUME_LUA, 1, ...$arguments);
+        $raw = $this->connection()->eval(self::CONSUME_LUA, 1, ...$arguments);
         if (!is_string($raw)) {
             throw self::invalid($kind);
         }
 
         return json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    private function connection(): Connection
+    {
+        return ($this->redisProvider)();
     }
 
     private static function invalid(string $kind): BusinessException

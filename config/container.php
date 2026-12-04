@@ -5,8 +5,8 @@
  *
  * 装配铁律（PROJECT_SPEC.md 3.3「常驻内存容器」）：
  * - singleton：仅限无状态、只依赖 config 的服务，进程生命周期内复用一次；
- * - bind：请求级绑定，每次解析都构建新实例——凡持有连接（TicketStore 的 Redis 连接按请求从池中取）
- *   或请求态的服务必须走 bind，严禁常驻内存缓存连接与用户态。
+ * - bind：请求级绑定，每次解析都构建新实例——凡涉及按请求获取连接（TicketStore 延迟到
+ *   issue/consume 现场取 Redis 连接）或请求态的服务必须走 bind，严禁常驻内存缓存连接与用户态。
  * 控制器在 app.controller_reuse=false 下每请求经 make() 重建，构造函数依赖由本容器自动装配。
  *
  * 装配分工：构造函数全类依赖的服务直接 `singleton(类名)` 交给自动装配；
@@ -52,6 +52,7 @@ use app\Modules\Safety\Service\SensitiveWordFilter;
 use app\Modules\Safety\Service\TargetRegistry;
 use app\support\Realtime\RealtimePusher;
 use Illuminate\Container\Container;
+use Illuminate\Redis\Connections\Connection;
 use support\Redis;
 
 $container = Container::getInstance();
@@ -148,8 +149,11 @@ $container->singleton(MessageService::class);
 $container->singleton(ChatRealtimeService::class);
 
 // ---- 请求级绑定：每次解析现取现用，不跨请求持有连接 ----
-// Redis::connection() 每次解析时从连接池获取当前请求可用的连接，严禁在单例里缓存返回值。
-$container->bind(TicketStore::class, static fn (): TicketStore => new TicketStore(Redis::connection(), (int) config('identity.ticket_ttl')));
+// 向 TicketStore 传入延迟 provider：只在 issue()/consume() 时从池取当前可用连接，不在构造期或实例上缓存连接。
+$container->bind(
+    TicketStore::class,
+    static fn (): TicketStore => new TicketStore(static fn (): Connection => Redis::connection(), (int) config('identity.ticket_ttl')),
+);
 $container->bind(AuthService::class, static function (Container $container): AuthService {
     return new AuthService(
         config('identity'),

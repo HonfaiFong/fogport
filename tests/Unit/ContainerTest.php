@@ -61,11 +61,11 @@ use Webman\Config;
  * 组合根装配契约（PROJECT_SPEC.md 3.3「常驻内存容器」铁律）。
  *
  * - 无状态服务 singleton：进程内 get() 复用同一实例；
- * - 请求级服务 bind：isShared=false，每次解析构建新实例（TicketStore 按请求取 Redis 连接）；
+ * - 请求级服务 bind：isShared=false，每次解析构建新实例（TicketStore 只在实际读写时取 Redis 连接）；
  * - 控制器在 controller_reuse=false 下每请求经 make() 重建，构造函数依赖由容器自动装配。
  *
- * 不触碰真实 Redis / PostgreSQL：涉及 Redis 连接的解析（TicketStore）用反射构造的
- * 无状态实例替换，涉及 Identity 契约的 UserBlockCheckerInterface 用恒 false 桩替换；
+ * 不触碰真实 Redis / PostgreSQL：TicketStore 通过延迟 Closure 在构造期不触发 Redis 连接，
+ * 涉及 Identity 契约的 UserBlockCheckerInterface 用恒 false 桩替换；
  * tearDown 恢复 config/container.php 的原始绑定，不影响同进程内的其他测试。
  */
 final class ContainerTest extends TestCase
@@ -178,15 +178,12 @@ final class ContainerTest extends TestCase
 
     public function testRequestScopedBindingsBuildFreshInstancesPerResolution(): void
     {
-        // TicketStore 构造需要 Redis 连接；单测环境用反射构造的占位实例验证装配路径
-        $stubStore = (new ReflectionClass(TicketStore::class))->newInstanceWithoutConstructor();
-        $this->container->bind(TicketStore::class, static fn (): TicketStore => $stubStore);
-
         $first = $this->container->get(AuthService::class);
         $second = $this->container->get(AuthService::class);
         self::assertNotSame($first, $second, 'AuthService 每次解析必须是新实例');
-        self::assertSame($stubStore, self::property($first, 'tickets'));
-        self::assertSame($stubStore, self::property($second, 'tickets'));
+        self::assertInstanceOf(TicketStore::class, self::property($first, 'tickets'));
+        self::assertInstanceOf(TicketStore::class, self::property($second, 'tickets'));
+        self::assertNotSame(self::property($first, 'tickets'), self::property($second, 'tickets'), 'TicketStore 必须每请求重建');
 
         $accountFirst = $this->container->get(AccountService::class);
         $accountSecond = $this->container->get(AccountService::class);
@@ -237,8 +234,6 @@ final class ContainerTest extends TestCase
 
     public function testControllersGetConstructorDependenciesInjectedAndAreRebuiltPerRequest(): void
     {
-        $stubStore = (new ReflectionClass(TicketStore::class))->newInstanceWithoutConstructor();
-        $this->container->bind(TicketStore::class, static fn (): TicketStore => $stubStore);
         $this->container->bind(UserBlockCheckerInterface::class, static fn (): StubBlockChecker => new StubBlockChecker());
 
         foreach ([AuthController::class, MeController::class, PersonaController::class, DeviceController::class, PushAuthController::class, UserController::class, BlockController::class, ReportController::class, SeaController::class, CanController::class, CommentController::class, LikeController::class] as $controller) {

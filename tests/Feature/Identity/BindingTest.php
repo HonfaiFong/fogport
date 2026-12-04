@@ -84,7 +84,7 @@ final class BindingTest extends IdentityTestCase
                 $this->assertSame('setex', $method);
                 return $redis->command($method, $arguments);
             });
-        $tickets = new TicketStore($observed, $config['ticket_ttl']);
+        $tickets = new TicketStore(static fn () => $observed, $config['ticket_ttl']);
         $auth = new AuthService($config, $this->tokens, $tickets, $this->verifier, $this->bannedIdentities);
         $result = $auth->reauth('qq', $challenge, 'alice-qq', $userId, $sid, TicketStore::ACTION_DELETE);
 

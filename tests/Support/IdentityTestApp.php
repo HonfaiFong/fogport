@@ -135,7 +135,7 @@ final class IdentityTestApp
     {
         $config = self::config();
         $tokens = TokenService::fromConfig($config['jwt']);
-        $tickets = new TicketStore(self::redis(), $config['ticket_ttl']);
+        $tickets = new TicketStore(static fn (): Connection => self::redis(), $config['ticket_ttl']);
         $providers = [
             UserSocialIdentity::PROVIDER_WECHAT => new StubSocialProvider(UserSocialIdentity::PROVIDER_WECHAT),
             UserSocialIdentity::PROVIDER_QQ => new StubSocialProvider(UserSocialIdentity::PROVIDER_QQ),
