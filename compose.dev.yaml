@@ -1,8 +1,14 @@
-# 本地开发叠加（显式 -f 合并：docker compose -f compose.yaml -f compose.dev.yaml）。
+name: fogport-dev
+
+# 本地开发叠加（默认隔离项目 fogport-dev；显式 -f 合并：docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml）。
 #
+# - 使用独立开发镜像标签 fogport-php:8.3-dev（BUILD_ENV=dev，含 phpunit 等 dev 依赖）与独立项目名，
+#   不覆盖生产镜像 fogport-php:8.3，也不与生产项目 fogport 共用数据卷或网络；
 # - 应用目录 bind mount 支持热改代码；宿主 vendor 被 named volume vendor:/app/vendor 遮蔽，
-#   首次 up 时由镜像内的 vendor 拷贝填充——全新 checkout 无需宿主 composer install 即可启动。
-#   依赖变更后在容器内执行 composer install，或 docker compose down -v 后重建该卷；
+#   首次 up 时由 dev 镜像内的 vendor 拷贝填充——全新 checkout 无需宿主 composer install 即可启动。
+#   依赖变更后在开发容器内执行：
+#   docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app composer install --no-scripts
+#   勿用常规 down -v（-v 会连带删除 postgres-data / redis-data）；
 # - HTTP / WS / PG / Redis 调试端口全部绑定 127.0.0.1，只暴露给本机；
 # - 容器内 /app/.env 被占位空文件替换（docker/php/env.empty）：bind mount 仓库会带入宿主
 #   .env，而 Worker 的 Dotenv（Mutable）会让文件覆盖进程环境——那会与 postgres / redis
@@ -10,6 +16,12 @@
 #   全部使用同一组插值来源，合成冲突场景下实际目标一致（见 README 开发说明）。
 services:
   app:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      args:
+        BUILD_ENV: dev
+    image: fogport-php:8.3-dev
     volumes:
       - ./:/app
       - ./docker/php/env.empty:/app/.env:ro

@@ -24,17 +24,17 @@
 ## 运行环境
 
 ```bash
-# 开发（显式 -f，compose 不会自动加载这些文件；compose.override.yaml 才会被隐式合并，勿建该文件）
+# 开发（默认隔离项目 fogport-dev；显式 -f，compose 不会自动加载这些文件；compose.override.yaml 才会被隐式合并，勿建该文件）
 cp .env.example .env
-docker compose -f compose.yaml -f compose.dev.yaml up -d --build
-docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml up -d --build
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app php webman migrate
 
-# 生产（部署目录放生产 .env；PG/Redis 不发宿主端口；HTTP/WS 只绑 127.0.0.1 供反代）
-docker compose -f compose.yaml -f compose.prod.yaml up -d --build   # migrate 一次性服务先行完成迁移
+# 生产（保持默认项目 fogport 与原卷绑定；部署目录放生产 .env；PG/Redis 不发宿主端口；HTTP/WS 只绑 127.0.0.1 供反代）
+docker compose -f compose.yaml -f compose.prod.yaml up -d --build   # migrate 一次性服务先行完成迁移，失败阻止 app
 ```
 
-- 开发挂载了 named volume `vendor:/app/vendor`：全新 checkout 直接 up 可启动（vendor 从镜像拷入）；改依赖后进容器跑 `composer install` 或 `docker compose -f compose.yaml -f compose.dev.yaml down -v` 重建卷。
-- 生产：`APP_ENV=production` 触发启动守卫（拒绝空/占位密钥、APP_DEBUG、并关闭 Monitor）；进程数 `HTTP_WORKER_COUNT`（默认 4）、`QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）。
+- 开发使用独立 dev 镜像标签 `fogport-php:8.3-dev`（`BUILD_ENV=dev`，含 phpunit 等 dev 依赖）与 named volume `vendor:/app/vendor`：全新 checkout 直接 up 可启动（vendor 从 dev 镜像拷入）；改依赖后在开发容器内执行 `docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app composer install --no-scripts`（禁止常规执行 `down -v`，避免误删 DB/Redis 数据卷）。
+- 生产：`app` 与 `migrate` 共用 `fogport-php:8.3`（`BUILD_ENV=prod`、`--no-dev`），PG 与 Redis 为 `restart: unless-stopped`；`APP_ENV=production` 触发启动守卫（拒绝空/占位密钥、APP_DEBUG、WS/三方登录无效凭据，并关闭 Monitor）；进程数 `HTTP_WORKER_COUNT`（默认 4）、`QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）。
 - 验收/测试一律用隔离的 Compose 项目与测试卷（`-p <隔离名>`），禁止触碰现有容器、卷与共享库。
 
 ## 测试

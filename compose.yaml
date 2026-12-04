@@ -62,6 +62,8 @@ services:
     build:
       context: .
       dockerfile: docker/php/Dockerfile
+      args:
+        BUILD_ENV: prod
     image: fogport-php:8.3
     working_dir: /app
     environment: *app-env

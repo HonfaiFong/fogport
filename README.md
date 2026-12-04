@@ -10,19 +10,19 @@ cp .env.example .env      # 按需修改
 # 启动前在 .env 设置至少 32 字节的随机 JWT_ACCESS_SECRET，可用 openssl rand -hex 32 生成。
 # 启用 WebSocket 时设置独立随机的 PUSH_APP_KEY 与 PUSH_APP_SECRET。
 
-# 2. 启动（首次会构建 PHP 镜像并编译扩展；显式 -f，compose 不会自动加载 dev 叠加）
-docker compose -f compose.yaml -f compose.dev.yaml up -d --build
+# 2. 启动（首次会构建开发镜像 fogport-php:8.3-dev 并编译扩展；dev 叠加默认项目为 fogport-dev，显式 -f）
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml up -d --build
 
 # 3. 初始化板块（开发样例海，幂等）并执行迁移
-docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate
-docker compose -f compose.yaml -f compose.dev.yaml exec app php webman seas:seed
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app php webman migrate
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app php webman seas:seed
 ```
 
 访问 <http://127.0.0.1:8787/> 应返回 `404`（业务路由都在 `/v1` 下，根路径无内容，属正常）。
 
 已实现的接口见 `docs/specs/01-identity.md`（第三方登录 / 注册 / 刷新 / 退出 / `/me` / 绑定 / 注销）。第三方平台默认关闭（`IDENTITY_WECHAT_ENABLED` / `IDENTITY_QQ_ENABLED`），未开启时对应入口返回 `404`。
 
-**开发挂载说明**：dev 叠加把仓库 bind mount 到 `/app`，并用 named volume `vendor:/app/vendor` 遮蔽宿主 vendor——全新 checkout 直接 up 即可启动（vendor 首次由镜像拷入）。改动 `composer.json` 后在容器内执行 `composer install`，或 `docker compose -f compose.yaml -f compose.dev.yaml down -v` 重建卷。**Composer 安装钩子会覆盖入口文件**（webman-framework/console 的 Install 钩子会把上游骨架写回 `start.php`/`windows.php`/`webman`），本地重装依赖后执行 `git restore --worktree -- start.php webman windows.php`。容器内 `/app/.env` 被占位空文件替换（`docker/php/env.empty`）：`.env` 的值已由 Compose 注入进程环境，与 postgres / redis 初始化共用同一组插值（宿主 shell 的覆盖对三者一致生效），避免「PG 用宿主值、应用用文件值」分叉；编辑 `.env` 后需重新 `up` 使插值生效。
+**开发挂载说明**：dev 叠加默认采用隔离项目 `fogport-dev` 与独立镜像标签 `fogport-php:8.3-dev`（通过 Dockerfile `BUILD_ENV=dev` 构建，安装与 `dump-autoload` 均包含 dev 依赖），把仓库 bind mount 到 `/app`，并用 named volume `vendor:/app/vendor` 遮蔽宿主 vendor——全新 checkout 直接 up 即可启动（vendor 首次由 dev 镜像拷入）。改动 `composer.json` / `composer.lock` 后在开发容器内执行 `docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app composer install --no-scripts`（**禁止常规执行 `down -v`**，`-v` 会连带删除 PostgreSQL / Redis 数据卷）。**Composer 安装钩子会覆盖入口文件**（若未使用 `--no-scripts`，webman-framework/console 的 Install 钩子会把上游骨架写回 `start.php`/`windows.php`/`webman`），本地误触后执行 `git restore --worktree -- start.php webman windows.php`。容器内 `/app/.env` 被占位空文件替换（`docker/php/env.empty`）：`.env` 的值已由 Compose 注入进程环境，与 postgres / redis 初始化共用同一组插值（宿主 shell 的覆盖对三者一致生效），避免「PG 用宿主值、应用用文件值」分叉；编辑 `.env` 后需重新 `up` 使插值生效。
 
 ## 生产部署
 
@@ -80,11 +80,11 @@ phinx.php             # Phinx 迁移配置（与应用同一份环境来源，�
 
 ```bash
 # 开发：
-docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate                      # 执行全部未执行迁移
-docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate -t 20261121010000    # 迁移到指定版本
-docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate:rollback             # 回滚最近一批
-docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate:rollback -t 0        # 回滚全部
-docker compose -f compose.yaml -f compose.dev.yaml exec app php webman migrate:status               # 查看状态
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app php webman migrate                      # 执行全部未执行迁移
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app php webman migrate -t 20261121010000    # 迁移到指定版本
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app php webman migrate:rollback             # 回滚最近一批
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app php webman migrate:rollback -t 0        # 回滚全部
+docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app php webman migrate:status               # 查看状态
 # 生产（镜像内已含 CLI 运行依赖；migrate 服务在每次 up 时先行执行）：
 docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman migrate:status
 ```

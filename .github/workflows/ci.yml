@@ -92,3 +92,18 @@ jobs:
 
       - name: Verify entry points unchanged
         run: git diff --exit-code -- start.php windows.php webman
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up PHP CLI for smoke helper
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          tools: none
+          coverage: none
+
+      - name: Run Compose empty-env smoke
+        run: bash tests/smoke/compose-smoke.sh
