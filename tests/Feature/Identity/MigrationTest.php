@@ -99,6 +99,57 @@ final class MigrationTest extends IdentityTestCase
         $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
     }
 
+    public function testPushDeviceSessionIdMigrationUpgradeAndRollback(): void
+    {
+        self::rollbackTo(20261207010000);
+        $this->assertSame(0, self::columnCount('user_push_devices', 'session_id'));
+        $this->assertSame(0, self::indexCount('idx_push_devices_session_id'));
+
+        $legacyUserId = '019a0000-0000-7000-8000-000000000002';
+        $legacyDeviceId = '019a0000-0000-7000-8000-000000000003';
+        DB::table('users')->insert([
+            'id' => $legacyUserId,
+            'nickname' => 'legacy-push',
+            'terms_version' => '1.0',
+            'privacy_version' => '1.0',
+            'terms_accepted_at' => '2026-12-01 00:00:00+00',
+            'created_at' => '2026-12-01 00:00:00+00',
+        ]);
+        DB::table('user_push_devices')->insert([
+            'id' => $legacyDeviceId,
+            'user_id' => $legacyUserId,
+            'platform' => 'ios',
+            'vendor' => 'apns',
+            'push_token' => 'legacy-push-token',
+            'device_id' => 'legacy-handset',
+            'updated_at' => '2026-12-01 00:00:00+00',
+        ]);
+
+        self::migrate();
+        $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
+        $column = DB::table('information_schema.columns')
+            ->where('table_schema', 'public')
+            ->where('table_name', 'user_push_devices')
+            ->where('column_name', 'session_id')
+            ->first();
+        $this->assertNotNull($column);
+        $this->assertSame('uuid', $column->data_type);
+        $this->assertSame('YES', $column->is_nullable);
+        $this->assertSame(1, self::indexCount('idx_push_devices_session_id'));
+        /** @noinspection SqlNoDataSourceInspection 由隔离的 PostgreSQL 集成测试执行。 */
+        $fk = DB::selectOne("SELECT confdeltype AS type FROM pg_constraint WHERE conname = 'fk_push_devices_session_id'");
+        $this->assertNotNull($fk);
+        $this->assertSame('n', $fk->type, 'session_id 外键应为 ON DELETE SET NULL');
+        $this->assertNull(DB::table('user_push_devices')->where('id', $legacyDeviceId)->value('session_id'));
+
+        self::rollbackTo(20261207010000);
+        $this->assertSame(0, self::columnCount('user_push_devices', 'session_id'));
+        $this->assertSame(0, self::indexCount('idx_push_devices_session_id'));
+
+        self::migrate();
+        $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
+    }
+
     public function testMigrationRefusesWhenLegacyUserHasNoBinding(): void
     {
         self::rollbackTo(IdentityTestApp::MIGRATION_LEGACY_HEAD);

@@ -230,7 +230,7 @@ Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、�
 
 **分身卡**管理视图含 `id, alias_name, avatar_code, mood_tag, is_ephemeral, created_at`。昵称去除首尾空白后为 1–32 字符且需包含可见内容，头像编码和情绪标签可为 `null`，字符串去除首尾空白后须为 1–32 字符。一次性分身以 JSON 布尔值 `is_ephemeral: true` 创建，不计入默认 5 个常驻上限，也不会出现在常驻列表。管理分身或校验发言资格时，访问已删除或他人的分身，以及提交无效 UUID，均返回 404 `PERSONA_NOT_FOUND`。软删除保留分身行供历史展示，账号注销级联删除分身行后，历史内容显示「已注销用户」。
 
-**推送设备**按 `(device_id, vendor)` 原子上报，切换登录账号后更新同一条记录的归属、平台、Token 和更新时间。iOS 允许 `apns/fcm`，Android 允许 `fcm/huawei/xiaomi/oppo/vivo/honor`。`push_token`、`device_id` 分别最多 512、128 字符。上报响应只回传设备、平台与厂商。
+**推送设备**按 `(device_id, vendor)` 原子上报，同时绑定当前登录账号与认证会话 `session_id`（同模块可空外键指向 `user_refresh_tokens.id`，`ON DELETE SET NULL`）；事务内按 `users → user_refresh_tokens → user_push_devices` 锁顺序复核账号活跃与会话有效。切换登录账号后更新同一条记录的 `user_id`、`session_id`、平台、Token 和更新时间。iOS 允许 `apns/fcm`，Android 允许 `fcm/huawei/xiaomi/oppo/vivo/honor`。`push_token`、`device_id` 分别最多 512、128 字符。上报响应只回传设备、平台与厂商。读取可投递设备列表只返回账号活跃且所绑会话仍属于该用户、未吊销、未过期的记录；存量 `session_id IS NULL` 的记录在客户端通过有效会话重新上报前不参与投递；单端退出删除该会话绑定的设备行，全端退出 / 封禁 / 账号注销移除该用户全部绑定。
 
 限流（`RateLimitMiddleware`，精确滑动窗口，键 `fogport:rl:sliding:auth:{scene}:{key}`）：挑战与凭据交换类接口全部覆盖，按客户端 IP；登录态的敏感操作另按用户计。
 
@@ -241,12 +241,12 @@ Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、�
 | `register` | 10 / 分钟 | `POST /auth/register` |
 | `refresh` | 60 / 分钟 | `POST /auth/refresh` |
 
-**客户端 IP 的取法**：默认只用 TCP 连接的对端 IP。只有对端命中 `IDENTITY_TRUSTED_PROXIES`（IP 或 CIDR，逗号分隔）时，才采信它在 `X-Forwarded-For` 末尾写入的那一个地址，且必须是合法 IP，否则退回对端 IP。不使用 Webman 的 `getRealIp()`——它信任一切内网对端的转发头，而面向内网的直连客户端并不都是可信代理。
+**客户端 IP 的取法**：默认只用 TCP 连接的对端 IP。只有对端命中 `IDENTITY_TRUSTED_PROXIES`（IP 或 CIDR，逗号分隔）时，才采信它在 `X-Forwarded-For` 末尾写入的那一个地址，且必须是合法 IP，否则退回对端 IP。不使用 Webman 的 `getRealIp()`——它信任一切内网对端的转发头，而面向内网的直连客户端并不都是可信代理；应用侧也不解析未经接入的自定义 CDN 请求头。
 
-反向代理的正确配置：
+反向代理与 CDN 的部署口径：
 
 - 应用直接暴露给客户端：`IDENTITY_TRUSTED_PROXIES` 留空，每个客户端按自己的地址计数
-- 应用在 nginx 等反向代理之后：把代理地址（或网段）填入 `IDENTITY_TRUSTED_PROXIES`，并让直接面对应用的这一跳把真实客户端 IP 写到 `X-Forwarded-For` 的**最后一个**值（追加模式 `proxy_add_x_forwarded_for` 满足这一点；多级代理时要保证最后一跳看到的是真实客户端）。配置错误时所有客户端会共用代理的那一个计数
+- 应用在 nginx 等反向代理之后（含 CDN → 反向代理多跳链路）：把直接面向应用的反代地址（或网段）填入 `IDENTITY_TRUSTED_PROXIES`，并由反代层按实际接入的 CDN 受信网段与来源头校验真实客户端 IP 后，把经核实的单个真实客户端 IP 写到 `X-Forwarded-For` 的**最后一个**值（如 `proxy_add_x_forwarded_for`；未经反代信任校验的前序值或伪造转发头会被忽略）。配置错误时所有客户端会共用代理的那一个计数
 
 ### 6.1 错误码（Identity 2xxxx）
 

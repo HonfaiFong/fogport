@@ -308,7 +308,7 @@ final class IdentityFacadeTest extends IdentityTestCase
         $this->facade->unmuteUser($userId);
         $this->facade->assertCanSpeak($userId);
 
-        $this->devices->upsert($userId, 'ios', 'apns', 'internal-token', 'device');
+        $this->devices->upsert($userId, $this->sidOf($session), 'ios', 'apns', 'internal-token', 'device');
         $this->assertSame([[
             'platform' => 'ios', 'vendor' => 'apns', 'push_token' => 'internal-token', 'device_id' => 'device',
         ]], $this->facade->getPushDevices($userId));

@@ -40,8 +40,11 @@ final class DeviceController
             'device_id' => self::DEVICE_ID,
         ]);
 
+        $identity = $request->requireIdentity();
+
         return ApiResponse::ok($request, $this->devices->upsert(
-            $request->requireIdentity()['user_id'],
+            $identity['user_id'],
+            $identity['sid'],
             $data['platform'],
             $data['vendor'],
             $data['push_token'],

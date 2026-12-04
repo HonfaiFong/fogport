@@ -6,6 +6,7 @@ use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\DTO\IssuedTokens;
 use app\Modules\Identity\Model\User;
+use app\Modules\Identity\Model\UserPushDevice;
 use app\Modules\Identity\Model\UserRefreshToken;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
@@ -131,6 +132,15 @@ final class TokenService
      */
     public function lockActiveSession(string $userId, string $sessionId): void
     {
+        self::lockActiveSessionForUser($userId, $sessionId);
+    }
+
+    /**
+     * 在当前事务内锁定指定用户的活跃会话（未吊销、未过期）；
+     * 必须在锁住 users 行之后调用，锁顺序 users → user_refresh_tokens。
+     */
+    public static function lockActiveSessionForUser(string $userId, string $sessionId): void
+    {
         $active = UserRefreshToken::query()
             ->whereKey($sessionId)
             ->where('user_id', $userId)
@@ -142,31 +152,55 @@ final class TokenService
         }
     }
 
-    /** 吊销指定会话（退出登录） */
+    /** 吊销指定会话（退出登录）并同事务清理该会话绑定的推送设备，提交后才发事件 */
     public function revoke(string $userId, string $sessionId): void
     {
-        UserRefreshToken::query()
-            ->where('id', $sessionId)
-            ->where('user_id', $userId)
-            ->whereNull('revoked_at')
-            ->update(['revoked_at' => self::dbTime(CarbonImmutable::now())]);
+        $userId = strtolower($userId);
+        $sessionId = strtolower($sessionId);
 
-        DB::afterCommit(static fn () => Event::emit('identity.session_revoked', [
-            'user_id' => $userId, 'sid' => $sessionId, 'reason' => 'session_revoked',
-        ]));
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
+        DB::transaction(static function () use ($userId, $sessionId): void {
+            // 锁顺序与 upsert / refresh 一致：user_refresh_tokens → user_push_devices
+            UserRefreshToken::query()
+                ->where('id', $sessionId)
+                ->where('user_id', $userId)
+                ->whereNull('revoked_at')
+                ->update(['revoked_at' => self::dbTime(CarbonImmutable::now())]);
+
+            UserPushDevice::query()
+                ->where('user_id', $userId)
+                ->where('session_id', $sessionId)
+                ->delete();
+
+            DB::afterCommit(static fn () => Event::emit('identity.session_revoked', [
+                'user_id' => $userId, 'sid' => $sessionId, 'reason' => 'session_revoked',
+            ]));
+        });
     }
 
-    /** 吊销该用户的全部会话（全端退出） */
+    /** 吊销该用户的全部会话（全端退出 / 封禁）并同事务清理全部设备绑定，提交后才发事件 */
     public function revokeAll(string $userId, string $reason = 'sessions_revoked'): void
     {
-        UserRefreshToken::query()
-            ->where('user_id', $userId)
-            ->whereNull('revoked_at')
-            ->update(['revoked_at' => self::dbTime(CarbonImmutable::now())]);
+        $userId = strtolower($userId);
 
-        DB::afterCommit(static fn () => Event::emit('identity.user_sessions_revoked', [
-            'user_id' => $userId, 'sid' => null, 'reason' => $reason,
-        ]));
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
+        DB::transaction(static function () use ($userId, $reason): void {
+            // 锁顺序与 banUser / upsert 一致：users → user_refresh_tokens → user_push_devices
+            User::query()->whereKey($userId)->lockForUpdate()->first();
+
+            UserRefreshToken::query()
+                ->where('user_id', $userId)
+                ->whereNull('revoked_at')
+                ->update(['revoked_at' => self::dbTime(CarbonImmutable::now())]);
+
+            UserPushDevice::query()
+                ->where('user_id', $userId)
+                ->delete();
+
+            DB::afterCommit(static fn () => Event::emit('identity.user_sessions_revoked', [
+                'user_id' => $userId, 'sid' => null, 'reason' => $reason,
+            ]));
+        });
     }
 
     /** 每批独立提交，避免在整轮清理期间持有行锁。删除按主键 id 分批，替代原生 ctid 子查询。 */
@@ -296,7 +330,7 @@ final class TokenService
      * 查询构造器绑定 Carbon 时会按不带时区的 Y-m-d H:i:s 格式化，而应用时区与 PostgreSQL 会话时区可能不同；
      * 写入 / 比较时间列一律用带偏移的 ISO 字符串。Eloquent 模型自身的 $dateFormat 已是 Y-m-d H:i:sP，不受影响。
      */
-    private static function dbTime(CarbonImmutable $time): string
+    public static function dbTime(CarbonImmutable $time): string
     {
         return $time->format('Y-m-d\TH:i:sP');
     }

@@ -406,6 +406,18 @@ final class HttpBoundaryTest extends IdentityTestCase
         $this->assertSame([[
             'platform' => 'android', 'vendor' => 'fcm', 'push_token' => 'new-private-token', 'device_id' => 'handset',
         ]], $facade->getPushDevices($secondId));
+
+        // 刷新不改 sid，设备绑定仍可投递；退出清理当前会话设备绑定
+        $refreshed = $kernel->request('POST', '/v1/auth/refresh', [
+            'ip' => $this->nextIp(),
+            'json' => ['refresh_token' => $second->refreshToken],
+        ]);
+        $this->assertSame(200, $refreshed->status(), $refreshed->rawBody());
+        $this->assertCount(1, $facade->getPushDevices($secondId));
+
+        $logout = $kernel->request('POST', '/v1/auth/logout', ['token' => $refreshed->json()['data']['access_token']]);
+        $this->assertSame(200, $logout->status(), $logout->rawBody());
+        $this->assertSame([], $facade->getPushDevices($secondId));
     }
 
     /** @throws RandomException */
