@@ -13,7 +13,7 @@
 ## 模块边界
 
 - 模块间只走 `Facade` 接口 + 提交后事件（`webman/event`，`config/event.php` 注册），禁止跨模块 `use` 对方 Model 或读写对方表。依赖方向：Identity ← Safety ← {Can, Chat}。
-- **同模块内**合理使用 Eloquent 的 `where` / Local Scope / Query Builder / 参数化查询；并发关键路径（行锁、唯一冲突捕获、主键分批删除）保持显式模型查询，不封装进 Scope。
+- **同模块内**合理使用 Eloquent 的简单 `where` / 语义化可复用 Local Scope / Query Builder 与参数化查询（禁止拼接 SQL 与跨模块直接读写他表）；并发关键路径（行锁、唯一冲突捕获、主键分批删除）保持显式模型查询，不封装进 Scope，详见 [docs/specs/00-conventions.md](docs/specs/00-conventions.md#eloquent)。
 - PostgreSQL 是唯一业务事实来源；Redis 只存派生索引与临时态：捞罐池 ZSET 可用 `php webman can:rebuild-pool [--sea=ID]` 从 PG 重建（单步确认丢回执时不保证旧池状态，需重跑收敛），Crontab 每小时仅按默认 120 分钟 `updated_at` 窗口增量恢复近期变更；`seen` Set、一次性票据与滑动限流仅在 Redis 按 TTL 淘汰，**不从 PG 或 ZSET 恢复**（丢失后 `seen` 去重清零、在途票据需重发起、限流重新计数）。
 
 ## 迁移与种子
@@ -40,11 +40,17 @@ docker compose -f compose.yaml -f compose.prod.yaml up -d --build   # migrate �
 ## 测试
 
 ```bash
-# 完整套件需真实 PG/Redis，只认 IDENTITY_TEST_DB_* / IDENTITY_TEST_REDIS_*（库名必须含 test），未配置时整类跳过：
-docker run --rm --network <隔离网络> -e IDENTITY_TEST_DB_HOST=<pg> -e IDENTITY_TEST_DB_PORT=5432 \
+# 完整套件需真实 PG/Redis，只认 IDENTITY_TEST_DB_* / IDENTITY_TEST_REDIS_*（库名必须含 test），未配置时 Feature 整类跳过；
+# 使用含 phpunit 的 dev 镜像与独立 vendor 卷避免 bind mount 遮蔽容器依赖，且固定隔离到 Redis DB 15：
+docker build --build-arg BUILD_ENV=dev -t fogport-php:8.3-dev -f docker/php/Dockerfile .
+docker volume create fogport-test-vendor
+docker run --rm -v fogport-test-vendor:/v fogport-php:8.3-dev cp -a /app/vendor/. /v/
+docker run --rm --network <隔离网络> \
+  -e IDENTITY_TEST_DB_HOST=<pg> -e IDENTITY_TEST_DB_PORT=5432 \
   -e IDENTITY_TEST_DB_DATABASE=fogport_test -e IDENTITY_TEST_DB_USERNAME=<user> -e IDENTITY_TEST_DB_PASSWORD=<pwd> \
-  -e IDENTITY_TEST_REDIS_HOST=<redis> -e IDENTITY_TEST_REDIS_PORT=6379 \
-  -v "$PWD:/app" -w /app fogport-php:8.3 vendor/bin/phpunit
+  -e IDENTITY_TEST_REDIS_HOST=<redis> -e IDENTITY_TEST_REDIS_PORT=6379 -e IDENTITY_TEST_REDIS_DB=15 \
+  -v "$PWD:/app" -v fogport-test-vendor:/app/vendor -w /app fogport-php:8.3-dev vendor/bin/phpunit
+# 验证结束仅清理自建的隔离测试卷/容器：docker volume rm fogport-test-vendor
 ```
 
 ## 改动纪律

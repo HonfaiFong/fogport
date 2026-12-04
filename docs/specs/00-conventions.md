@@ -116,8 +116,9 @@ $data = Validator::validateJson($request, [
 
 ### Eloquent
 
-- 业务表增删改查一律经 Eloquent 模型（`Model::query()`）表达，禁止 `DB::table()` 与业务原生 SQL（`DB::select` / `DB::affectingStatement` / `DB::statement` / `DB::raw` / `whereRaw` 等）；`DB` 门面仅限事务层（`DB::transaction()` / `DB::afterCommit()`）及经 `app\support\DbLock::advisoryXactLock()` 收口的 PostgreSQL 事务级咨询锁（`app/support/DbLock.php` 是全站唯一封装点）。常规查询优先用模型关联（`$user->socialIdentities()->create([...])`、`$user->personas`）与 Local Scopes（`scopeActive()`、`scopeOwnedBy()`、`scopeForIdentity()` 等）表达；新模块先补关联与 Scope 再写查询。
-- Scope 只做过滤语义，不承载并发控制。`lockForUpdate`、唯一约束冲突捕获（`UniqueConstraintViolationException` → 409）、按主键分批删除等并发关键路径保持显式模型查询（原生 SQL 与 `DB::table()` 一律不可用），并维持[行锁顺序](#postgresql-行锁顺序)与注释说明。
+- **同模块内按场景合理选型**：常规单表/关联读写与简单 `where` 条件直接用 Eloquent 模型（`Model::query()`）和模型关联表达；语义清晰、可跨场景复用的过滤条件（如 `scopeActive()`、`scopeInSea()`、`scopeDeliverable()`）沉淀为 Local Scope（不为一次性简单条件强行建 Scope）；同模块内的复杂连接、聚合、统计或批量操作允许使用 Query Builder（`Model::query()` 或同模块 `DB::table()`）与绑定参数的参数化查询，**严禁字符串拼接 SQL** 或向原生片段传入未绑定用户输入。
+- **跨模块与事务边界**：**严禁跨模块 `use` 对方 `Model` 或使用 Query Builder / 原生 SQL 直接读写其他模块的表**（跨模块交互只能走对方公开 `Facade` 与提交后事件）；`DB::transaction()` / `DB::afterCommit()` 与经 `app\support\DbLock::advisoryXactLock()` 收口的 PostgreSQL 事务级咨询锁（`app/support/DbLock.php` 是全站唯一允许的 `DB::select` 封装点）保留原边界。
+- **显式并发路径**：Scope 只承载纯过滤语义，不封装并发控制；`lockForUpdate`、唯一约束冲突捕获（`UniqueConstraintViolationException` → 409）、按主键分批删除等并发关键路径保持显式模型查询，并维持[行锁顺序](#postgresql-行锁顺序)与注释说明。
 - 查询构造器绑定时间一律用带偏移的 ISO 字符串（见 `TokenService::dbTime`），Scope 的 `$now` 参数同样只收该格式；模型自身的写入时间由 `$dateFormat`（带微秒与偏移）控制。
 
 ### 容器装配（config/container.php）

@@ -171,7 +171,7 @@ fogport/
 | 关注点 | 运行底座 / Laravel 组件 | 约定 |
 | --- | --- | --- |
 | 运行框架 | Webman 2.x（Workerman Event 循环，常驻内存） | `app.controller_reuse=false`：控制器每请求经容器 `make()` 重建，请求态只存在于 `$request` |
-| 数据访问 | `illuminate/database`（Eloquent + Query Builder） | 业务表增删改查一律经 Eloquent 模型（`Model::query()`）表达，禁止 `DB::table()` 与业务原生 SQL——`DB` 门面仅限事务层（`DB::transaction()` / `DB::afterCommit()`）及经 `app\support\DbLock::advisoryXactLock()` 收口的 PostgreSQL 事务级咨询锁（全站唯一 `DB::select`）。常规查询优先用模型关联与 Local Scopes（`scopeActive()` 等）；`lockForUpdate`、唯一约束冲突捕获、主键分批删除等并发关键路径保持显式模型查询，禁止封装进 Scope |
+| 数据访问 | `illuminate/database`（Eloquent + Query Builder） | 同模块内结合 Eloquent（`Model::query()` / 简单 `where`）、语义化可复用 Local Scopes 与参数化 Query Builder（允许复杂/批量场景使用并强制参数绑定，禁止拼接 SQL）；严禁跨模块直接读写他表；`lockForUpdate` / 唯一冲突捕获 / 主键分批删除等并发关键路径保持显式模型查询不封装进 Scope；`DB::transaction()` / `DB::afterCommit()` 与 `app\support\DbLock::advisoryXactLock()` 保留事务与咨询锁收口。细则见[数据访问约定](docs/specs/00-conventions.md#eloquent) |
 | 数据库引导 | `app/bootstrap/Database.php`（Illuminate Capsule） | 各 Worker 启动时注册 Eloquent、DB Facade 与事件分发器；模型基类统一 UUIDv7 字符串主键与 `TIMESTAMPTZ` 时间格式 |
 | 请求校验 | `illuminate/validation` | 控制器边界统一 `app\support\Http\Validator::validate() / validateJson()`：声明式规则 + 严格类型规则（`strict_int` / `strict_bool` / `no_ctrl` / `uuid36` 等）+ 字段白名单；失败统一抛 `BusinessException(INVALID_PARAM, 首条错误, 400)`；`validateJson` 先过 `JsonInput` 的严格 JSON 边界。规则集与用法见[HTTP JSON 入参规范](docs/specs/00-conventions.md#http-json-入参) |
 | 依赖注入 | `Illuminate\Container\Container`（vendor 内置，零新包） | `config/container.php` 返回全站唯一容器实例（与 Database 引导的 Facade 根容器同实例）；控制器构造函数自动注入所需 Service，禁止手工 `new` Service 装配 |

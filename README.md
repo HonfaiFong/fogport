@@ -118,7 +118,7 @@ docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman 
 ## 技术要点
 
 - **运行框架**：Webman（Workerman，Event 常驻内存）；业务层统一 Laravel 风格，见 `PROJECT_SPEC.md` 3.3
-- **ORM**：`illuminate/database`（Laravel 风格），业务读写经 Eloquent 模型（`Model::query()`）、`DB::transaction()` 与 `DB::afterCommit()` 访问 PostgreSQL（禁止 `DB::table()` 与业务原生 SQL），在 `app/bootstrap/Database.php` 启动
+- **ORM**：`illuminate/database`（Laravel 风格），在 `app/bootstrap/Database.php` 启动；同模块内结合 Eloquent、语义化可复用 Local Scope 与参数化 Query Builder（禁止拼接 SQL 与跨模块直接查表），详见 [docs/specs/00-conventions.md](docs/specs/00-conventions.md#eloquent)
 - **请求校验**：`illuminate/validation` 声明式验证器，统一入口 `app/support/Http/Validator.php`（严格类型规则 + 字段白名单）
 - **依赖注入**：`Illuminate\Container\Container` 全站唯一容器（`config/container.php`），控制器构造函数自动注入；无状态单例 `singleton`，请求级 `bind`
 - **主键**：UUIDv7，应用层生成（`app/support/UuidV7.php`），防枚举泄漏
