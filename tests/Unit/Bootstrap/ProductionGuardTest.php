@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace tests\Unit\Bootstrap;
 
 use app\bootstrap\ProductionGuard;
+use app\bootstrap\ProductionGuardException;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -106,5 +108,13 @@ final class ProductionGuardTest extends TestCase
         $config['db_password'] = 'fogport_dev_pwd';
 
         self::assertCount(2, ProductionGuard::violations($config));
+    }
+
+    /** 独立进程先自动加载异常类再加载守卫，防止重复类定义回归 */
+    #[RunInSeparateProcess]
+    public function testExceptionClassLoadsWithoutRedeclareConflict(): void
+    {
+        self::assertTrue(class_exists(ProductionGuardException::class));
+        self::assertTrue(class_exists(ProductionGuard::class));
     }
 }
