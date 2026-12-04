@@ -16,6 +16,7 @@
 | --- | --- | --- |
 | 1 | `users` | 账号状态与相关写入共用用户行作为并发锁 |
 | 2 | `user_refresh_tokens` | 涉及会话复核、轮换或吊销时，在锁住用户后处理 |
+| 在 `user_refresh_tokens` 之后 | `user_push_devices` | 绑定上报按 `users → user_refresh_tokens → user_push_devices` 复核；单会话退出与全端退出在锁会话后同事务删除匹配绑定 |
 | 3 | `user_social_identities` | 有会话锁时，在会话之后锁绑定。批量锁同一用户的绑定按 `provider` 排序 |
 | 4 | `banned_identity_markers` | 与绑定同事务写入时，先处理绑定，再写封禁标记 |
 | 在 `users` 之后 | `personas` | 分身写入先锁用户，再操作分身，以串行处理常驻分身数量检查 |
@@ -121,6 +122,6 @@ $data = Validator::validateJson($request, [
 
 ### 容器装配（config/container.php）
 
-- 新 Service 上线时在组合根声明生命周期：无状态 → `singleton`；持有连接或请求态 → `bind`。判据见总纲 [3.3.2](../../PROJECT_SPEC.md#332-常驻内存容器装配铁律)，**宁 bind 勿 singleton**。
+- 新 Service 上线时在组合根声明生命周期：无状态 → `singleton`；持有连接、按操作延迟解析连接或在请求间不共享（及依赖此类服务的上层）→ `bind`。判据见总纲 [3.3.2](../../PROJECT_SPEC.md#332-常驻内存容器装配铁律)，**宁 bind 勿 singleton**。
 - 构造函数签名即依赖声明：`array $config` 等标量依赖无法自动装配，需在组合根写显式闭包；全类依赖的服务可自动装配。
 - 队列消费者、Crontab、事件监听器等非 HTTP 入口同样经 `support\Container` 解析 Service，保持同一套装配。

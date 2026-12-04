@@ -8,13 +8,13 @@
 - **Composer 安装钩子会覆盖入口**：webman-framework / webman/console 的 `Install.php` 在每次 `composer install|update` 后把上游骨架的 `start.php`、`windows.php`、`webman` 写回工作区（抹掉本地注释、`Config::load` 改 `Config::reload`）。本地重装依赖后执行：
   `git restore --worktree -- start.php webman windows.php`（CI 已有同样步骤；镜像构建用 `--no-scripts` 跳过钩子）。
 - 常驻内存：进程启动时经 `config/bootstrap.php` 引导（ProductionGuard → Database），请求态只存在于 `$request`；`app.controller_reuse=false`，控制器每请求经容器 `make()` 重建。**禁止**在静态属性/单例缓存 userId 等请求态，禁止在单例里缓存 `Redis::connection()` / DB 连接。
-- 容器装配只有两类（`config/container.php`，与 Facade 根容器同实例）：无状态 → `singleton`，持连接或请求态 → `bind`；标量依赖写显式闭包，全类依赖交给自动装配。
+- 容器装配只有两类（`config/container.php`，与 Facade 根容器同实例）：无状态 → `singleton`，按操作/请求取连接或含请求态（及依赖此类服务的上层）→ `bind`；标量依赖写显式闭包，全类依赖交给自动装配。
 
 ## 模块边界
 
 - 模块间只走 `Facade` 接口 + 提交后事件（`webman/event`，`config/event.php` 注册），禁止跨模块 `use` 对方 Model 或读写对方表。依赖方向：Identity ← Safety ← {Can, Chat}。
 - **同模块内**合理使用 Eloquent 的 `where` / Local Scope / Query Builder / 参数化查询；并发关键路径（行锁、唯一冲突捕获、主键分批删除）保持显式模型查询，不封装进 Scope。
-- PostgreSQL 是唯一事实来源；Redis 只有派生索引（捞罐池 ZSET、seen Set、票据、限流），全部可从 PG 或 TTL 自然恢复——整池丢失用 `php webman can:rebuild-pool` 重建，seen Set 不由 ZSET 重建恢复。
+- PostgreSQL 是唯一业务事实来源；Redis 只存派生索引与临时态：捞罐池 ZSET 可用 `php webman can:rebuild-pool [--sea=ID]` 从 PG 重建（单步确认丢回执时不保证旧池状态，需重跑收敛），Crontab 每小时仅按默认 120 分钟 `updated_at` 窗口增量恢复近期变更；`seen` Set、一次性票据与滑动限流仅在 Redis 按 TTL 淘汰，**不从 PG 或 ZSET 恢复**（丢失后 `seen` 去重清零、在途票据需重发起、限流重新计数）。
 
 ## 迁移与种子
 
@@ -34,7 +34,7 @@ docker compose -f compose.yaml -f compose.prod.yaml up -d --build   # migrate �
 ```
 
 - 开发使用独立 dev 镜像标签 `fogport-php:8.3-dev`（`BUILD_ENV=dev`，含 phpunit 等 dev 依赖）与 named volume `vendor:/app/vendor`：全新 checkout 直接 up 可启动（vendor 从 dev 镜像拷入）；改依赖后在开发容器内执行 `docker compose -p fogport-dev -f compose.yaml -f compose.dev.yaml exec app composer install --no-scripts`（禁止常规执行 `down -v`，避免误删 DB/Redis 数据卷）。
-- 生产：`app` 与 `migrate` 共用 `fogport-php:8.3`（`BUILD_ENV=prod`、`--no-dev`），PG 与 Redis 为 `restart: unless-stopped`；`APP_ENV=production` 触发启动守卫（拒绝空/占位密钥、APP_DEBUG、WS/三方登录无效凭据，并关闭 Monitor）；进程数 `HTTP_WORKER_COUNT`（默认 4）、`QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）。
+- 生产：`app` 与 `migrate` 共用 `fogport-php:8.3`（`BUILD_ENV=prod`、`--no-dev`），PG 与 Redis 为 `restart: unless-stopped`；`APP_ENV=production` 触发启动守卫（拒绝空/占位密钥、APP_DEBUG、WS/三方登录无效凭据，并关闭 Monitor）；进程数 `HTTP_WORKER_COUNT`（默认 4）、`QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1，两消费者池默认 `false` 未开启）。
 - 验收/测试一律用隔离的 Compose 项目与测试卷（`-p <隔离名>`），禁止触碰现有容器、卷与共享库。
 
 ## 测试

@@ -44,8 +44,8 @@
 
 1. **HTTP Worker**：处理全部 REST API、本地 PG 事务、签发 RustFS 预签名链接与私有频道订阅签名。
 2. **WebSocket Worker**：由 `webman/push` 单机进程校验订阅签名、维护在线连接，并通过回环 HTTP API 提供频道状态查询与事件发布。[实时通信规范](docs/specs/02-realtime.md)
-3. **队列消费进程池**（双池隔离，详见 2.4）：`consumer_fast` 消费 `push-high` 做离线 Push；`consumer_slow` 消费 `moderation-normal` / `cleanup-low` 做三方内容机审与废弃媒体清理。
-4. **Crontab 定时进程**：定期清理失效会话；每小时修剪捞罐池（每海保留最高 5000 分）并恢复近期变更投影；闪聊超时清理待 Chat 里程碑。
+3. **队列消费进程池**（双池隔离，详见 2.4）：`consumer_fast` 消费 `chat-realtime`（WS 实时提醒）并预留 `push-high`（离线 Push，待 Notification 里程碑）；`consumer_slow` 消费 `moderation-normal` / `cleanup-low` 做三方内容机审与废弃媒体清理（两进程池默认均需通过 `QUEUE_FAST_ENABLED` / `QUEUE_SLOW_ENABLED` 开启）。
+4. **Crontab 定时进程**：每天 04:15 清理失效会话；每小时逐海先按默认 120 分钟恢复窗口增量恢复近期变更投影，再修剪保留每海最高 5000 分（超窗变更或丢池需运行 `php webman can:rebuild-pool [--sea=ID]`）。闪聊清理待 Chat 闪聊里程碑随功能一并接入，当前无空转定时任务。
 5. **Monitor 文件监控进程**：开发期检测代码变更并热重载，`APP_ENV=production` 时关闭（见 7.2 部署约束与启动守卫）。
 
 ### 2.3 统一 Event 事件循环
@@ -56,8 +56,8 @@
 | --- | --- |
 | `webman`（`HTTP_WORKER_COUNT`，默认 4） | HTTP 业务接口 |
 | `plugin.webman.push.server`（1 进程） | WebSocket 长连接与回环推送 API |
-| `consumer_fast`（`QUEUE_FAST_CONSUMER_COUNT`，默认 1） | 消费 `push-high` 执行离线推送 |
-| `consumer_slow`（`QUEUE_SLOW_CONSUMER_COUNT`，默认 1，默认关闭） | 独立消费 `moderation-normal` 和 `cleanup-low`，隔离慢 I/O |
+| `consumer_fast`（`QUEUE_FAST_ENABLED` 默认关闭；`QUEUE_FAST_CONSUMER_COUNT` 默认 1） | 消费 `chat-realtime` 发送实时提醒，预留 `push-high`（待 Notification 里程碑） |
+| `consumer_slow`（`QUEUE_SLOW_ENABLED` 默认关闭；`QUEUE_SLOW_CONSUMER_COUNT` 默认 1） | 独立消费 `moderation-normal` 和 `cleanup-low`，隔离慢 I/O |
 | `crontab` / `monitor` | 定时任务与文件监控（Monitor 生产关闭） |
 
 - 镜像内 `event.so` 须在 `sockets` 之后加载，并保留运行时所需的 libevent 库。镜像配置见 `docker/php/Dockerfile`。
@@ -184,8 +184,8 @@ fogport/
 
 1. **`singleton`（无状态单例）**：只依赖 config、不含任何请求态的服务，进程生命周期内构建一次并复用。示例：`SocialVerifier`、`TokenService`、`BannedIdentityService`、`PersonaService`、`PushDeviceService`、`RealtimePusher`、`IdentityFacadeInterface`。
 2. **`bind`（请求级绑定）**：每次解析构建新实例。凡满足任一条件必须走 `bind`：
-   - 构造时获取连接（如 `TicketStore` 内的 `Redis::connection()` 按请求从连接池取、请求结束归还池）；
-   - 携带请求态或会话态。示例：`TicketStore`、`AuthService`、`AccountService`。
+   - 依赖按请求/操作获取 Redis 连接的组件（如 `TicketStore` 经延迟 `Closure` 在 `issue()`/`consume()` 现场解析 `Redis::connection()`，且在容器层保持每请求新建实例，不跨请求共享）；
+   - 携带请求态、会话态或直接依赖上述服务。示例：`TicketStore`、`AuthService`、`AccountService`。
 
 配套红线：
 
@@ -219,7 +219,7 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 * 一旦收到回复：移除 4 小时红利，且每增加 1 条回复分值衰减 `1800` 秒（最多衰减 6 小时），主动把曝光让给其他 0 回复罐头。
 
 
-* 捞罐头逻辑：取 ZSET 头部前 200 条 -> 内存随机打乱 -> 依次过滤“用户已捞过（Redis Set）”、“自己发的”、“双向黑名单作者” -> 命中首条返回并记入已捞集合（TTL 7 天）。
+* 捞罐头逻辑（详见[Can 规范](docs/specs/04-can.md#61-随机捞罐与-redis-候选池)）：按分数从池顶分批推进（最多 `candidate_batches=3` × `candidate_batch=200` 条扫描预算）→ 批内乱序并先在 PostgreSQL 批量复核海、公开性与双向拉黑 → 单次 Lua 原子 `SADD` 认领首个未捞候选进 `seen`（TTL 7 天）→ **认领后重读 PG 实况与该作者双向拉黑**（失效/命中拉黑时保留既有 `seen` 语义且不删公共池，顺延尝试本批剩余候选）→ 命中返回脱敏视图。
 
 ### 规则 3：隐私保护的“从匿名内容发起私聊”
 
@@ -231,7 +231,7 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 * 每条会话维护单调递增的 `last_seq`。发消息时在一个 PG 事务内执行：
 1. `UPDATE conversations SET last_seq = last_seq + 1, ... WHERE id = ? RETURNING last_seq`（利用行锁防并发序号冲突）。
 2. 结合 `client_msg_id` 幂等写入 `messages` 表。
-3. 事务提交后通过 `RealtimePusher` 推送在线 WS；若对方不在线则投递离线 Push 队列。
+3. 事务提交后经 `chat-realtime` 异步投递（`RealtimePusher` 对回环发布不做在线探测，见[实时通信规范](docs/specs/02-realtime.md)）；离线 Push（`push-high`）待 Notification 里程碑实现。
 4. 客户端重连或弱网丢帧时，统一调 `GET /v1/conversations/{id}/messages?after_seq=N` 补齐。
 
 
@@ -261,7 +261,7 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | **Identity** | `banned_identity_markers` | 跨注销保留的第三方身份封禁标记 |
 | **Identity** | `personas` | 本人常驻与一次性分身 |
 | **Identity** | `user_refresh_tokens` | 站内会话与 Refresh Token 轮换、吊销 |
-| **Identity** | `user_push_devices` | 用户与推送设备的关联 |
+| **Identity** | `user_push_devices` | 用户与推送设备按 `(device_id, vendor)` 及认证会话 `session_id` 关联（详见 Identity 规范） |
 | **Can** | `seas` | `id (SMALLINT)`, `slug (UNIQUE)`, `name`, `warning_banner`, `allow_real_only`, `sort_order` |
 | **Can** | `cans` | `id`, `sea_id`, `author_user_id`（跨模块逻辑标识，身份唯一来源见 can_participants）, `content`, `visibility (PUBLIC/PRIVATE/SHADOW_HIDDEN/DELETED)`, `allow_comment`, `show_guardian`, `reply_count`, `like_count`, `created_at`, `updated_at`；媒体直传接入时再迁移 `media_items` |
 | **Can** | `can_participants` | `PK(can_id, user_id)`, `scoped_token (CHAR 16)`, `identity_mode`, `persona_id`；楼主由 `cans.author_user_id` 匹配推导，不落冗余标记 |

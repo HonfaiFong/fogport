@@ -110,7 +110,7 @@ docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman 
 | --- | --- | --- |
 | `webman` | event (libevent) | 主 HTTP 服务，高频 CRUD |
 | `plugin.webman.push.server` | event | 单进程 WS 长连接（8788），内部 HTTP 推送接口仅绑定回环地址 |
-| `consumer_fast` | event | 消费 `push-high` 队列：离线推送，秒级送达 |
+| `consumer_fast` | event | 消费 `chat-realtime`（实时提醒）与 `push-high`（离线推送，待 Notification 里程碑）；默认需开启 `QUEUE_FAST_ENABLED=true` |
 | `consumer_slow` | event | 消费 `moderation-normal` / `cleanup-low` 队列：三方内容机审、RustFS 媒体清理 |
 | `crontab` | event | 定时清理失效会话、修剪捞罐池 |
 | `monitor` | event | 开发期文件热重载（`APP_ENV=production` 自动关闭） |
@@ -118,7 +118,7 @@ docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman 
 ## 技术要点
 
 - **运行框架**：Webman（Workerman，Event 常驻内存）；业务层统一 Laravel 风格，见 `PROJECT_SPEC.md` 3.3
-- **ORM**：`illuminate/database`（Laravel 风格），查询构造器 `DB::table()`、Eloquent、`DB::transaction()`，在 `app/bootstrap/Database.php` 启动
+- **ORM**：`illuminate/database`（Laravel 风格），业务读写经 Eloquent 模型（`Model::query()`）、`DB::transaction()` 与 `DB::afterCommit()` 访问 PostgreSQL（禁止 `DB::table()` 与业务原生 SQL），在 `app/bootstrap/Database.php` 启动
 - **请求校验**：`illuminate/validation` 声明式验证器，统一入口 `app/support/Http/Validator.php`（严格类型规则 + 字段白名单）
 - **依赖注入**：`Illuminate\Container\Container` 全站唯一容器（`config/container.php`），控制器构造函数自动注入；无状态单例 `singleton`，请求级 `bind`
 - **主键**：UUIDv7，应用层生成（`app/support/UuidV7.php`），防枚举泄漏
