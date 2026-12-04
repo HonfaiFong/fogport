@@ -71,8 +71,9 @@ jobs:
         shell: bash
         run: |
           # The Webman Composer install hook regenerates these entry points.
-          git restore --worktree -- start.php windows.php
+          git restore --worktree -- start.php windows.php webman
           git ls-files -z -- '*.php' | xargs -0 -n 1 php -l
+          php -l webman
 
       - name: Run unit tests
         run: vendor/bin/phpunit --testsuite Unit
@@ -88,3 +89,6 @@ jobs:
           IDENTITY_TEST_REDIS_HOST: 127.0.0.1
           IDENTITY_TEST_REDIS_PORT: '6379'
           IDENTITY_TEST_REDIS_DB: '15'
+
+      - name: Verify entry points unchanged
+        run: git diff --exit-code -- start.php windows.php webman
