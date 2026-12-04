@@ -4,16 +4,16 @@ chdir(__DIR__);
 require_once __DIR__ . '/vendor/autoload.php';
 
 /**
- * 生产配置预检（只在真正会启动 Worker 的 start / restart 执行一次）：
- * APP_ENV=production 且配置无效时，在进入 Workerman 主循环之前以非零状态退出——
- * 否则守卫只在每个子进程内拒绝，主进程会不断重启失败子进程，容器表现为 running
- * 的假就绪。
+ * 生产配置预检（在启动或重载 Worker 的 start / restart / reload 执行一次）：
+ * APP_ENV=production 且配置无效时，在进入 Workerman 主循环或向运行中主进程发
+ * 重载信号之前以非零状态退出——否则守卫只在子进程内拒绝，新拉起的工作进程会崩溃
+ * 循环，容器表现为假就绪或重载中断服务，且异常原文可能落入 workerman.log。
  *
- * 非启动命令（status / stop / reload / connections 等）不加载 .env 与全量业务配置，
- * 直接读取不依赖 dotenv 的 config/app.php（时区）与 config/server.php（pid_file、
- * status_file、log_file、stdout_file、stop_timeout）并交由 Workerman::runAll()
- * 原生命令解析管理实例，确保即使 .env 随后损坏或不再合规，运行中的主实例仍可被
- * 正常查询、重载与停止，且不会透出任何配置原文。
+ * 预检通过后仅 start / restart 进入 support\App::run() 启动应用；reload 与
+ * status / stop / connections 一样进入底层 Workerman::runAll() 管理路径，仅读取
+ * 不依赖 dotenv 的 config/app.php（时区）与 config/server.php（pid_file、
+ * status_file、log_file、stdout_file、stop_timeout），确保只读查询与停止在损坏
+ * .env 时仍可用，且不手发信号或复制框架命令解析。兼容选项排在命令前的语法（如 -g reload）。
  *
  * 输出纪律：守卫的字段级清单确认不含配置值，可原样输出；除此之外的解析 / 加载
  * 失败（如 .env 格式错误，异常原文可能带出配置内容）只输出固定诊断文本。
@@ -27,7 +27,7 @@ foreach (array_slice($argv ?? [], 1) as $arg) {
     }
 }
 
-if (in_array($command, ['start', 'restart'], true)) {
+if (in_array($command, ['start', 'restart', 'reload'], true)) {
     try {
         if (class_exists(Dotenv\Dotenv::class) && is_file(__DIR__ . '/.env')) {
             Dotenv\Dotenv::createUnsafeMutable(__DIR__)->load();
@@ -42,11 +42,13 @@ if (in_array($command, ['start', 'restart'], true)) {
         exit(1);
     } catch (Throwable) {
         // 解析 / 加载失败的异常原文可能携带配置内容，只输出固定诊断
-        fwrite(STDERR, "启动预检失败：无法解析或加载 .env / 配置（为避免泄露配置原文，详情不随命令输出），已中止启动。" . PHP_EOL);
+        fwrite(STDERR, "配置预检失败：无法解析或加载 .env / 配置，已中止本次操作。" . PHP_EOL);
 
         exit(1);
     }
+}
 
+if (in_array($command, ['start', 'restart'], true)) {
     /** @noinspection PhpUnhandledExceptionInspection 启动异常由 PHP CLI 输出并返回失败。 */
     support\App::run();
     return;
