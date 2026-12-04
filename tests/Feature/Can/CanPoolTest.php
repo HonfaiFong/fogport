@@ -15,6 +15,7 @@ use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\Modules\Safety\Service\ReportService;
 use app\Modules\Safety\Service\TargetRegistry;
+use app\process\Crontab;
 use app\support\UuidV7;
 use ArrayObject;
 use Illuminate\Redis\Connections\PhpRedisConnection;
@@ -1150,6 +1151,257 @@ final class CanPoolTest extends CanTestCase
         $this->pool->pruneAndRestore();
 
         $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $old['id']]), '窗口外变更不恢复');
+    }
+
+    /** 短批认领后候选在 PG 失效时，不因 poolEndedHere 直接返回 null，而是继续尝试同批剩余候选 */
+    public function testPickRetriesRemainingCandidatesInShortBatchWhenClaimedCanBecomesInvalid(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $invalidated = $this->cans->createCan($author['id'], 1, '认领瞬间失效的罐', 'REAL', null)['id'];
+        $fallback = $this->cans->createCan($author['id'], 1, '同批剩余合法罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+
+        $state = new ArrayObject(['calls' => 0]);
+        $pool = new readonly class($this->facade, Container::get(SafetyFacadeInterface::class), 3, 3, 604800, 5, 120, $invalidated, $state) extends CanPool {
+            public function __construct(
+                IdentityFacadeInterface $identity,
+                SafetyFacadeInterface $safety,
+                int $candidateBatch,
+                int $candidateBatches,
+                int $seenTtlSeconds,
+                int $keepTop,
+                int $restoreWindowMinutes,
+                private string $invalidatedId,
+                private ArrayObject $state,
+            ) {
+                parent::__construct($identity, $safety, $candidateBatch, $candidateBatches, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
+            }
+
+            protected function claimCandidates($redis, string $seenKey, array $candidates): string
+            {
+                $this->state['calls'] = $this->state['calls'] + 1;
+                if ($this->state['calls'] === 1) {
+                    $claimed = parent::claimCandidates($redis, $seenKey, [$this->invalidatedId]);
+                    // 模拟批复核与认领重读之间的并发隐藏
+                    DB::table('cans')->where('id', $this->invalidatedId)->update(['visibility' => Can::VISIBILITY_PRIVATE]);
+
+                    return $claimed;
+                }
+
+                return parent::claimCandidates($redis, $seenKey, $candidates);
+            }
+        };
+
+        $picked = $pool->pick($reader['id'], 1);
+
+        $this->assertNotNull($picked, '短批内首个候选失效后必须继续尝试该批剩余候选');
+        $this->assertSame($fallback, $picked['id']);
+        $this->assertSame(2, $state['calls']);
+        $seen = (array) $redis->command('sMembers', [CanPool::seenKey($reader['id'])]);
+        $this->assertEqualsCanonicalizing([$invalidated, $fallback], array_values($seen), '保留已认领的 seen 语义');
+    }
+
+    /** 批过滤后、认领重读前出现双向拉黑竞态：不投递被拉黑候选、不删公共池，并继续尝试同批剩余候选 */
+    public function testPickRetriesRemainingCandidatesAndKeepsPublicPoolWhenMutualBlockRacesAfterBatchFilter(): void
+    {
+        $authorA = $this->makeCanUser();
+        $authorB = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $otherReader = $this->makeCanUser();
+        $blockedCan = $this->cans->createCan($authorA['id'], 1, '竞态拉黑作者的罐', 'REAL', null)['id'];
+        $goodCan = $this->cans->createCan($authorB['id'], 1, '同批未拉黑作者的罐', 'REAL', null)['id'];
+        $redis = IdentityTestApp::redis();
+
+        $state = new ArrayObject(['calls' => 0]);
+        $blocks = $this->blocks;
+        $pool = new readonly class($this->facade, Container::get(SafetyFacadeInterface::class), 3, 3, 604800, 5, 120, $blockedCan, $authorA['id'], $reader['id'], $blocks, $state) extends CanPool {
+            public function __construct(
+                IdentityFacadeInterface $identity,
+                SafetyFacadeInterface $safety,
+                int $candidateBatch,
+                int $candidateBatches,
+                int $seenTtlSeconds,
+                int $keepTop,
+                int $restoreWindowMinutes,
+                private string $blockedCanId,
+                private string $authorAId,
+                private string $readerId,
+                private \app\Modules\Safety\Service\BlockService $blocks,
+                private ArrayObject $state,
+            ) {
+                parent::__construct($identity, $safety, $candidateBatch, $candidateBatches, $seenTtlSeconds, $keepTop, $restoreWindowMinutes);
+            }
+
+            protected function claimCandidates($redis, string $seenKey, array $candidates): string
+            {
+                $this->state['calls'] = $this->state['calls'] + 1;
+                if ($this->state['calls'] === 1) {
+                    $claimed = parent::claimCandidates($redis, $seenKey, [$this->blockedCanId]);
+                    // 模拟在批复核通过后、认领后重读之前，作者对拉黑发起人建立拉黑关系
+                    $this->blocks->blockUsersInternal($this->authorAId, $this->readerId, 'CAN', '一条罐头');
+
+                    return $claimed;
+                }
+
+                return parent::claimCandidates($redis, $seenKey, $candidates);
+            }
+        };
+
+        $picked = $pool->pick($reader['id'], 1);
+
+        $this->assertNotNull($picked, '双向拉黑竞态命中的候选应跳过并继续尝试同批剩余候选');
+        $this->assertSame($goodCan, $picked['id']);
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $blockedCan]), '不得因单用户拉黑删除公共候选池成员');
+
+        // 未被拉黑的其他用户仍可捞到该公共候选
+        $otherPickedIds = [];
+        while (($item = $this->pool->pick($otherReader['id'], 1)) !== null) {
+            $otherPickedIds[] = $item['id'];
+        }
+        $this->assertContains($blockedCan, $otherPickedIds);
+    }
+
+    /** 逐海先恢复再修剪且按海隔离失败；Crontab 按汇总区分成功 / 部分失败 / 失败，日志仅记海 ID、阶段与脱敏异常类别 */
+    public function testPruneAndRestoreIsolatesSeaFailuresAndCrontabSummarizesOutcomes(): void
+    {
+        $author = $this->makeCanUser();
+        $redis = IdentityTestApp::redis();
+        for ($i = 0; $i < 8; $i++) {
+            $redis->command('zAdd', ['sea:pool:1', (float) $i, 'junk-1-' . $i]);
+            $redis->command('zAdd', ['sea:pool:2', (float) $i, 'junk-2-' . $i]);
+        }
+        $recent1 = $this->cans->createCan($author['id'], 1, '海1近期罐', 'REAL', null)['id'];
+        $recent2 = $this->cans->createCan($author['id'], 2, '海2近期罐', 'REAL', null)['id'];
+        $redis->command('zRem', ['sea:pool:1', $recent1]);
+        $redis->command('zRem', ['sea:pool:2', $recent2]);
+
+        HttpKernel::boot();
+        $logs = InterceptLogs::default();
+        $real = \support\Redis::instance()->connection('default');
+        $container = Container::instance();
+        $originalPool = $container->make(CanPool::class);
+
+        try {
+            // 1) 部分失败：sea 1 在 prune 阶段返回 false，sea 2 仍照常先恢复后修剪至 keepTop=5
+            $logs->reset();
+            $container->instance(CanPool::class, $this->pool);
+            $partialRedis = new class($real) extends PhpRedisConnection {
+                public function __construct($real)
+                {
+                    parent::__construct($real->client());
+                }
+
+                public function command($method, array $parameters = [])
+                {
+                    if (strtolower($method) === 'zremrangebyrank' && ($parameters[0] ?? null) === 'sea:pool:1') {
+                        return false;
+                    }
+
+                    return parent::command($method, $parameters);
+                }
+            };
+            Context::set('redis.connections.default', $partialRedis);
+            try {
+                $summary = Crontab::runCanPoolMaintenance();
+            } finally {
+                Context::set('redis.connections.default', null);
+            }
+            $this->assertSame('partial_failure', $summary['status']);
+            $this->assertSame(2, $summary['total_seas']);
+            $this->assertSame(1, $summary['succeeded']);
+            $this->assertSame(1, $summary['failed']);
+            $this->assertSame([['sea_id' => 1, 'stage' => 'prune', 'exception' => RuntimeException::class]], $summary['failures']);
+            $this->assertSame(5, (int) $redis->command('zCard', ['sea:pool:2']), 'sea 1 失败不得阻断 sea 2 修剪');
+            $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:2', $recent2]), 'sea 2 近期罐已恢复');
+            $this->assertTrue($logs->hasWarningThatContains('can pool maintenance partially failed'));
+            $this->assertTrue($logs->hasWarningThatContains('can pool sea maintenance failed'));
+
+            // 2) 全失败：sea 1 在 restore 抛带敏感字异常，sea 2 在 prune 返回 false；日志不泄露异常原文
+            $logs->reset();
+            $failPool = new readonly class($this->facade, Container::get(SafetyFacadeInterface::class), 200, 3, 604800, 5, 120) extends CanPool {
+                protected function resyncRecent(int $seaId, CarbonImmutable $since): int
+                {
+                    if ($seaId === 1) {
+                        throw new RuntimeException('secret-dsn-pg-host-leak');
+                    }
+
+                    return parent::resyncRecent($seaId, $since);
+                }
+            };
+            $container->instance(CanPool::class, $failPool);
+            $pruneFailSea2 = new class($real) extends PhpRedisConnection {
+                public function __construct($real)
+                {
+                    parent::__construct($real->client());
+                }
+
+                public function command($method, array $parameters = [])
+                {
+                    if (strtolower($method) === 'zremrangebyrank' && ($parameters[0] ?? null) === 'sea:pool:2') {
+                        return false;
+                    }
+
+                    return parent::command($method, $parameters);
+                }
+            };
+            Context::set('redis.connections.default', $pruneFailSea2);
+            try {
+                $summary = Crontab::runCanPoolMaintenance();
+            } finally {
+                Context::set('redis.connections.default', null);
+            }
+            $this->assertSame('failed', $summary['status']);
+            $this->assertSame(0, $summary['succeeded']);
+            $this->assertSame(2, $summary['failed']);
+            $this->assertSame([
+                ['sea_id' => 1, 'stage' => 'restore', 'exception' => RuntimeException::class],
+                ['sea_id' => 2, 'stage' => 'prune', 'exception' => RuntimeException::class],
+            ], $summary['failures']);
+            $this->assertTrue($logs->hasErrorThatContains('can pool maintenance failed'));
+            foreach ($logs->getRecords() as $record) {
+                $payload = is_object($record) && method_exists($record, 'toArray') ? $record->toArray() : $record;
+                $this->assertStringNotContainsString('secret-dsn-pg-host-leak', json_encode($payload, JSON_UNESCAPED_UNICODE));
+            }
+
+            // 3) 成功：两海均完成恢复并修剪到 keepTop=5
+            $logs->reset();
+            $container->instance(CanPool::class, $this->pool);
+            $summary = Crontab::runCanPoolMaintenance();
+            $this->assertSame('success', $summary['status']);
+            $this->assertSame(2, $summary['succeeded']);
+            $this->assertSame(0, $summary['failed']);
+            $this->assertSame(5, (int) $redis->command('zCard', ['sea:pool:1']));
+            $this->assertSame(5, (int) $redis->command('zCard', ['sea:pool:2']));
+            $this->assertTrue($logs->hasInfoThatContains('can pool maintenance completed'));
+        } finally {
+            $container->instance(CanPool::class, $originalPool);
+        }
+    }
+
+    /** 超出默认 120 分钟恢复窗口且候选池丢失时，pruneAndRestore 不恢复，必须通过 can:rebuild-pool --sea=ID 重跑 */
+    public function testRebuildRecoversChangesOutsideRestoreWindow(): void
+    {
+        $author = $this->makeCanUser();
+        $reader = $this->makeCanUser();
+        $oldCanId = $this->cans->createCan($author['id'], 1, '超窗历史公开罐', 'REAL', null)['id'];
+        DB::table('cans')->where('id', $oldCanId)->update([
+            'updated_at' => CarbonImmutable::now('UTC')->subMinutes(180)->format('Y-m-d H:i:sP'),
+        ]);
+        $redis = IdentityTestApp::redis();
+        $redis->command('del', ['sea:pool:1']);
+
+        // 120 分钟恢复窗口不会恢复超窗变更
+        $this->assertSame(0, $this->pool->pruneAndRestore());
+        $this->assertSame(0, (int) $redis->command('zScore', ['sea:pool:1', $oldCanId]));
+
+        HttpKernel::boot();
+        $tester = new CommandTester(new CanRebuildPoolCommand());
+        $this->assertSame(Command::SUCCESS, $tester->execute(['--sea' => '1']));
+        $this->assertGreaterThan(0, (float) $redis->command('zScore', ['sea:pool:1', $oldCanId]), '重建命令恢复超窗历史罐头');
+        $this->assertSame(-1, (int) $redis->command('ttl', ['sea:pool:1']));
+        $picked = $this->pool->pick($reader['id'], 1);
+        $this->assertSame($oldCanId, $picked['id'] ?? null);
     }
 
     public function testRebuildSeaIsIdempotentAndPgAuthoritative(): void

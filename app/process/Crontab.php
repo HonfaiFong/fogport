@@ -13,8 +13,9 @@ use Workerman\Crontab\Crontab as WorkermanCrontab;
  * 定时任务进程。
  *
  * 计划任务：
- * - 每小时：修剪 Redis 捞罐池 fogport:sea:pool:{sea_id}，每海保留最高 keep_top 分（默认 5000），
- *   并按 updated_at 恢复「近期变更」罐头投影（CanPool::pruneAndRestore，故障只记日志下周期自愈）；
+ * - 每小时：逐海先按 updated_at 恢复近期变更投影，再修剪保留最高 keep_top 分（默认 5000）；
+ *   按海隔离失败并由 Crontab 汇总区分成功 / 部分失败 / 失败（默认恢复窗口 120 分钟；
+ *   超窗变更或候选池丢失用 php webman can:rebuild-pool [--sea=ID] 重跑）；
  * - 每天 04:15：直接调用 TokenService::pruneStaleSessions() 清理失效会话（批大小 1000、
  *   吊销保留 7 天、过期保留 1 天、单次最多 50 批，均为 TokenService 内置默认值）；
  * - 每分钟：清理闪聊队列 fogport:flash:queue:{tag} 中超时（>30s）的等待节点（待 Chat 里程碑）。
@@ -50,16 +51,48 @@ class Crontab
         });
     }
 
-    /** 每小时修剪捞罐池并恢复近期变更（CanPool 内部兜底，故障可观测不打断进程） */
+    /** 每小时逐海先恢复再修剪捞罐池，按汇总区分成功 / 部分失败 / 失败（日志仅记海 ID、阶段与脱敏异常类别） */
     private function registerCanPoolMaintenance(): void
     {
         new WorkermanCrontab('0 * * * *', static function (): void {
-            try {
-                $restored = Container::get(CanPool::class)->pruneAndRestore();
-                Log::info('can pool maintenance completed', ['restored' => $restored]);
-            } catch (Throwable $e) {
-                Log::error('can pool maintenance failed', ['exception' => $e]);
-            }
+            self::runCanPoolMaintenance();
         });
+    }
+
+    /**
+     * @return array{
+     *     status: 'success'|'partial_failure'|'failed',
+     *     total_seas: int,
+     *     succeeded: int,
+     *     failed: int,
+     *     restored: int,
+     *     failures: list<array{sea_id: int|null, stage: string, exception: class-string}>
+     * }
+     */
+    public static function runCanPoolMaintenance(): array
+    {
+        try {
+            $summary = Container::get(CanPool::class)->pruneAndRestoreWithSummary();
+        } catch (Throwable $e) {
+            $summary = [
+                'status' => 'failed',
+                'total_seas' => 0,
+                'succeeded' => 0,
+                'failed' => 1,
+                'restored' => 0,
+                'failures' => [['sea_id' => null, 'stage' => 'bootstrap', 'exception' => $e::class]],
+            ];
+            Log::error('can pool maintenance failed', $summary);
+
+            return $summary;
+        }
+
+        match ($summary['status']) {
+            'success' => Log::info('can pool maintenance completed', $summary),
+            'partial_failure' => Log::warning('can pool maintenance partially failed', $summary),
+            'failed' => Log::error('can pool maintenance failed', $summary),
+        };
+
+        return $summary;
     }
 }

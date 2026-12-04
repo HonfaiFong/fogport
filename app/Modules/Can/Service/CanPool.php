@@ -231,29 +231,39 @@ LUA;
                 continue;
             }
 
-            // 单次 Lua 顺序 SADD 批内首个未捞 ID：Redis 脚本原子执行，并发下同一候选最多被一个请求认领；
-            // 只有实际认领新项才续期 seen Set。返回 ''（显式耗尽值）= 本批全部已捞过。
-            // 脚本级错误统一失败：phpredis 对 EVAL 错误抛 RedisException（如 WRONGTYPE、
-            // NOPERM），部分驱动返回 false——两者都不允许被误读为「本批已捞过」
-            $claimed = $this->claimCandidates($redis, $seenKey, $candidates);
-            if ($claimed === '' || $claimed === null) {
-                if ($poolEndedHere) {
-                    return null;
+            // 批内剩余候选循环认领：单次 Lua 顺序 SADD 批内首个未捞 ID 并续期 7 天；
+            // 认领后重读 PG 实况（海 / 公开 / 非本人）并复核该作者双向拉黑；
+            // 若该候选已失效或命中拉黑竞态，保留 seen 认领语义、不因单用户拉黑删除公共候选，
+            // 并继续尝试该批剩余候选，全部失败后再按池尾或批次预算（最多 3×200）推进。
+            $remaining = $candidates;
+            while ($remaining !== []) {
+                $claimed = $this->claimCandidates($redis, $seenKey, $remaining);
+                if ($claimed === '') {
+                    break; // 本批剩余合法候选均已被本用户捞过
                 }
-                continue; // 本批全部已捞过：推进下一批
+
+                $can = Can::query()->whereKey($claimed)->first();
+                if ($can !== null
+                    && $can->sea_id === $seaId
+                    && $can->visibility === Can::VISIBILITY_PUBLIC
+                    && $can->author_user_id !== $viewerId
+                    && !$this->safety->isMutuallyBlocked($viewerId, $can->author_user_id)) {
+                    return CanPresenter::renderMany([$can], $this->identity, $viewerId)[0];
+                }
+
+                $nextRemaining = array_values(array_filter(
+                    $remaining,
+                    static fn (string $id): bool => $id !== $claimed,
+                ));
+                if (count($nextRemaining) === count($remaining)) {
+                    break;
+                }
+                $remaining = $nextRemaining;
             }
 
-            $can = Can::query()->whereKey((string) $claimed)->first();
-            if ($can === null || $can->visibility !== Can::VISIBILITY_PUBLIC) {
-                // 认领后候选已不可见（Redis 投影滞后）：若池尾已在本窗口内则确认耗尽，
-                // 否则推进下一批；afterCommit 投影会修正滞后
-                if ($poolEndedHere) {
-                    return null;
-                }
-                continue;
+            if ($poolEndedHere) {
+                return null;
             }
-
-            return CanPresenter::renderMany([$can], $this->identity, $viewerId)[0];
         }
 
         return null; // 批数预算耗尽（默认 3 批 / 600 个窗口位置）：本次请求按候选耗尽处理
@@ -292,36 +302,89 @@ LUA;
     }
 
     /**
-     * Crontab 小时维护：先按 updated_at 恢复近期变更投影（公开 → ZADD 当前分，非公开 → ZREM 清残留），
-     * 再每海修剪低分保留最高 keep_top——顺序必须是「恢复后修剪」，否则恢复会把池顶回容量上限之上。
-     * 任何失败只记日志（异常类别，不落连接异常原文；下个周期自愈），不向上传播打断 Crontab 进程。
+     * Crontab 小时维护：逐海先按 updated_at 恢复近期变更投影（公开 → ZADD 当前分，非公开 → ZREM 清残留），
+     * 再修剪低分保留最高 keep_top；按海隔离失败，单海失败只记该海 ID / 阶段 / 脱敏异常类别，不阻断其他海。
      *
      * @return int 本次恢复投影的罐头数
      */
     public function pruneAndRestore(): int
     {
+        return $this->pruneAndRestoreWithSummary()['restored'];
+    }
+
+    /**
+     * 逐海先恢复再修剪并返回结构化汇总（供 Crontab 区分成功 / 部分失败 / 失败）。
+     *
+     * @return array{
+     *     status: 'success'|'partial_failure'|'failed',
+     *     total_seas: int,
+     *     succeeded: int,
+     *     failed: int,
+     *     restored: int,
+     *     failures: list<array{sea_id: int|null, stage: string, exception: class-string}>
+     * }
+     */
+    public function pruneAndRestoreWithSummary(): array
+    {
         $restored = 0;
+        $succeeded = 0;
+        $failures = [];
+
         try {
             $redis = Redis::connection();
             $since = CarbonImmutable::now('UTC')->subMinutes($this->restoreWindowMinutes);
-            $seaIds = Sea::query()->orderBy('id')->pluck('id');
-
-            foreach ($seaIds as $seaId) {
-                $restored += $this->resyncRecent((int) $seaId, $since);
-            }
-
-            // 恢复之后统一修剪：按分数升序移除头部，保留最高 keep_top 条
-            foreach ($seaIds as $seaId) {
-                // 返回移除条数（0=无可修剪），false 是命令级错误：作为本周期维护失败记 warning（下周期自愈）
-                if ($redis->command('zRemRangeByRank', [self::poolKey((int) $seaId), 0, -($this->keepTop + 1)]) === false) {
-                    throw new RuntimeException('捞罐池修剪失败（Redis 命令错误）');
-                }
-            }
+            $seaIds = Sea::query()->orderBy('id')->pluck('id')->all();
         } catch (Throwable $e) {
-            Log::warning('can pool prune/restore failed', ['exception' => $e::class]);
+            $failure = ['sea_id' => null, 'stage' => 'prepare', 'exception' => $e::class];
+            Log::warning('can pool sea maintenance failed', $failure);
+
+            return [
+                'status' => 'failed',
+                'total_seas' => 0,
+                'succeeded' => 0,
+                'failed' => 1,
+                'restored' => 0,
+                'failures' => [$failure],
+            ];
         }
 
-        return $restored;
+        foreach ($seaIds as $rawSeaId) {
+            $seaId = (int) $rawSeaId;
+            $stage = 'restore';
+            try {
+                $restored += $this->resyncRecent($seaId, $since);
+                $stage = 'prune';
+                // 返回移除条数（0=无可修剪），false 是命令级错误：仅标记本海失败（下海继续、下周期自愈）
+                if ($redis->command('zRemRangeByRank', [self::poolKey($seaId), 0, -($this->keepTop + 1)]) === false) {
+                    throw new RuntimeException('捞罐池修剪失败（Redis 命令错误）');
+                }
+                $succeeded++;
+            } catch (Throwable $e) {
+                $failure = [
+                    'sea_id' => $seaId,
+                    'stage' => $stage,
+                    'exception' => $e::class,
+                ];
+                $failures[] = $failure;
+                Log::warning('can pool sea maintenance failed', $failure);
+            }
+        }
+
+        $failed = count($failures);
+        $status = match (true) {
+            $failed === 0 => 'success',
+            $succeeded > 0 => 'partial_failure',
+            default => 'failed',
+        };
+
+        return [
+            'status' => $status,
+            'total_seas' => count($seaIds),
+            'succeeded' => $succeeded,
+            'failed' => $failed,
+            'restored' => $restored,
+            'failures' => $failures,
+        ];
     }
 
     /**
