@@ -8,7 +8,9 @@ use JsonException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Model\UserPushDevice;
 use app\Modules\Identity\Service\TicketStore;
+use app\Modules\Identity\Service\TokenService;
 use app\support\UuidV7;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
@@ -172,6 +174,38 @@ final class PushDeviceTest extends IdentityTestCase
         ]], $this->facade->getPushDevices($bobId));
     }
 
+    public function testExpiredSessionCleanupCascadesPushDeviceRemovalWithoutDeletingReassignedDevice(): void
+    {
+        $alice1 = $this->registerVia();
+        $aliceId = $alice1['user']['id'];
+        $aliceSid1 = $this->sidOf($alice1);
+        $alice2 = $this->loginVia();
+        $aliceSid2 = $this->sidOf($alice2);
+
+        $this->devices->upsert($aliceId, $aliceSid1, 'ios', 'fcm', 'alice-stale-token', 'alice-only-phone');
+        $this->devices->upsert($aliceId, $aliceSid2, 'android', 'fcm', 'alice-shared-token', 'shared-phone');
+
+        // 同设备切换给 Bob 后，shared-phone 的 session_id 更新为 Bob 的会话；
+        // alice-only-phone 仍绑定 aliceSid1（未调用 logout 的自然过期场景）
+        $bob = $this->registerVia('wechat', 'bob');
+        $bobId = $bob['user']['id'];
+        $bobSid = $this->sidOf($bob);
+        $this->devices->upsert($bobId, $bobSid, 'android', 'fcm', 'bob-token', 'shared-phone');
+
+        // 模拟 Alice 两端自然过期并进入 pruneStaleSessions 删除窗口（expires_at < now - 1 天）
+        DB::table('user_refresh_tokens')->whereIn('id', [$aliceSid1, $aliceSid2])->update([
+            'expires_at' => CarbonImmutable::now('UTC')->subDays(2)->format('Y-m-d H:i:sP'),
+        ]);
+        $pruned = TokenService::pruneStaleSessions();
+
+        $this->assertSame(2, $pruned);
+        $this->assertSame(0, DB::table('user_push_devices')->where('user_id', $aliceId)->count(), '自然过期清理经 ON DELETE CASCADE 清除绑定的推送设备与 token');
+        $this->assertSame([[
+            'platform' => 'android', 'vendor' => 'fcm', 'push_token' => 'bob-token', 'device_id' => 'shared-phone',
+        ]], $this->facade->getPushDevices($bobId), '同设备新账号绑定不受旧账号过期清理级联影响');
+        $this->assertSame(1, self::rowCount('user_push_devices'));
+    }
+
     /** @throws JsonException */
     public function testBanAndAccountDeletionRemovePushDevices(): void
     {
@@ -189,11 +223,21 @@ final class PushDeviceTest extends IdentityTestCase
             403,
         );
 
-        // 账号注销经用户行外键级联清理推送设备行
+        // 账号注销经用户行外键级联清理推送设备行（含存量 session_id=NULL 行）
         $bob = $this->registerVia('wechat', 'bob');
         $bobId = $bob['user']['id'];
         $bobSid = $this->sidOf($bob);
         $this->devices->upsert($bobId, $bobSid, 'ios', 'apns', 'bob-apns', 'iphone');
+        DB::table('user_push_devices')->insert([
+            'id' => UuidV7::generate(),
+            'user_id' => $bobId,
+            'session_id' => null,
+            'platform' => 'android',
+            'vendor' => 'huawei',
+            'push_token' => 'bob-legacy-token',
+            'device_id' => 'bob-legacy-handset',
+            'updated_at' => '2026-12-01 00:00:00+00',
+        ]);
         $reauth = $this->reauthTicket($bob, 'wechat', 'bob', TicketStore::ACTION_DELETE);
         $this->account->delete($bobId, $bobSid, $reauth);
 

@@ -139,8 +139,32 @@ final class MigrationTest extends IdentityTestCase
         /** @noinspection SqlNoDataSourceInspection 由隔离的 PostgreSQL 集成测试执行。 */
         $fk = DB::selectOne("SELECT confdeltype AS type FROM pg_constraint WHERE conname = 'fk_push_devices_session_id'");
         $this->assertNotNull($fk);
-        $this->assertSame('n', $fk->type, 'session_id 外键应为 ON DELETE SET NULL');
+        $this->assertSame('c', $fk->type, 'session_id 外键应为 ON DELETE CASCADE');
         $this->assertNull(DB::table('user_push_devices')->where('id', $legacyDeviceId)->value('session_id'));
+
+        // 验证 ON DELETE CASCADE：删除绑定的会话行会同步级联清理绑定设备，存量 NULL 行保持兼容不动
+        $sessionId = '019a0000-0000-7000-8000-000000000004';
+        $cascadedDeviceId = '019a0000-0000-7000-8000-000000000005';
+        DB::table('user_refresh_tokens')->insert([
+            'id' => $sessionId,
+            'user_id' => $legacyUserId,
+            'token_hash' => hash('sha256', 'legacy-session'),
+            'expires_at' => '2026-12-30 00:00:00+00',
+            'created_at' => '2026-12-01 00:00:00+00',
+        ]);
+        DB::table('user_push_devices')->insert([
+            'id' => $cascadedDeviceId,
+            'user_id' => $legacyUserId,
+            'session_id' => $sessionId,
+            'platform' => 'android',
+            'vendor' => 'fcm',
+            'push_token' => 'cascade-token',
+            'device_id' => 'cascade-handset',
+            'updated_at' => '2026-12-01 00:00:00+00',
+        ]);
+        DB::table('user_refresh_tokens')->where('id', $sessionId)->delete();
+        $this->assertSame(0, DB::table('user_push_devices')->where('id', $cascadedDeviceId)->count());
+        $this->assertSame(1, DB::table('user_push_devices')->where('id', $legacyDeviceId)->count(), '存量 NULL 行不受其他会话删除影响');
 
         self::rollbackTo(20261207010000);
         $this->assertSame(0, self::columnCount('user_push_devices', 'session_id'));

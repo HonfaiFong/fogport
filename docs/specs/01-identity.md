@@ -230,7 +230,7 @@ Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、�
 
 **分身卡**管理视图含 `id, alias_name, avatar_code, mood_tag, is_ephemeral, created_at`。昵称去除首尾空白后为 1–32 字符且需包含可见内容，头像编码和情绪标签可为 `null`，字符串去除首尾空白后须为 1–32 字符。一次性分身以 JSON 布尔值 `is_ephemeral: true` 创建，不计入默认 5 个常驻上限，也不会出现在常驻列表。管理分身或校验发言资格时，访问已删除或他人的分身，以及提交无效 UUID，均返回 404 `PERSONA_NOT_FOUND`。软删除保留分身行供历史展示，账号注销级联删除分身行后，历史内容显示「已注销用户」。
 
-**推送设备**按 `(device_id, vendor)` 原子上报，同时绑定当前登录账号与认证会话 `session_id`（同模块可空外键指向 `user_refresh_tokens.id`，`ON DELETE SET NULL`）；事务内按 `users → user_refresh_tokens → user_push_devices` 锁顺序复核账号活跃与会话有效。切换登录账号后更新同一条记录的 `user_id`、`session_id`、平台、Token 和更新时间。iOS 允许 `apns/fcm`，Android 允许 `fcm/huawei/xiaomi/oppo/vivo/honor`。`push_token`、`device_id` 分别最多 512、128 字符。上报响应只回传设备、平台与厂商。读取可投递设备列表只返回账号活跃且所绑会话仍属于该用户、未吊销、未过期的记录；存量 `session_id IS NULL` 的记录在客户端通过有效会话重新上报前不参与投递；单端退出删除该会话绑定的设备行，全端退出 / 封禁 / 账号注销移除该用户全部绑定。
+**推送设备**按 `(device_id, vendor)` 原子上报，同时绑定当前登录账号与认证会话 `session_id`（同模块可空外键指向 `user_refresh_tokens.id`，`ON DELETE CASCADE`）；事务内按 `users → user_refresh_tokens → user_push_devices` 锁顺序复核账号活跃与会话有效。切换登录账号后更新同一条记录的 `user_id`、`session_id`、平台、Token 和更新时间。iOS 允许 `apns/fcm`，Android 允许 `fcm/huawei/xiaomi/oppo/vivo/honor`。`push_token`、`device_id` 分别最多 512、128 字符。上报响应只回传设备、平台与厂商。读取可投递设备列表只返回账号活跃且所绑会话仍属于该用户、未吊销、未过期的记录；存量 `session_id IS NULL` 的记录兼容保留且在客户端通过有效会话重新上报前不参与投递；单端退出删除该会话绑定的设备行，全端退出 / 封禁 / 账号注销移除该用户全部绑定；自然过期会话经定时清理删除时，经外键 `ON DELETE CASCADE` 自动清理对应设备绑定与 `push_token`，不再长期滞留表内。
 
 限流（`RateLimitMiddleware`，精确滑动窗口，键 `fogport:rl:sliding:auth:{scene}:{key}`）：挑战与凭据交换类接口全部覆盖，按客户端 IP；登录态的敏感操作另按用户计。
 
