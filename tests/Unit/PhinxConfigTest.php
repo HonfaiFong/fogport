@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace tests\Unit;
 
+use Dotenv\Dotenv;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
 /**
  * 论证 Phinx 迁移配置（phinx.php）与业务数据库配置（config/database.php）
@@ -18,8 +20,9 @@ use PHPUnit\Framework\TestCase;
  * 注入的进程环境用于「无 .env 的部署」（此时双侧读取进程环境）；存在 .env 时双侧被
  * 同一份文件覆盖后仍然相等，相等性结论不受影响。
  *
- * 哨兵值断言直接针对 illuminate env()（两入口共用的唯一读值实现），覆盖旧自制实现
- * 会解析错误的值：大写 'NULL'、括号哨兵 '(null)'、成对字面引号。
+ * 哨兵值断言同时覆盖 illuminate env() 与临时隔离目录 + 独立子进程中的实际
+ * config/database.php + phinx.php 双侧转换（不因本地 .env 存在而跳过），涵盖大写 'NULL'、
+ * 括号哨兵 '(null)'、成对字面引号及合成 .env Mutable 覆盖。
  */
 final class PhinxConfigTest extends TestCase
 {
@@ -75,8 +78,8 @@ final class PhinxConfigTest extends TestCase
     {
         // Worker 顺序：Mutable 加载 .env（与框架 bootstrap 一致），再读配置
         self::injectProcessEnv();
-        if (is_file(dirname(__DIR__, 2) . '/.env') && class_exists(Dotenv\Dotenv::class)) {
-            Dotenv\Dotenv::createUnsafeMutable(dirname(__DIR__, 2))->load();
+        if (is_file(dirname(__DIR__, 2) . '/.env') && class_exists(Dotenv::class)) {
+            Dotenv::createUnsafeMutable(dirname(__DIR__, 2))->load();
         }
         ['phinx' => $phinx, 'app' => $app] = self::resolveBoth();
         self::assertSameDatabase($phinx, $app);
@@ -91,9 +94,9 @@ final class PhinxConfigTest extends TestCase
     public function testCliOrderResolvesTheSameDatabase(): void
     {
         self::injectProcessEnv();
-        if (is_file(dirname(__DIR__, 2) . '/.env') && class_exists(Dotenv\Dotenv::class)) {
-            Dotenv\Dotenv::createUnsafeImmutable(dirname(__DIR__, 2))->safeLoad();
-            Dotenv\Dotenv::createUnsafeMutable(dirname(__DIR__, 2))->load();
+        if (is_file(dirname(__DIR__, 2) . '/.env') && class_exists(Dotenv::class)) {
+            Dotenv::createUnsafeImmutable(dirname(__DIR__, 2))->safeLoad();
+            Dotenv::createUnsafeMutable(dirname(__DIR__, 2))->load();
         }
         $app = require dirname(__DIR__, 2) . '/config/database.php';
         $phinx = require dirname(__DIR__, 2) . '/phinx.php';
@@ -131,23 +134,113 @@ final class PhinxConfigTest extends TestCase
         self::assertSame('plain-db-name', env('SENTINEL_PLAIN'));
     }
 
-    /** 无 .env 干扰（注入进程环境）时，应用侧配置文件对哨兵值的实际解析与 env() 一致 */
-    #[RunInSeparateProcess]
-    public function testAppConfigResolvesSentinelsThroughTheSameEnvRead(): void
+    /**
+     * 在临时隔离目录（仅复制 phinx.php 与 config/database.php，无真实 .env）+ 独立 PHP 子进程中
+     * 校验应用侧与 Phinx 侧对哨兵值与成对引号的实际转换，绝不因工作区存在 .env 而跳过。
+     */
+    public function testAppAndPhinxResolveSentinelsConsistentlyInIsolatedProcess(): void
     {
-        // 仅注入：本用例断言的是「读值实现」而非 dotenv 加载；.env 存在时跳过以避免文件覆盖注入
-        if (is_file(dirname(__DIR__, 2) . '/.env')) {
-            self::markTestSkipped('工作区存在 .env（Mutable 加载会覆盖注入值）；哨兵行为由上一用例经 env() 直接锁定');
-        }
-        $injected = self::INJECTED + ['DB_DATABASE' => 'NULL', 'DB_PASSWORD' => "(null)"];
-        foreach ($injected as $key => $value) {
-            putenv("$key=$value");
-            $_ENV[$key] = $value;
-            $_SERVER[$key] = $value;
+        $nullCase = $this->runIsolatedConfigProbe(
+            array_replace(self::INJECTED, [
+                'DB_DATABASE' => 'NULL',
+                'DB_PASSWORD' => '(null)',
+            ]),
+        );
+        self::assertSameDatabase($nullCase['phinx'], $nullCase['app']);
+        self::assertNull($nullCase['app']['connections'][$nullCase['app']['default']]['database'], "'NULL' 经应用配置解析为 null");
+        self::assertNull($nullCase['app']['connections'][$nullCase['app']['default']]['password'], "'(null)' 经应用配置解析为 null");
+        self::assertNull($nullCase['phinx']['environments']['dev']['name'], "'NULL' 经 Phinx 配置解析为 null");
+        self::assertNull($nullCase['phinx']['environments']['dev']['pass'], "'(null)' 经 Phinx 配置解析为 null");
+
+        $quotedCase = $this->runIsolatedConfigProbe(
+            array_replace(self::INJECTED, [
+                'DB_HOST' => "'quoted-literal'",
+                'DB_DATABASE' => 'null',
+                'DB_USERNAME' => '"double-quoted"',
+                'DB_PASSWORD' => '(null)',
+            ]),
+        );
+        self::assertSameDatabase($quotedCase['phinx'], $quotedCase['app']);
+        self::assertSame('quoted-literal', $quotedCase['phinx']['environments']['dev']['host']);
+        self::assertNull($quotedCase['phinx']['environments']['dev']['name']);
+        self::assertSame('double-quoted', $quotedCase['phinx']['environments']['dev']['user']);
+        self::assertNull($quotedCase['phinx']['environments']['dev']['pass']);
+
+        // 存在合成 .env 时：Phinx 与应用同样按 Mutable 覆盖进程环境并转换哨兵（绝不读取工作区真实 .env）
+        $dotEnvOverride = $this->runIsolatedConfigProbe(
+            self::INJECTED,
+            "DB_DATABASE=NULL\nDB_PASSWORD=(null)\nDB_USERNAME='env-quoted'\n",
+        );
+        self::assertSameDatabase($dotEnvOverride['phinx'], $dotEnvOverride['app']);
+        self::assertNull($dotEnvOverride['app']['connections'][$dotEnvOverride['app']['default']]['database']);
+        self::assertNull($dotEnvOverride['phinx']['environments']['dev']['name']);
+        self::assertNull($dotEnvOverride['phinx']['environments']['dev']['pass']);
+        self::assertSame('env-quoted', $dotEnvOverride['phinx']['environments']['dev']['user']);
+    }
+
+    /**
+     * 在干净临时目录复制 phinx.php 与 config/database.php，通过 proc_open 独立进程读取两侧配置。
+     *
+     * @param array<string, string> $env
+     * @return array{phinx: array, app: array}
+     */
+    private function runIsolatedConfigProbe(array $env, ?string $syntheticDotEnv = null): array
+    {
+        $repoRoot = dirname(__DIR__, 2);
+        $sandbox = sys_get_temp_dir() . '/fogport-phinx-test-' . bin2hex(random_bytes(6));
+        if (!mkdir($sandbox . '/config', 0777, true)) {
+            throw new RuntimeException("无法创建隔离测试目录: $sandbox");
         }
 
-        $app = require dirname(__DIR__, 2) . '/config/database.php';
-        self::assertNull($app['connections'][$app['default']]['database'], "'NULL' 经应用配置解析为 null");
-        self::assertNull($app['connections'][$app['default']]['password'], "'(null)' 经应用配置解析为 null");
+        try {
+            copy($repoRoot . '/phinx.php', $sandbox . '/phinx.php');
+            copy($repoRoot . '/config/database.php', $sandbox . '/config/database.php');
+            if ($syntheticDotEnv !== null) {
+                file_put_contents($sandbox . '/.env', $syntheticDotEnv);
+            }
+
+            $autoload = var_export($repoRoot . '/vendor/autoload.php', true);
+            $probe = <<<PHP
+<?php
+require {$autoload};
+\$phinx = require __DIR__ . '/phinx.php';
+\$app = require __DIR__ . '/config/database.php';
+echo json_encode(['phinx' => \$phinx, 'app' => \$app], JSON_THROW_ON_ERROR);
+PHP;
+            file_put_contents($sandbox . '/probe.php', $probe);
+
+            $childEnv = array_merge(
+                ['PATH' => (string) (getenv('PATH') ?: '/usr/local/bin:/usr/bin:/bin')],
+                $env,
+            );
+            $process = proc_open(
+                [PHP_BINARY, $sandbox . '/probe.php'],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                $sandbox,
+                $childEnv,
+            );
+            if (!is_resource($process)) {
+                throw new RuntimeException('无法启动独立 PHP 进程读取 Phinx 与业务配置');
+            }
+            fclose($pipes[0]);
+            $stdout = stream_get_contents($pipes[1]);
+            $stderr = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exitCode = proc_close($process);
+            self::assertSame(0, $exitCode, "独立配置探针退出非零: $stderr");
+
+            return json_decode((string) $stdout, true, 512, JSON_THROW_ON_ERROR);
+        } finally {
+            foreach (['probe.php', '.env', 'phinx.php', 'config/database.php'] as $rel) {
+                $path = $sandbox . '/' . $rel;
+                if (is_file($path)) {
+                    @unlink($path);
+                }
+            }
+            @rmdir($sandbox . '/config');
+            @rmdir($sandbox);
+        }
     }
 }
