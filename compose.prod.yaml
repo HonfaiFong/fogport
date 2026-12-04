@@ -26,7 +26,7 @@ services:
       dockerfile: docker/php/Dockerfile
       args:
         BUILD_ENV: prod
-    image: fogport-php:8.3
+    image: ${FOGPORT_APP_IMAGE:-fogport-php:8.3}
     working_dir: /app
     command: ["php", "webman", "migrate"]
     environment:

@@ -6,12 +6,15 @@ cd "$ROOT_DIR"
 
 DEV_PROJECT="fogport-smoke-dev-$$"
 PROD_PROJECT="fogport-smoke-prod-$$"
+SMOKE_DEV_IMAGE="fogport-smoke-dev:$$"
+SMOKE_PROD_IMAGE="fogport-smoke-prod:$$"
 
 compose_down() {
     local project="$1"
     local overlay="$2"
     DB_HOST=postgres DB_DATABASE=fogport_smoke DB_USERNAME=fogport DB_PASSWORD=smoke_cleanup_pwd \
     REDIS_HOST=redis REDIS_PASSWORD=smoke_cleanup_pwd \
+    FOGPORT_DEV_IMAGE="$SMOKE_DEV_IMAGE" FOGPORT_APP_IMAGE="$SMOKE_PROD_IMAGE" \
     docker compose -p "$project" -f compose.yaml -f "$overlay" down -v --remove-orphans >/dev/null 2>&1 || true
 }
 
@@ -19,6 +22,7 @@ cleanup() {
     set +e
     compose_down "$DEV_PROJECT" compose.dev.yaml
     compose_down "$PROD_PROJECT" compose.prod.yaml
+    docker image rm -f "$SMOKE_DEV_IMAGE" "$SMOKE_PROD_IMAGE" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -37,13 +41,45 @@ wait_http_404() {
     local attempts=30
     for _ in $(seq 1 "$attempts"); do
         local body
-        body="$(curl -sS "$url" 2>/dev/null || true)"
+        body="$(curl -sS --connect-timeout 2 --max-time 5 "$url" 2>/dev/null || true)"
         if [[ "$body" == *'"code":10004'* ]]; then
             return 0
         fi
         sleep 1
     done
     echo "HTTP endpoint did not return expected 404 JSON envelope at $url" >&2
+    return 1
+}
+
+probe_refresh_pg_redis() {
+    local url="$1"
+    curl -sS --connect-timeout 2 --max-time 5 \
+        -X POST \
+        -H 'Content-Type: application/json' \
+        -H "X-Forwarded-For: 198.51.100.$((RANDOM % 200 + 10))" \
+        -d '{"refresh_token":"smoke-nonexistent-refresh-token"}' \
+        "$url" 2>/dev/null || true
+}
+
+wait_pg_redis_reconnect() {
+    local url="$1"
+    local attempts=20
+    local consecutive_ok=0
+    # 覆盖全部 HTTP Worker（默认 4 进程）：连续 8 次返回业务 401（code 20004）确认连接恢复
+    for _ in $(seq 1 "$attempts"); do
+        local body
+        body="$(probe_refresh_pg_redis "$url")"
+        if [[ "$body" == *'"code":20004'* ]]; then
+            consecutive_ok=$((consecutive_ok + 1))
+            if (( consecutive_ok >= 8 )); then
+                return 0
+            fi
+        else
+            consecutive_ok=0
+            sleep 1
+        fi
+    done
+    echo "App workers did not recover PG+Redis connectivity at $url" >&2
     return 1
 }
 
@@ -78,22 +114,40 @@ DEV_REDIS_PORT="$(pick_free_port)"
 PROD_HTTP_PORT="$(pick_free_port)"
 PROD_WS_PORT="$(pick_free_port)"
 
-echo "[1/5] 验证 Compose 默认项目名与叠加配置..."
+echo "[1/5] 验证 Compose 默认项目名、镜像标签与隔离 smoke 标签插值..."
 (
     export DB_HOST=postgres DB_DATABASE=fogport_smoke DB_USERNAME=fogport DB_PASSWORD=smoke_dev_pg_pwd_1234567890
     export REDIS_HOST=redis REDIS_PASSWORD=smoke_dev_redis_pwd_1234567890
+
     dev_cfg="$(docker compose -f compose.yaml -f compose.dev.yaml config)"
+    dev_images="$(docker compose -f compose.yaml -f compose.dev.yaml config --images)"
     grep -q '^name: fogport-dev$' <<<"$dev_cfg"
     grep -q 'image: fogport-php:8.3-dev' <<<"$dev_cfg"
     grep -q 'BUILD_ENV: dev' <<<"$dev_cfg"
+    grep -qx 'fogport-php:8.3-dev' <<<"$dev_images"
 
     prod_cfg="$(docker compose -f compose.yaml -f compose.prod.yaml config)"
+    prod_images="$(docker compose -f compose.yaml -f compose.prod.yaml config --images)"
     grep -q '^name: fogport$' <<<"$prod_cfg"
-    grep -q 'image: fogport-php:8.3' <<<"$prod_cfg"
+    [[ "$(grep -c 'image: fogport-php:8.3$' <<<"$prod_cfg")" -eq 2 ]] || {
+        echo "Default prod app and migrate must share fogport-php:8.3" >&2
+        exit 1
+    }
+    grep -qx 'fogport-php:8.3' <<<"$prod_images"
+
+    smoke_dev_images="$(FOGPORT_DEV_IMAGE="$SMOKE_DEV_IMAGE" docker compose -p "$DEV_PROJECT" -f compose.yaml -f compose.dev.yaml config --images)"
+    smoke_prod_images="$(FOGPORT_APP_IMAGE="$SMOKE_PROD_IMAGE" docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml config --images)"
+    grep -qx "$SMOKE_DEV_IMAGE" <<<"$smoke_dev_images"
+    grep -qx "$SMOKE_PROD_IMAGE" <<<"$smoke_prod_images"
+    if grep -qE '^fogport-php:8\.3(-dev)?$' <<<"${smoke_dev_images}"$'\n'"${smoke_prod_images}"; then
+        echo "Smoke config must not reference global fogport-php tags" >&2
+        exit 1
+    fi
 )
 
-echo "[2/5] Dev 空环境 + 空 vendor 卷 smoke（项目 $DEV_PROJECT）..."
+echo "[2/5] Dev 空环境 + 空 vendor 卷 smoke（项目 $DEV_PROJECT，镜像 $SMOKE_DEV_IMAGE）..."
 (
+    export FOGPORT_DEV_IMAGE="$SMOKE_DEV_IMAGE"
     export APP_ENV=local
     export APP_DEBUG=true
     export APP_HTTP_PORT="$DEV_HTTP_PORT"
@@ -124,8 +178,9 @@ echo "[2/5] Dev 空环境 + 空 vendor 卷 smoke（项目 $DEV_PROJECT）..."
 )
 compose_down "$DEV_PROJECT" compose.dev.yaml
 
-echo "[3/5] Prod 启动守卫失败阻止 migrate 与 app 启动..."
+echo "[3/5] Prod 启动守卫失败阻止 migrate 与 app 启动（镜像 $SMOKE_PROD_IMAGE）..."
 (
+    export FOGPORT_APP_IMAGE="$SMOKE_PROD_IMAGE"
     export APP_ENV=production
     export APP_DEBUG=false
     export APP_HTTP_PORT="$PROD_HTTP_PORT"
@@ -150,6 +205,17 @@ echo "[3/5] Prod 启动守卫失败阻止 migrate 与 app 启动..."
         echo "Expected ProductionGuard failure in migrate to abort compose up" >&2
         exit 1
     fi
+    migrate_cid="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml ps -aq migrate)"
+    migrate_exit="$(docker inspect -f '{{.State.ExitCode}}' "$migrate_cid")"
+    migrate_logs="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml logs --no-color migrate 2>&1 || true)"
+    [[ "$migrate_exit" != "0" ]] || {
+        echo "Expected migrate non-zero exit code on ProductionGuard failure, got $migrate_exit" >&2
+        exit 1
+    }
+    grep -qE 'ProductionGuard|PUSH_APP_SECRET' <<<"$migrate_logs" || {
+        echo "Expected ProductionGuard / PUSH_APP_SECRET error in migrate logs, got: $migrate_logs" >&2
+        exit 1
+    }
     running_services="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml ps --status running --services)"
     if grep -qx 'app' <<<"$running_services"; then
         echo "app must not start when migrate fails ProductionGuard" >&2
@@ -158,8 +224,9 @@ echo "[3/5] Prod 启动守卫失败阻止 migrate 与 app 启动..."
 )
 compose_down "$PROD_PROJECT" compose.prod.yaml
 
-echo "[4/5] Prod 迁移失败阻止 app 启动..."
+echo "[4/5] Prod 迁移失败阻止 app 启动（验证 SQL 报错退出）..."
 (
+    export FOGPORT_APP_IMAGE="$SMOKE_PROD_IMAGE"
     export APP_ENV=production
     export APP_DEBUG=false
     export APP_HTTP_PORT="$PROD_HTTP_PORT"
@@ -187,6 +254,17 @@ echo "[4/5] Prod 迁移失败阻止 app 启动..."
         echo "Expected SQL migration failure to abort compose up" >&2
         exit 1
     fi
+    migrate_cid="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml ps -aq migrate)"
+    migrate_exit="$(docker inspect -f '{{.State.ExitCode}}' "$migrate_cid")"
+    migrate_logs="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml logs --no-color migrate 2>&1 || true)"
+    [[ "$migrate_exit" != "0" ]] || {
+        echo "Expected migrate non-zero exit code on SQL migration failure, got $migrate_exit" >&2
+        exit 1
+    }
+    grep -qiE '42P07|already exists|relation "users"' <<<"$migrate_logs" || {
+        echo "Expected duplicate table SQL error in migrate logs, got: $migrate_logs" >&2
+        exit 1
+    }
     running_services="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml ps --status running --services)"
     if grep -qx 'app' <<<"$running_services"; then
         echo "app must not start when database migration fails" >&2
@@ -195,8 +273,9 @@ echo "[4/5] Prod 迁移失败阻止 app 启动..."
 )
 compose_down "$PROD_PROJECT" compose.prod.yaml
 
-echo "[5/5] Prod 完整启动、端口暴露、reload 预检与重建 app 数据持久化..."
+echo "[5/5] Prod 完整启动、端口暴露、reload 预检、重建持久化与依赖恢复重连演练..."
 (
+    export FOGPORT_APP_IMAGE="$SMOKE_PROD_IMAGE"
     export APP_ENV=production
     export APP_DEBUG=false
     export APP_HTTP_PORT="$PROD_HTTP_PORT"
@@ -277,6 +356,22 @@ echo "[5/5] Prod 完整启动、端口暴露、reload 预检与重建 app 数据
         echo "Expected redis key to persist after app recreate, got $redis_val" >&2
         exit 1
     fi
+
+    # 依赖恢复后应用重连演练（不重建 app）：重启 PG + Redis，验证同 app 容器恢复 PG+Redis 业务查询
+    recreated_app_cid="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml ps -q app)"
+    before_reconnect="$(probe_refresh_pg_redis "http://127.0.0.1:${PROD_HTTP_PORT}/v1/auth/refresh")"
+    [[ "$before_reconnect" == *'"code":20004'* ]] || {
+        echo "Expected pre-restart PG+Redis probe to return TOKEN_REVOKED (20004), got: $before_reconnect" >&2
+        exit 1
+    }
+    docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml restart postgres redis >/dev/null
+    docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml up -d --no-recreate --wait postgres redis >/dev/null
+    wait_pg_redis_reconnect "http://127.0.0.1:${PROD_HTTP_PORT}/v1/auth/refresh"
+    after_reconnect_cid="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml ps -q app)"
+    [[ "$recreated_app_cid" == "$after_reconnect_cid" ]] || {
+        echo "app container must not be recreated during dependency reconnect drill" >&2
+        exit 1
+    }
 )
 
 echo "Compose empty-env smoke PASSED."
