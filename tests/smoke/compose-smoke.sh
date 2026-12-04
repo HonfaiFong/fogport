@@ -173,7 +173,7 @@ echo "[1/5] 验证 Compose 默认项目名、镜像标签与隔离 smoke 标签�
     fi
 )
 
-echo "[2/5] Dev 空环境 + 空 vendor 卷 smoke（项目 $DEV_PROJECT，镜像 $SMOKE_DEV_IMAGE）..."
+echo "[2/5] Dev 空环境 + 空 vendor 卷 smoke（项目 ${DEV_PROJECT}，镜像 ${SMOKE_DEV_IMAGE}）..."
 (
     export FOGPORT_DEV_IMAGE="$SMOKE_DEV_IMAGE"
     export APP_ENV=local
@@ -206,7 +206,7 @@ echo "[2/5] Dev 空环境 + 空 vendor 卷 smoke（项目 $DEV_PROJECT，镜像 
 )
 compose_down "$DEV_PROJECT" compose.dev.yaml
 
-echo "[3/5] Prod 启动守卫失败阻止 migrate 与 app 启动（镜像 $SMOKE_PROD_IMAGE）..."
+echo "[3/5] Prod 启动守卫失败阻止 migrate 与 app 启动（镜像 ${SMOKE_PROD_IMAGE}）..."
 (
     export FOGPORT_APP_IMAGE="$SMOKE_PROD_IMAGE"
     export APP_ENV=production
@@ -387,7 +387,7 @@ echo "[5/5] Prod 完整启动、端口暴露、reload 预检、重建持久化�
 
     # 依赖恢复后应用重连演练（不重建 app）：
     # 1) 正常基准：真实 43 字符不存在 token 走过 Redis 限流与 PG 查询，返回 HTTP 401 + code 20004；
-    # 2) 负对照：仅停 postgres（redis 保持在线），探针不得再返回 401/20004（证明确实依赖 PG）；
+    # 2) 负对照：仅停 postgres（redis 保持在线），探针必须返回 HTTP 500 + code 10006（证明确实依赖 PG）；
     # 3) 恢复：拉起 postgres 并重启 redis，验证同 app 容器重新可用（HTTP 401 + code 20004）。
     recreated_app_cid="$(docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml ps -q app)"
     before_raw="$(probe_refresh_pg_redis "http://127.0.0.1:${PROD_HTTP_PORT}/v1/auth/refresh")"
@@ -401,10 +401,10 @@ echo "[5/5] Prod 完整启动、端口暴露、reload 预检、重建持久化�
     docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml stop postgres >/dev/null
     neg_raw="$(probe_refresh_pg_redis "http://127.0.0.1:${PROD_HTTP_PORT}/v1/auth/refresh")"
     read -r neg_status neg_code <<<"$(parse_probe_response "$neg_raw")"
-    if [[ "$neg_status" == "401" || "$neg_code" == "20004" ]]; then
-        echo "Negative control failed: probe returned 401/20004 while postgres was stopped (status=$neg_status code=$neg_code)" >&2
+    [[ "$neg_status" == "500" && "$neg_code" == "10006" ]] || {
+        echo "Negative control failed: expected HTTP 500 code 10006 while postgres was stopped, got status=$neg_status code=$neg_code raw=$neg_raw" >&2
         exit 1
-    fi
+    }
     echo "  negative control (postgres stopped, redis up): status=$neg_status code=$neg_code"
 
     docker compose -p "$PROD_PROJECT" -f compose.yaml -f compose.prod.yaml start postgres >/dev/null
