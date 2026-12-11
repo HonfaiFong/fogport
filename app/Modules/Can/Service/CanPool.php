@@ -295,6 +295,7 @@ LUA;
     /**
      * 批内候选的原子认领（protected 供测试观察）。
      *
+     * @param \Illuminate\Redis\Connections\Connection $redis Redis 连接（pick 内按操作现取）
      * @param list<string> $candidates 批内通过 PG 复核的候选（乱序）
      * @return string 已认领的候选 ID；'' 表示本批全部已捞过（显式耗尽值）
      * @throws RuntimeException 脚本级错误（统一失败，消息不含地址 / 凭据 / 业务原文）

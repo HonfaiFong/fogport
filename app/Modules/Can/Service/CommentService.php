@@ -6,7 +6,6 @@ namespace app\Modules\Can\Service;
 
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
-use app\Modules\Can\Model\Can;
 use app\Modules\Can\Model\CanParticipant;
 use app\Modules\Can\Model\Comment;
 use app\Modules\Can\Model\Sea;
