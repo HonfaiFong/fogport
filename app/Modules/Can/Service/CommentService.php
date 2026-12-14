@@ -19,6 +19,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use JsonException;
 use Ramsey\Uuid\Uuid;
+use Webman\Event\Event;
 
 /**
  * 评论：单帖身份锁定下的楼层发言、旧→新 keyset 分页与出站白名单。
@@ -90,9 +91,10 @@ final readonly class CommentService
                 throw new BusinessException(ErrorCode::COMMENT_NOT_ALLOWED, '该罐头已关闭评论', 403);
             }
 
-            // 引用必须同罐且当前用户可见 NORMAL，否则 404 COMMENT_NOT_FOUND
+            // 引用必须同罐且当前用户可见 NORMAL，否则 404 COMMENT_NOT_FOUND；返回已验证的目标评论以复用作者
+            $replyTarget = null;
             if ($replyToId !== null) {
-                self::assertReplyTargetVisible($can->id, $replyToId, $userId, $this->safety);
+                $replyTarget = self::assertReplyTargetVisible($can->id, $replyToId, $userId, $this->safety);
             }
 
             // 首条评论锁定全帖身份；已有身份的模式 / 分身必须与本次完全一致
@@ -127,6 +129,36 @@ final readonly class CommentService
             DB::afterCommit(function () use ($can): void {
                 $this->pool->projectById($can->id);
             });
+
+            // 互动通知事件：按接收人矩阵排除内部账号自互动（含同账号不同分身），只捕获规范化标量
+            $actorId = strtolower($userId);
+            $notificationEvent = null;
+            if ($replyTarget !== null) {
+                $recipientId = strtolower($replyTarget->author_user_id);
+                if ($recipientId !== $actorId) {
+                    $notificationEvent = ['can.replied', [
+                        'recipient_id' => $recipientId,
+                        'can_id' => strtolower($can->id),
+                        'comment_id' => strtolower($comment->id),
+                        'reply_to_id' => strtolower($replyTarget->id),
+                    ]];
+                }
+            } else {
+                $recipientId = strtolower($can->author_user_id);
+                if ($recipientId !== $actorId) {
+                    $notificationEvent = ['can.commented', [
+                        'recipient_id' => $recipientId,
+                        'can_id' => strtolower($can->id),
+                        'comment_id' => strtolower($comment->id),
+                    ]];
+                }
+            }
+            if ($notificationEvent !== null) {
+                [$eventName, $eventPayload] = $notificationEvent;
+                DB::afterCommit(static function () use ($eventName, $eventPayload): void {
+                    Event::emit($eventName, $eventPayload);
+                });
+            }
 
             return [$comment, $can];
         });
@@ -192,7 +224,7 @@ final readonly class CommentService
     }
 
     /** 父罐可见性裁决已收口到 CanService::lockVisibleCan（与详情 / 共鸣 / Safety 解析同一实现） */
-    private static function assertReplyTargetVisible(string $canId, string $replyToId, string $viewerId, SafetyFacadeInterface $safety): void
+    private static function assertReplyTargetVisible(string $canId, string $replyToId, string $viewerId, SafetyFacadeInterface $safety): Comment
     {
         if (strlen($replyToId) !== 36 || !Uuid::isValid($replyToId)) {
             throw new BusinessException(ErrorCode::COMMENT_NOT_FOUND, '引用的评论不存在', 404);
@@ -204,6 +236,8 @@ final readonly class CommentService
         if ($target->author_user_id !== $viewerId && $safety->isMutuallyBlocked($viewerId, $target->author_user_id)) {
             throw new BusinessException(ErrorCode::COMMENT_NOT_FOUND, '引用的评论不存在', 404);
         }
+
+        return $target;
     }
 
     /**

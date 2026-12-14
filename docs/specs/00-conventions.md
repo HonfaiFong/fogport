@@ -50,6 +50,9 @@ Can 模块的并发约定（发言写路径锁顺序 `users` → `personas` → 
 | `identity.user_sessions_revoked` | `{user_id, sid: null, reason}` | Identity 全端退出、封禁、注销 |
 | `identity.user_deleted` | `{user_id}` | Identity 账号注销提交后；Safety 监听清理双向拉黑 |
 | `safety.content_auto_moderated` | `{target_type, target_id, action}` | Safety 举报达阈值自动处置提交后；Can 监听维护捞罐池投影（CAN 暗隐藏移出、COMMENT 折叠重算父罐） |
+| `can.commented` | `{recipient_id, can_id, comment_id}` | Can 直接评论他人罐头提交后；Notification 监听幂等落库 `CAN_COMMENTED` 并触发在线刷新 |
+| `can.replied` | `{recipient_id, can_id, comment_id, reply_to_id}` | Can 回复他人评论提交后；Notification 监听幂等落库 `COMMENT_REPLIED` 并触发在线刷新 |
+| `can.liked` | `{recipient_id, can_id, actor_id}` | Can 首次有效共鸣他人罐头提交后；Notification 监听幂等落库 `CAN_LIKED` 并触发在线刷新 |
 
 ## 运行时
 

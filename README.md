@@ -110,7 +110,7 @@ docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman 
 | --- | --- | --- |
 | `webman` | event (libevent) | 主 HTTP 服务，高频 CRUD |
 | `plugin.webman.push.server` | event | 单进程 WS 长连接（8788），内部 HTTP 推送接口仅绑定回环地址 |
-| `consumer_fast` | event | 消费 `chat-realtime`（实时提醒）与 `push-high`（离线推送，待 Notification 里程碑）；默认需开启 `QUEUE_FAST_ENABLED=true` |
+| `consumer_fast` | event | 消费 `chat-realtime` 与 `notification-realtime`（WS 实时提醒），预留 `push-high`（离线推送，待后续里程碑）；默认需开启 `QUEUE_FAST_ENABLED=true` |
 | `consumer_slow` | event | 消费 `moderation-normal` / `cleanup-low` 队列：三方内容机审、RustFS 媒体清理 |
 | `crontab` | event | 定时清理失效会话、修剪捞罐池 |
 | `monitor` | event | 开发期文件热重载（`APP_ENV=production` 自动关闭） |

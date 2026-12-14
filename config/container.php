@@ -16,6 +16,8 @@
 
 use app\Modules\Can\Facade\CanChatFacade;
 use app\Modules\Can\Facade\CanChatFacadeInterface;
+use app\Modules\Can\Facade\CanNotificationFacade;
+use app\Modules\Can\Facade\CanNotificationFacadeInterface;
 use app\Modules\Can\Service\CanModerationHandler;
 use app\Modules\Can\Service\CanPool;
 use app\Modules\Can\Service\CanService;
@@ -28,6 +30,8 @@ use app\Modules\Chat\Service\ChatRealtimeService;
 use app\Modules\Chat\Service\ConversationService;
 use app\Modules\Chat\Service\ConversationTargetResolver;
 use app\Modules\Chat\Service\MessageService;
+use app\Modules\Notification\Service\NotificationRealtimeService;
+use app\Modules\Notification\Service\NotificationService;
 use app\Modules\Identity\Contract\UserBlockCheckerInterface;
 use app\Modules\Identity\Facade\IdentityFacade;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
@@ -147,6 +151,11 @@ $container->singleton(CanChatFacadeInterface::class, CanChatFacade::class);
 $container->singleton(ConversationService::class);
 $container->singleton(MessageService::class);
 $container->singleton(ChatRealtimeService::class);
+
+// Notification：CanNotificationFacade（只读批量可见性裁决）走接口桥接；通知 / 实时服务全类依赖自动装配
+$container->singleton(CanNotificationFacadeInterface::class, CanNotificationFacade::class);
+$container->singleton(NotificationService::class);
+$container->singleton(NotificationRealtimeService::class);
 
 // ---- 请求级绑定：每次解析现取现用，不跨请求持有连接 ----
 // 向 TicketStore 传入延迟 provider：只在 issue()/consume() 时从池取当前可用连接，不在构造期或实例上缓存连接。

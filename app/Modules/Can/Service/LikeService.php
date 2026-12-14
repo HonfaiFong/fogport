@@ -11,6 +11,7 @@ use app\Modules\Can\Model\CanLike;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Throwable;
+use Webman\Event\Event;
 
 /**
  * 共鸣（点赞）：零压力轻互动——不建帖内身份、不出站身份信息，幂等 204。
@@ -51,6 +52,20 @@ final readonly class LikeService
 
             $can->like_count += 1;
             $can->save();
+
+            // 仅首次有效新增且非自赞时在最外层事务提交后发出共鸣事件（只捕获规范化标量）
+            $actorId = strtolower($userId);
+            $recipientId = strtolower($can->author_user_id);
+            if ($recipientId !== $actorId) {
+                $eventPayload = [
+                    'recipient_id' => $recipientId,
+                    'can_id' => strtolower($can->id),
+                    'actor_id' => $actorId,
+                ];
+                DB::afterCommit(static function () use ($eventPayload): void {
+                    Event::emit('can.liked', $eventPayload);
+                });
+            }
         });
     }
 

@@ -7,6 +7,7 @@
  * 避免模块之间直接依赖。载荷只含内部标识（见 00-conventions 提交后事件清单）。
  */
 use app\Modules\Can\Listener\ProjectPoolOnContentModerated;
+use app\Modules\Notification\Listener\RecordNotificationOnCanInteraction;
 use app\Modules\Safety\Listener\CleanupBlocksOnUserDeleted;
 use app\support\Realtime\KickListener;
 
@@ -17,4 +18,8 @@ return [
     'identity.user_deleted' => [CleanupBlocksOnUserDeleted::class, 'handle'],
     // Can 监听众包自动处置提交后维护捞罐池：CAN 暗隐藏移出池，COMMENT 折叠重算父罐投影
     'safety.content_auto_moderated' => [ProjectPoolOnContentModerated::class, 'handle'],
+    // Notification 监听 Can 互动提交后事件：事件名严格限定通知类型，幂等落库并触发在线刷新
+    'can.commented' => [RecordNotificationOnCanInteraction::class, 'onCommented'],
+    'can.replied' => [RecordNotificationOnCanInteraction::class, 'onReplied'],
+    'can.liked' => [RecordNotificationOnCanInteraction::class, 'onLiked'],
 ];

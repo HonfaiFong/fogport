@@ -198,18 +198,43 @@ final readonly class CanService
         return ($can !== null && $this->judgeVisible($can, $viewerId)) ? $can : null;
     }
 
+    /**
+     * 批量可见性判定（与单条 judgeVisible 共用 matchesVisibility 唯一条件集，供 CanNotificationFacade 预查拉黑集合避免 N+1）。
+     *
+     * @param array<string, mixed> $blockedSet 双向拉黑对端集合（小写 UUID 键）
+     */
+    public static function isVisibleWithBlockedSet(Can $can, string $viewerId, array $blockedSet): bool
+    {
+        return self::matchesVisibility(
+            $can,
+            $viewerId,
+            static fn (string $authorId): bool => isset($blockedSet[$authorId]),
+        );
+    }
+
     /** 可见性判定（读路径与持锁写路径共用的唯一条件集） */
     private function judgeVisible(Can $can, string $viewerId): bool
+    {
+        return self::matchesVisibility(
+            $can,
+            $viewerId,
+            fn (string $authorId): bool => $this->safety->isMutuallyBlocked($viewerId, $authorId),
+        );
+    }
+
+    /** 单条与批量共用的罐头可见性唯一条件集 */
+    private static function matchesVisibility(Can $can, string $viewerId, callable $isAuthorBlocked): bool
     {
         if ($can->visibility === Can::VISIBILITY_DELETED) {
             return false;
         }
-        if ($can->author_user_id === $viewerId) {
+        $viewerId = strtolower($viewerId);
+        $authorId = strtolower($can->author_user_id);
+        if ($authorId === $viewerId) {
             return true;
         }
 
-        return $can->visibility === Can::VISIBILITY_PUBLIC
-            && !$this->safety->isMutuallyBlocked($viewerId, $can->author_user_id);
+        return $can->visibility === Can::VISIBILITY_PUBLIC && !$isAuthorBlocked($authorId);
     }
 
     /**

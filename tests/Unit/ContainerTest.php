@@ -9,6 +9,7 @@ use app\Modules\Can\Controller\CommentController;
 use app\Modules\Can\Controller\LikeController;
 use app\Modules\Can\Controller\SeaController;
 use app\Modules\Can\Facade\CanChatFacadeInterface;
+use app\Modules\Can\Facade\CanNotificationFacadeInterface;
 use app\Modules\Can\Service\CanPool;
 use app\Modules\Can\Service\CanService;
 use app\Modules\Can\Service\CommentService;
@@ -17,6 +18,9 @@ use app\Modules\Chat\Controller\PushAuthController;
 use app\Modules\Chat\Service\ChatRealtimeService;
 use app\Modules\Chat\Service\ConversationService;
 use app\Modules\Chat\Service\MessageService;
+use app\Modules\Notification\Controller\NotificationController;
+use app\Modules\Notification\Service\NotificationRealtimeService;
+use app\Modules\Notification\Service\NotificationService;
 use app\Modules\Identity\Contract\UserBlockCheckerInterface;
 use app\Modules\Identity\Controller\AuthController;
 use app\Modules\Identity\Controller\DeviceController;
@@ -96,6 +100,9 @@ final class ContainerTest extends TestCase
         ConversationService::class,
         MessageService::class,
         ChatRealtimeService::class,
+        CanNotificationFacadeInterface::class,
+        NotificationService::class,
+        NotificationRealtimeService::class,
     ];
 
     /** @var list<string> config/container.php 中声明的请求级绑定 */
@@ -149,7 +156,7 @@ final class ContainerTest extends TestCase
 
     public function testSingletonResolutionReusesTheSameInstance(): void
     {
-        foreach ([PersonaService::class, PushDeviceService::class, RealtimePusher::class, BannedIdentityService::class, TargetRegistry::class, SensitiveWordFilter::class, DeviceFingerprintService::class, BlockService::class, ReportService::class, ModerationService::class, CanPool::class, CanService::class, CommentService::class, LikeService::class] as $abstract) {
+        foreach ([PersonaService::class, PushDeviceService::class, RealtimePusher::class, BannedIdentityService::class, TargetRegistry::class, SensitiveWordFilter::class, DeviceFingerprintService::class, BlockService::class, ReportService::class, ModerationService::class, CanPool::class, CanService::class, CommentService::class, LikeService::class, CanNotificationFacadeInterface::class, NotificationService::class, NotificationRealtimeService::class] as $abstract) {
             self::assertSame($this->container->get($abstract), $this->container->get($abstract), "$abstract 必须复用同一实例");
         }
 
@@ -236,7 +243,7 @@ final class ContainerTest extends TestCase
     {
         $this->container->bind(UserBlockCheckerInterface::class, static fn (): StubBlockChecker => new StubBlockChecker());
 
-        foreach ([AuthController::class, MeController::class, PersonaController::class, DeviceController::class, PushAuthController::class, UserController::class, BlockController::class, ReportController::class, SeaController::class, CanController::class, CommentController::class, LikeController::class] as $controller) {
+        foreach ([AuthController::class, MeController::class, PersonaController::class, DeviceController::class, PushAuthController::class, UserController::class, BlockController::class, ReportController::class, SeaController::class, CanController::class, CommentController::class, LikeController::class, NotificationController::class] as $controller) {
             // controller_reuse=false：每次 make 都是新控制器实例，不存在进程级复用
             self::assertNotSame(
                 $this->container->make($controller),

@@ -7,3 +7,4 @@ require __DIR__ . '/../app/Modules/Identity/routes.php';
 require __DIR__ . '/../app/Modules/Safety/routes.php';
 require __DIR__ . '/../app/Modules/Can/routes.php';
 require __DIR__ . '/../app/Modules/Chat/routes.php';
+require __DIR__ . '/../app/Modules/Notification/routes.php';
