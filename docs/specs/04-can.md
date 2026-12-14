@@ -1,7 +1,8 @@
 # 04 · Can 模块设计：情绪之海、文字罐头、评论共鸣、帖内匿名身份与随机捞罐
 
 > 状态：已实现情绪海列表、文字罐头（发布 / 海列表 / 详情 / 作者删除）、帖内单身份、
-> 评论与共鸣、随机捞罐与 Redis 候选池，并向 Safety 注册 CAN / COMMENT 载体的真实解析与自动处置。
+> 评论与共鸣、个人中心本人内容列表（`/v1/me/cans`、`/v1/me/comments`、`/v1/me/likes`）、
+> 随机捞罐与 Redis 候选池，并向 Safety 注册 CAN / COMMENT 载体的真实解析与自动处置。
 > 媒体直传见「待实现」清单，规范随对应里程碑落地。
 
 ## 1. 范围
@@ -15,6 +16,7 @@
 - 帖内单身份：`can_participants`（PK (can_id, user_id)），`scoped_token` 同帖稳定、跨帖不同
 - `POST/GET /v1/cans/{canId}/comments`：评论（首条身份锁定全帖、引用规则、折叠占位）
 - `POST/DELETE /v1/cans/{canId}/like`：共鸣（幂等 204、计数原子增减、`liked_by_me` 批查）
+- `GET /v1/me/cans`、`GET /v1/me/comments`、`GET /v1/me/likes`：个人中心跨海本人发布、本人评论与本人当前共鸣列表（只读、登录归属、库侧过滤与 keyset 倒序翻页）
 - `POST /v1/cans/pick`：随机捞罐（Redis 候选池 + PG 权限复核 + Lua 认领去重）
 - Safety CAN / COMMENT 载体：真实解析器（复用可见性、固定脱敏标签）与处置器（暗隐藏 / 折叠）
 
@@ -35,6 +37,7 @@
 | `20261204030000` | `CreateCanParticipants` | 新建 `can_participants` |
 | `20261205010000` | `CreateComments` | 新建 `comments` |
 | `20261205020000` | `CreateCanLikes` | 新建 `can_likes` |
+| `20261210010000` | `AddPersonalCenterIndexes` | 为个人中心跨海倒序列表新增三张表的用户维度索引 |
 
 板块集合与文案是产品决策数据：**迁移不播种正式海**，由部署时按产品配置写入；集成测试使用隔离 fixture 自建。新部署用 `php webman seas:seed` 初始化（幂等，只插入不覆盖：与既有 id/slug 冲突或字段不一致时整体报错退出）。默认种子 `database/seeds/dev_seas.php` 是带开发标识的本地样例（id 9001+、slug `dev-` 前缀）；生产把核准的运营配置另存为同结构 PHP 文件后 `--file=<路径>` 导入。
 
@@ -62,7 +65,7 @@
 | `reply_count` / `like_count` | 非负 CHECK（`ck_cans_counts_non_negative`），与实际增减同事务原子变更 |
 | `created_at` / `updated_at` | timestamptz；`updated_at` 供捞罐池「近期变更」增量修复 |
 
-索引：`idx_cans_sea_created (sea_id, created_at DESC, id DESC)`（海列表 keyset 翻页）。
+索引：`idx_cans_sea_created (sea_id, created_at DESC, id DESC)`（海列表 keyset 翻页）；`idx_cans_author_created (author_user_id, created_at DESC, id DESC)`（个人中心「我发布的」keyset 翻页）。
 
 `can_participants`（帖内身份唯一来源）：
 
@@ -87,10 +90,10 @@
 | `status` | `1` 正常 / `2` 折叠（众包处置）/ `3` 删除（CHECK 约束）；折叠与删除是状态迁移，行保留 |
 | `created_at` | timestamptz |
 
-索引：`idx_comments_can_created (can_id, created_at, id)`（旧→新 keyset 翻页）；
+索引：`idx_comments_can_created (can_id, created_at, id)`（单罐旧→新 keyset 翻页）；`idx_comments_author_created (author_user_id, created_at DESC, id DESC)`（个人中心「我的评论」新→旧 keyset 翻页）；
 `reply_count` 语义 = 该罐 `status = NORMAL` 的评论数，评论 +1、折叠 -1 均与实际变化同事务原子维护。
 
-`can_likes`：PK `(can_id, user_id)`（天然防重），`created_at`；`can_id` 同模块外键指向 `cans`。
+`can_likes`：PK `(can_id, user_id)`（天然防重），`created_at`（微秒精度 `TIMESTAMPTZ`）；`can_id` 同模块外键指向 `cans`；索引 `idx_can_likes_user_created (user_id, created_at DESC, can_id DESC)`（个人中心「我的共鸣」按共鸣时间倒序 keyset 翻页）。
 点赞不建帖内身份（不写 `can_participants`）；`like_count` 只在实际插入 / 删除行时原子增减。
 
 ## 3. 身份与可见性
@@ -140,6 +143,9 @@
 | `POST /cans/{canId}/like` | 无 | **204**（幂等） |
 | `DELETE /cans/{canId}/like` | 无 | **204**（幂等） |
 | `POST /cans/pick` | `{sea_id}` | **200**：`{item: 罐头视图\|null}`（候选耗尽 / 全被过滤时为 null） |
+| `GET /me/cans` | `?limit=`（默认 20，整数 1–50）、`?cursor=` | **200**：`{items: [罐头视图], next_cursor}`（本人跨海，按 `cans.(created_at, id)` 倒序） |
+| `GET /me/comments` | `?limit=`（默认 20，整数 1–50）、`?cursor=` | **200**：`{items: [{comment: 评论视图, can: {id, sea_id, content_preview}}], next_cursor}`（本人跨海，按 `comments.(created_at, id)` 倒序） |
+| `GET /me/likes` | `?limit=`（默认 20，整数 1–50）、`?cursor=` | **200**：`{items: [{liked_at, can: 罐头视图}], next_cursor}`（本人当前共鸣，按 `can_likes.(created_at, can_id)` 倒序） |
 
 - 发布入参：`sea_id` 严格整数且在 SMALLINT 范围（1~32767）；`content` 1~2000 可见字符（保留换行、拒绝控制字符、
   敏感词初筛 400 `CONTENT_BLOCKED`）；`identity_mode` `REAL|PERSONA`；`persona_id` PERSONA 时条件必填
@@ -150,11 +156,23 @@
 - 错误口径：非法 / 越界参数 400 `INVALID_PARAM`；不存在的海 404；罐头不可见统一 404 `CAN_NOT_FOUND`；
   禁言 403（账号已被禁言）、封禁 403 `ACCOUNT_BANNED`；发布 / 评论 / 共鸣限流 429。
 - 游标：`base64url(JSON{t, id, s?})`，`t` 为游标行 `created_at`（解码后统一换算 UTC 微秒传 SQL）、
-  `s` 为可选查询域绑定。两种合约：Can 列表 / 评论严格域绑定（海列表绑海 ID、评论绑 `can:{canId}`，
-  缺域 / 跨域复用一律 400）；Safety `/blocks` 维持既有 t/id 游标合约（历史游标兼容，不引入域绑定）。
+  `s` 为可选查询域绑定。两种合约：Can 列表 / 评论 / 个人中心严格域绑定（海列表绑海 ID、单罐评论绑 `can:{canId}`、
+  个人中心分别绑 `me:cans:{sha256(viewerId)前16位}` / `me:comments:{摘要}` / `me:likes:{摘要}`，不携带明文账号，
+  缺域 / 跨域 / 跨账号复用一律 400）；Safety `/blocks` 维持既有 t/id 游标合约（历史游标兼容，不引入域绑定）。
   形状 / 真实日历日期（2 月 31 日这类被 PHP 归一化的假日期） / ISO 偏移合法性
   （|偏移| ≤ 14:00，PHP 接受 ±23:59 而 PG 拒绝） / 换算后 UTC 年份 ≥ 1
   （PHP 接受 year 0 而 PG 报 out of range；0001-01-01 带正偏移逆推也会落回 UTC 年 0）校验，错误输入一律 400。
+
+### 4.1 个人中心本人内容列表（`/v1/me/cans`、`/v1/me/comments`、`/v1/me/likes`）
+
+由 Can 模块在 `app/Modules/Can/routes.php` 独立注册 `/v1/me` 路由组并显式挂载 `AuthMiddleware`（不增加 `Identity → Can` 反向依赖），与 Identity 的 `/v1/me`、`/v1/me/identities` 互不干扰。
+
+- **归属与参数边界**：始终从 `requireIdentity()` 读取当前登录账号，拒绝任意未声明查询参数（`user_id`、`author_user_id`、`persona_id`、`sea_id`、排序字段等一律 400 `INVALID_PARAM`）。仅接受 `limit`（默认 20，严格整数且必须在 1–50，越界 400）与 `cursor`（空串按缺省处理，非字符串 / 损坏 / 跨域 / 跨账号一律 400）。空列表返回 200 `{"items":[],"next_cursor":null}`，不返回总数。
+- **跨真身 / 分身合并与隔离**：三条列表按登录账号合并展示；每条记录严格按发言时在对应罐头绑定的 `can_participants` 批量渲染（`scoped_token` 跨罐隔离，分身位绝不输出 `user_id` / `persona_id`；分身更名即时生效、软删除后保留原资料、注销用户按「已注销用户」展示；缺失身份绑定 fail closed）。
+- **`GET /v1/me/cans`**：本人全部非 `DELETED` 罐头（含 `PUBLIC`、`PRIVATE`、`SHADOW_HIDDEN`）；`PRIVATE` 显示 `PRIVATE`，`SHADOW_HIDDEN` 出站映射为 `PUBLIC`。删罐沿用 `DELETE /v1/cans/{canId}`，不物理级联清空历史互动。
+- **`GET /v1/me/comments`**：本人全部非 `DELETED` 评论（每条评论/回复一项，含给自己写的评论，同罐多条不合并）；在数据库分页前按可见父罐（`Can::scopeVisibleTo` + 双向拉黑作者库侧排除）过滤，父罐不可见时整项排除。本人折叠评论保留占位（`status = 2`、`content = null`、`author = null`）；父罐仍可见但被引用目标已删除 / 折叠 / 作者被双向拉黑时仅将 `reply_to_id` 置 `null`。`can` 摘要仅返回 `{id, sea_id, content_preview}`（正文前 80 个 Unicode 字符，不拼 HTML，不带父罐作者）。
+- **`GET /v1/me/likes`**：仅返回 `can_likes` 当前有效行（含自赞），按 `(can_likes.created_at DESC, can_likes.can_id DESC)` 倒序分页，并在数据库分页前过滤不可见与双向拉黑父罐；每项返回 `{liked_at, can}`（`liked_at` 与 `can.created_at` 独立返回，`liked_by_me` 以本次命中的共鸣行集合渲染，不写死为 `true`）。取消共鸣沿用 `DELETE /v1/cans/{canId}/like`（父罐不可见仍 404）；取消后从列表消失，再次共鸣按新时间置顶，同时 M6 历史共鸣通知保持原有去重语义与已读状态。
+- **只读与客户端联调**：三条列表纯只读，不修改捞罐池、`seen`、通知未读数或互动计数；点击评论先打开原罐详情并携带目标评论 ID（首版不提供跨页直达深层楼层）；详情访问仍实时鉴权（权限变更时 404 并刷新）；账号切换时客户端须清空本地列表与游标并丢弃旧响应。
 
 ## 5. Safety 联动（CAN / COMMENT 载体）
 

@@ -22,6 +22,9 @@ final class CanLike extends Model
 {
     protected $table = 'can_likes';
 
+    /** 保留微秒精度，确保我的共鸣 keyset 游标与 PostgreSQL timestamptz 精确对齐 */
+    protected $dateFormat = 'Y-m-d H:i:s.uP';
+
     /** 复合主键 (can_id, user_id)，无自增 id；表内只有 created_at */
     public $incrementing = false;
 

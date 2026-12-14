@@ -75,9 +75,9 @@ final class Can extends Model
      */
     public function scopeVisibleTo(Builder $query, string $viewerId): Builder
     {
-        return $query->where('visibility', '!=', self::VISIBILITY_DELETED)
-            ->where(static fn (Builder $q): Builder => $q
-                ->where('visibility', self::VISIBILITY_PUBLIC)
-                ->orWhere('author_user_id', $viewerId));
+        return $query->where($this->qualifyColumn('visibility'), '!=', self::VISIBILITY_DELETED)
+            ->where(fn (Builder $q): Builder => $q
+                ->where($this->qualifyColumn('visibility'), self::VISIBILITY_PUBLIC)
+                ->orWhere($this->qualifyColumn('author_user_id'), $viewerId));
     }
 }

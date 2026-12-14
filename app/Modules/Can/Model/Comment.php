@@ -61,6 +61,6 @@ final class Comment extends Model
     /** 排除已删除（列表与 reply_to 可见性共用） */
     public function scopeNotDeleted(Builder $query): Builder
     {
-        return $query->where('status', '!=', self::STATUS_DELETED);
+        return $query->where($this->qualifyColumn('status'), '!=', self::STATUS_DELETED);
     }
 }

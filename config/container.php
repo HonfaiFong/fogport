@@ -26,6 +26,7 @@ use app\Modules\Can\Service\CommentModerationHandler;
 use app\Modules\Can\Service\CommentService;
 use app\Modules\Can\Service\CommentTargetResolver;
 use app\Modules\Can\Service\LikeService;
+use app\Modules\Can\Service\MyContentService;
 use app\Modules\Chat\Service\ChatRealtimeService;
 use app\Modules\Chat\Service\ConversationService;
 use app\Modules\Chat\Service\ConversationTargetResolver;
@@ -83,6 +84,7 @@ $container->singleton(RealtimePusher::class);
 $container->singleton(BlockService::class);
 $container->singleton(ModerationService::class);
 $container->singleton(LikeService::class);
+$container->singleton(MyContentService::class);
 // CommentModerationHandler 只由 TargetRegistry 固定映射构造（生产无其它消费者），
 // 不重复注册单例——保留一个装配点
 

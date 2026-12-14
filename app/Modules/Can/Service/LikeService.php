@@ -40,11 +40,12 @@ final readonly class LikeService
         DB::transaction(function () use ($userId, $canId): void {
             $can = $this->lockAccessibleCan($canId, $userId);
 
-            // ON CONFLICT DO NOTHING：不抛唯一冲突异常（避免 PG 事务进入 aborted 态），affected 判幂等
+            // ON CONFLICT DO NOTHING：不抛唯一冲突异常（避免 PG 事务进入 aborted 态），affected 判幂等；
+            // insertOrIgnore 走 Query Builder，显式按模型 $dateFormat 写入带时区偏移与微秒的 TIMESTAMPTZ
             $inserted = CanLike::query()->insertOrIgnore([
                 'can_id' => $can->id,
                 'user_id' => $userId,
-                'created_at' => CarbonImmutable::now(),
+                'created_at' => (new CanLike)->fromDateTime(CarbonImmutable::now()),
             ]);
             if ($inserted === 0) {
                 return;

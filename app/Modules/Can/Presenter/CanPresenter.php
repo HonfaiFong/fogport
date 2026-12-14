@@ -29,31 +29,42 @@ final class CanPresenter
      *
      * 身份一次批量参加者读（楼主按 (can_id, author_user_id) 组合键匹配）
      * + 一次 Identity renderAuthorsBatch：真身项携带 show_guardian，
-     * 分身项携带单帖 scoped_token；共鸣状态一次批量读。
+     * 分身项携带单帖 scoped_token；共鸣状态按需一次批量读或复用调用方本次命中的共鸣集合。
      *
      * @param iterable<Can> $cans
+     * @param list<string>|null $knownLikedCanIds 非 null 时以此集合作为本次读取的 liked_by_me 依据（供我的共鸣列表复用同快照结果，不写死为 true）；null 时批量查询 can_likes
      * @return list<array>
      */
-    public static function renderMany(iterable $cans, IdentityFacadeInterface $identity, string $viewerId): array
-    {
+    public static function renderMany(
+        iterable $cans,
+        IdentityFacadeInterface $identity,
+        string $viewerId,
+        ?array $knownLikedCanIds = null,
+    ): array {
         $cans = $cans instanceof Collection ? $cans->all() : (is_array($cans) ? $cans : iterator_to_array($cans));
         if ($cans === []) {
             return [];
         }
 
+        $canIds = array_values(array_unique(array_map(static fn (Can $can): string => $can->id, $cans)));
+        $authorIds = array_values(array_unique(array_map(static fn (Can $can): string => $can->author_user_id, $cans)));
+
         // 一次批量读楼主身份（组合键 can_id + user_id === author_user_id）
         $participants = CanParticipant::query()
-            ->whereIn('can_id', array_map(static fn (Can $can): string => $can->id, $cans))
-            ->whereIn('user_id', array_map(static fn (Can $can): string => $can->author_user_id, $cans))
+            ->whereIn('can_id', $canIds)
+            ->whereIn('user_id', $authorIds)
             ->get()
             ->keyBy(static fn (CanParticipant $participant): string => $participant->can_id . ':' . $participant->user_id);
 
-        // 一次批量读当前读者的共鸣状态
-        $liked = CanLike::query()
-            ->whereIn('can_id', array_map(static fn (Can $can): string => $can->id, $cans))
-            ->where('user_id', $viewerId)
-            ->pluck('can_id')
-            ->flip();
+        // 一次批量读当前读者的共鸣状态（我的共鸣列表直接传入本次命中的 can_id 集合，避免二次批查与并发取消快照漂移）
+        $liked = $knownLikedCanIds !== null
+            ? array_flip($knownLikedCanIds)
+            : CanLike::query()
+                ->whereIn('can_id', $canIds)
+                ->where('user_id', $viewerId)
+                ->pluck('can_id')
+                ->flip()
+                ->all();
 
         $specs = [];
         foreach ($cans as $can) {
@@ -76,7 +87,7 @@ final class CanPresenter
                 'like_count' => $can->like_count,
                 'created_at' => $can->created_at?->utc()->toIso8601String(),
                 'author' => $authors[$can->id],
-                'liked_by_me' => $liked->has($can->id),
+                'liked_by_me' => isset($liked[$can->id]),
             ];
         }
 

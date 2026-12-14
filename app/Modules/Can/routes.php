@@ -5,6 +5,7 @@ use app\middleware\RateLimitMiddleware;
 use app\Modules\Can\Controller\CanController;
 use app\Modules\Can\Controller\CommentController;
 use app\Modules\Can\Controller\LikeController;
+use app\Modules\Can\Controller\MyContentController;
 use app\Modules\Can\Controller\SeaController;
 use Webman\Route;
 
@@ -31,5 +32,11 @@ Route::group('/v1', static function () use ($rateLimit): void {
         Route::get('/{canId}/comments', [CommentController::class, 'index']);
         Route::post('/{canId}/like', [LikeController::class, 'store'])->middleware([$rateLimit('like')]);
         Route::delete('/{canId}/like', [LikeController::class, 'destroy'])->middleware([$rateLimit('like')]);
+    })->middleware([new AuthMiddleware()]);
+
+    Route::group('/me', static function (): void {
+        Route::get('/cans', [MyContentController::class, 'cans']);
+        Route::get('/comments', [MyContentController::class, 'comments']);
+        Route::get('/likes', [MyContentController::class, 'likes']);
     })->middleware([new AuthMiddleware()]);
 });

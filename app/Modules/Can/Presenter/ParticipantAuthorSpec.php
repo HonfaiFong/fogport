@@ -34,11 +34,17 @@ final class ParticipantAuthorSpec
     /** 评论作者 spec：REAL 守护展示固定关闭，PERSONA 按是否罐主推导 is_op */
     public static function forCommentAuthor(Can $can, CanParticipant $participant): array
     {
+        return self::forCommentAuthorByOwner($can->author_user_id, $participant);
+    }
+
+    /** 评论作者 spec（跨罐批量渲染直接传入父罐作者 ID，免额外加载整行 Can） */
+    public static function forCommentAuthorByOwner(string $canAuthorUserId, CanParticipant $participant): array
+    {
         return self::build(
             '评论作者',
             $participant,
             realShowGuardian: false,
-            personaIsOp: $participant->user_id === $can->author_user_id,
+            personaIsOp: $participant->user_id === $canAuthorUserId,
         );
     }
 
