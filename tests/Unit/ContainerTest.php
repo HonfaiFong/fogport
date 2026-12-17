@@ -6,6 +6,7 @@ namespace tests\Unit;
 
 use app\Modules\Can\Controller\CanController;
 use app\Modules\Can\Controller\CommentController;
+use app\Modules\Can\Controller\DiscoveryController;
 use app\Modules\Can\Controller\LikeController;
 use app\Modules\Can\Controller\MyContentController;
 use app\Modules\Can\Controller\SeaController;
@@ -14,6 +15,7 @@ use app\Modules\Can\Facade\CanNotificationFacadeInterface;
 use app\Modules\Can\Service\CanPool;
 use app\Modules\Can\Service\CanService;
 use app\Modules\Can\Service\CommentService;
+use app\Modules\Can\Service\DiscoveryService;
 use app\Modules\Can\Service\LikeService;
 use app\Modules\Can\Service\MyContentService;
 use app\Modules\Chat\Controller\PushAuthController;
@@ -54,6 +56,7 @@ use app\Modules\Safety\Service\SensitiveWordFilter;
 use app\Modules\Safety\Service\TargetRegistry;
 use app\support\Realtime\RealtimePusher;
 use Illuminate\Container\Container;
+use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionException;
@@ -99,6 +102,7 @@ final class ContainerTest extends TestCase
         CommentService::class,
         LikeService::class,
         MyContentService::class,
+        DiscoveryService::class,
         CanChatFacadeInterface::class,
         ConversationService::class,
         MessageService::class,
@@ -159,7 +163,7 @@ final class ContainerTest extends TestCase
 
     public function testSingletonResolutionReusesTheSameInstance(): void
     {
-        foreach ([PersonaService::class, PushDeviceService::class, RealtimePusher::class, BannedIdentityService::class, TargetRegistry::class, SensitiveWordFilter::class, DeviceFingerprintService::class, BlockService::class, ReportService::class, ModerationService::class, CanPool::class, CanService::class, CommentService::class, LikeService::class, MyContentService::class, CanNotificationFacadeInterface::class, NotificationService::class, NotificationRealtimeService::class] as $abstract) {
+        foreach ([PersonaService::class, PushDeviceService::class, RealtimePusher::class, BannedIdentityService::class, TargetRegistry::class, SensitiveWordFilter::class, DeviceFingerprintService::class, BlockService::class, ReportService::class, ModerationService::class, CanPool::class, CanService::class, CommentService::class, LikeService::class, MyContentService::class, DiscoveryService::class, CanNotificationFacadeInterface::class, NotificationService::class, NotificationRealtimeService::class] as $abstract) {
             self::assertSame($this->container->get($abstract), $this->container->get($abstract), "$abstract 必须复用同一实例");
         }
 
@@ -246,7 +250,7 @@ final class ContainerTest extends TestCase
     {
         $this->container->bind(UserBlockCheckerInterface::class, static fn (): StubBlockChecker => new StubBlockChecker());
 
-        foreach ([AuthController::class, MeController::class, PersonaController::class, DeviceController::class, PushAuthController::class, UserController::class, BlockController::class, ReportController::class, SeaController::class, CanController::class, CommentController::class, LikeController::class, MyContentController::class, NotificationController::class] as $controller) {
+        foreach ([AuthController::class, MeController::class, PersonaController::class, DeviceController::class, PushAuthController::class, UserController::class, BlockController::class, ReportController::class, SeaController::class, CanController::class, CommentController::class, DiscoveryController::class, LikeController::class, MyContentController::class, NotificationController::class] as $controller) {
             // controller_reuse=false：每次 make 都是新控制器实例，不存在进程级复用
             self::assertNotSame(
                 $this->container->make($controller),
@@ -267,6 +271,58 @@ final class ContainerTest extends TestCase
     public function testPushAuthControllerHasNoResidentDependencies(): void
     {
         self::assertSame([], self::constructorClassDependencies(PushAuthController::class), 'PushAuthController 不得持有跨请求依赖');
+    }
+
+    public function testDiscoveryAllowedSeaIdsConfigValidatesStrictlyAndDeduplicates(): void
+    {
+        self::assertSame([], DiscoveryService::parseAllowedSeaIds([]));
+        self::assertSame([1, 2, 32767], DiscoveryService::parseAllowedSeaIds([1, 2, 32767]));
+        self::assertSame([2, 1], DiscoveryService::parseAllowedSeaIds([2, 1, 2, 1]));
+
+        $invalidConfigs = [
+            '布尔值 true' => [true],
+            '布尔值 false' => [false],
+            '浮点数' => [1.9],
+            '数字前缀字符串' => ['9001oops'],
+            '逗号字符串元素' => ['1,2'],
+            '纯数字字符串' => ['1'],
+            '嵌套数组' => [[9002]],
+            '关联数组（非列表）' => ['a' => 1],
+            '非连续下标数组（非列表）' => [1 => 2],
+            '零值越界' => [0],
+            '负值越界' => [-1],
+            '超出 SMALLINT 上限' => [32768],
+            'null 配置' => null,
+            '标量字符串配置' => '1,2',
+        ];
+        foreach ($invalidConfigs as $label => $raw) {
+            try {
+                DiscoveryService::parseAllowedSeaIds($raw);
+                self::fail("非法配置「{$label}」必须抛出 InvalidArgumentException");
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        // 验证容器装配闭包确实对 config('can.discovery.allowed_sea_ids') 应用了严格校验
+        $configProp = new ReflectionProperty(Config::class, 'config');
+        $flatCacheProp = new ReflectionProperty(Config::class, 'flatCache');
+        /** @var array<string, mixed> $originalConfig */
+        $originalConfig = $configProp->getValue();
+        try {
+            $mutated = $originalConfig;
+            $mutated['can']['discovery']['allowed_sea_ids'] = [true];
+            $configProp->setValue(null, $mutated);
+            $flatCacheProp->setValue(null, []);
+            $this->container->forgetInstance(DiscoveryService::class);
+
+            $this->expectException(InvalidArgumentException::class);
+            $this->container->get(DiscoveryService::class);
+        } finally {
+            $configProp->setValue(null, $originalConfig);
+            $flatCacheProp->setValue(null, []);
+            $this->container->forgetInstance(DiscoveryService::class);
+        }
     }
 
     /**

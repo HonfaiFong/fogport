@@ -330,6 +330,8 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | **Can** | `POST /cans/pick` | **随机捞罐头**（消费 Redis 权重池 + 去重 + 过滤黑名单） |
 | **Can** | `GET/DELETE /cans/{canId}` | 罐头详情 / 作者删除 |
 | **Can** | `GET/POST /cans/{canId}/comments` | 评论列表 / 发表评论（自动处理单帖 `can_participants` 绑定） |
+| **Can** | `GET /cans/{canId}/comments/{commentId}/context`、`GET /cans/{canId}/comments/context-page` | 评论精准定位（锚点前后各 radius 条 + 双向游标）与上下文单侧翻页 |
+| **Can** | `GET /discovery/cans` | 跨海发现流：配置白名单海内 `latest` / `unanswered` 聚合（只读，不消耗捞罐名额） |
 | **Can** | `POST/DELETE /cans/{canId}/like` | 共鸣点赞与取消 |
 | **Can** | `GET /me/cans`、`GET /me/comments`、`GET /me/likes` | 个人中心：本人跨海发布的罐头、本人评论及当前共鸣列表（按本人登录态鉴权） |
 | **Media** | `POST /media/presign` | 校验文件类型与大小限制，签发 RustFS 直传 Presigned URL |

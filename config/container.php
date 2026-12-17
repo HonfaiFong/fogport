@@ -25,6 +25,7 @@ use app\Modules\Can\Service\CanTargetResolver;
 use app\Modules\Can\Service\CommentModerationHandler;
 use app\Modules\Can\Service\CommentService;
 use app\Modules\Can\Service\CommentTargetResolver;
+use app\Modules\Can\Service\DiscoveryService;
 use app\Modules\Can\Service\LikeService;
 use app\Modules\Can\Service\MyContentService;
 use app\Modules\Chat\Service\ChatRealtimeService;
@@ -145,6 +146,15 @@ $container->singleton(CommentService::class, static function (Container $contain
         $container[CanService::class],
         $container[CanPool::class],
         (string) config('identity.scoped_token_secret'),
+    );
+});
+// 跨海发现流（M8）：白名单是运营配置的产品决策值，注入原始 config 值（config/can.php，不走 .env）；
+// 严格校验与去重统一收敛在 DiscoveryService 构造函数（parseAllowedSeaIds 唯一入口），装配层不做二次解析
+$container->singleton(DiscoveryService::class, static function (Container $container): DiscoveryService {
+    return new DiscoveryService(
+        $container[IdentityFacadeInterface::class],
+        $container[SafetyFacadeInterface::class],
+        config('can.discovery.allowed_sea_ids'),
     );
 });
 

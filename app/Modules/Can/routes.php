@@ -4,6 +4,7 @@ use app\middleware\AuthMiddleware;
 use app\middleware\RateLimitMiddleware;
 use app\Modules\Can\Controller\CanController;
 use app\Modules\Can\Controller\CommentController;
+use app\Modules\Can\Controller\DiscoveryController;
 use app\Modules\Can\Controller\LikeController;
 use app\Modules\Can\Controller\MyContentController;
 use app\Modules\Can\Controller\SeaController;
@@ -30,8 +31,15 @@ Route::group('/v1', static function () use ($rateLimit): void {
 
         Route::post('/{canId}/comments', [CommentController::class, 'store'])->middleware([$rateLimit('comment')]);
         Route::get('/{canId}/comments', [CommentController::class, 'index']);
+        Route::get('/{canId}/comments/context-page', [CommentController::class, 'contextPage']);
+        Route::get('/{canId}/comments/{commentId}/context', [CommentController::class, 'context']);
         Route::post('/{canId}/like', [LikeController::class, 'store'])->middleware([$rateLimit('like')]);
         Route::delete('/{canId}/like', [LikeController::class, 'destroy'])->middleware([$rateLimit('like')]);
+    })->middleware([new AuthMiddleware()]);
+
+    // 跨海发现流（M8）：纯只读聚合，暂不单独限流
+    Route::group('/discovery', static function (): void {
+        Route::get('/cans', [DiscoveryController::class, 'cans']);
     })->middleware([new AuthMiddleware()]);
 
     Route::group('/me', static function (): void {

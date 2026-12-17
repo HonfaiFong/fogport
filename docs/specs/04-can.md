@@ -1,8 +1,10 @@
-# 04 · Can 模块设计：情绪之海、文字罐头、评论共鸣、帖内匿名身份与随机捞罐
+# 04 · Can 模块设计：情绪之海、文字罐头、评论共鸣、帖内匿名身份、随机捞罐、跨海发现流与评论定位
 
 > 状态：已实现情绪海列表、文字罐头（发布 / 海列表 / 详情 / 作者删除）、帖内单身份、
 > 评论与共鸣、个人中心本人内容列表（`/v1/me/cans`、`/v1/me/comments`、`/v1/me/likes`）、
-> 随机捞罐与 Redis 候选池，并向 Safety 注册 CAN / COMMENT 载体的真实解析与自动处置。
+> 随机捞罐与 Redis 候选池、跨海发现流（`/v1/discovery/cans`，配置白名单内两模式聚合）、
+> 评论精准定位与双向翻页（`/comments/{commentId}/context`、`/comments/context-page`），
+> 并向 Safety 注册 CAN / COMMENT 载体的真实解析与自动处置。
 > 媒体直传见「待实现」清单，规范随对应里程碑落地。
 
 ## 1. 范围
@@ -18,6 +20,9 @@
 - `POST/DELETE /v1/cans/{canId}/like`：共鸣（幂等 204、计数原子增减、`liked_by_me` 批查）
 - `GET /v1/me/cans`、`GET /v1/me/comments`、`GET /v1/me/likes`：个人中心跨海本人发布、本人评论与本人当前共鸣列表（只读、登录归属、库侧过滤与 keyset 倒序翻页）
 - `POST /v1/cans/pick`：随机捞罐（Redis 候选池 + PG 权限复核 + Lua 认领去重）
+- `GET /v1/discovery/cans`：跨海发现流（配置白名单海内 `latest` / `unanswered` 两模式聚合，只读不消耗捞罐名额）
+- `GET /v1/cans/{canId}/comments/{commentId}/context`：评论精准定位（锚点前后各 `radius` 条，旧→新单页 + 双向游标）
+- `GET /v1/cans/{canId}/comments/context-page`：定位上下文单侧翻页（`older` / `newer`，严格不含边界）
 - Safety CAN / COMMENT 载体：真实解析器（复用可见性、固定脱敏标签）与处置器（暗隐藏 / 折叠）
 
 **待实现（后续里程碑，勿虚报）**
@@ -37,7 +42,9 @@
 | `20261204030000` | `CreateCanParticipants` | 新建 `can_participants` |
 | `20261205010000` | `CreateComments` | 新建 `comments` |
 | `20261205020000` | `CreateCanLikes` | 新建 `can_likes` |
+| `20261209010000` | `CreateNotifications` | 新建 `notifications`（Notification 模块） |
 | `20261210010000` | `AddPersonalCenterIndexes` | 为个人中心跨海倒序列表新增三张表的用户维度索引 |
+| `20261217010000` | `AddDiscoveryPublicIndex` | 为跨海发现流新增部分索引 `idx_cans_discovery_public`（`cans (created_at DESC, id DESC) WHERE visibility = 'PUBLIC'`） |
 
 板块集合与文案是产品决策数据：**迁移不播种正式海**，由部署时按产品配置写入；集成测试使用隔离 fixture 自建。新部署用 `php webman seas:seed` 初始化（幂等，只插入不覆盖：与既有 id/slug 冲突或字段不一致时整体报错退出）。默认种子 `database/seeds/dev_seas.php` 是带开发标识的本地样例（id 9001+、slug `dev-` 前缀）；生产把核准的运营配置另存为同结构 PHP 文件后 `--file=<路径>` 导入。
 
@@ -65,7 +72,7 @@
 | `reply_count` / `like_count` | 非负 CHECK（`ck_cans_counts_non_negative`），与实际增减同事务原子变更 |
 | `created_at` / `updated_at` | timestamptz；`updated_at` 供捞罐池「近期变更」增量修复 |
 
-索引：`idx_cans_sea_created (sea_id, created_at DESC, id DESC)`（海列表 keyset 翻页）；`idx_cans_author_created (author_user_id, created_at DESC, id DESC)`（个人中心「我发布的」keyset 翻页）。
+索引：`idx_cans_sea_created (sea_id, created_at DESC, id DESC)`（海列表 keyset 翻页）；`idx_cans_author_created (author_user_id, created_at DESC, id DESC)`（个人中心「我发布的」keyset 翻页）；`idx_cans_discovery_public (created_at DESC, id DESC) WHERE visibility = 'PUBLIC'`（跨海发现流：多海 IN 聚合按序扫描命中 LIMIT 即止，隔离库 20 万行实测首屏 / 深页 / 高拉黑均 ≤5 buffers；零评论部分索引经同批实测暂不落地——`reply_count` 参与索引键会让每条评论的计数增量退化为非 HOT 更新，留作观察后的备选项）。
 
 `can_participants`（帖内身份唯一来源）：
 
@@ -146,6 +153,9 @@
 | `GET /me/cans` | `?limit=`（默认 20，整数 1–50）、`?cursor=` | **200**：`{items: [罐头视图], next_cursor}`（本人跨海，按 `cans.(created_at, id)` 倒序） |
 | `GET /me/comments` | `?limit=`（默认 20，整数 1–50）、`?cursor=` | **200**：`{items: [{comment: 评论视图, can: {id, sea_id, content_preview}}], next_cursor}`（本人跨海，按 `comments.(created_at, id)` 倒序） |
 | `GET /me/likes` | `?limit=`（默认 20，整数 1–50）、`?cursor=` | **200**：`{items: [{liked_at, can: 罐头视图}], next_cursor}`（本人当前共鸣，按 `can_likes.(created_at, can_id)` 倒序） |
+| `GET /discovery/cans` | `?mode=`（必填 `latest`/`unanswered`）、`?sea_id=`（可选 SMALLINT 正整数）、`?limit=`（默认 20，整数 1–50）、`?cursor=` | **200**：`{items: [罐头视图], next_cursor}`（跨海聚合，详见 4.2） |
+| `GET /cans/{canId}/comments/{commentId}/context` | `?radius=`（默认 10，整数 1–20） | **200**：`{items, anchor_id, older_cursor, newer_cursor}`（详见 4.3） |
+| `GET /cans/{canId}/comments/context-page` | `?direction=`（必填 `older`/`newer`）、`?cursor=`（必填）、`?limit=`（默认 20，整数 1–50） | **200**：`{items, next_cursor}`（单侧继续，详见 4.3） |
 
 - 发布入参：`sea_id` 严格整数且在 SMALLINT 范围（1~32767）；`content` 1~2000 可见字符（保留换行、拒绝控制字符、
   敏感词初筛 400 `CONTENT_BLOCKED`）；`identity_mode` `REAL|PERSONA`；`persona_id` PERSONA 时条件必填
@@ -156,9 +166,10 @@
 - 错误口径：非法 / 越界参数 400 `INVALID_PARAM`；不存在的海 404；罐头不可见统一 404 `CAN_NOT_FOUND`；
   禁言 403（账号已被禁言）、封禁 403 `ACCOUNT_BANNED`；发布 / 评论 / 共鸣限流 429。
 - 游标：`base64url(JSON{t, id, s?})`，`t` 为游标行 `created_at`（解码后统一换算 UTC 微秒传 SQL）、
-  `s` 为可选查询域绑定。两种合约：Can 列表 / 评论 / 个人中心严格域绑定（海列表绑海 ID、单罐评论绑 `can:{canId}`、
-  个人中心分别绑 `me:cans:{sha256(viewerId)前16位}` / `me:comments:{摘要}` / `me:likes:{摘要}`，不携带明文账号，
-  缺域 / 跨域 / 跨账号复用一律 400）；Safety `/blocks` 维持既有 t/id 游标合约（历史游标兼容，不引入域绑定）。
+  `s` 为可选查询域绑定。两种合约：Can 列表 / 评论 / 个人中心 / 发现流 / 上下文翻页严格域绑定（海列表绑海 ID、单罐评论绑 `can:{canId}`、
+  个人中心分别绑 `me:cans:{sha256(viewerId)前16位}` / `me:comments:{摘要}` / `me:likes:{摘要}`、发现流绑 `discovery:{mode}:{sea:{seaId}|all}:{摘要}`、
+  上下文翻页绑 `can-context:{canId}:{direction}:{摘要}`，均不携带明文账号，缺域 / 跨域 / 跨账号 / 跨模式 / 跨方向复用一律 400）；
+  Safety `/blocks` 维持既有 t/id 游标合约（历史游标兼容，不引入域绑定）。
   形状 / 真实日历日期（2 月 31 日这类被 PHP 归一化的假日期） / ISO 偏移合法性
   （|偏移| ≤ 14:00，PHP 接受 ±23:59 而 PG 拒绝） / 换算后 UTC 年份 ≥ 1
   （PHP 接受 year 0 而 PG 报 out of range；0001-01-01 带正偏移逆推也会落回 UTC 年 0）校验，错误输入一律 400。
@@ -172,7 +183,25 @@
 - **`GET /v1/me/cans`**：本人全部非 `DELETED` 罐头（含 `PUBLIC`、`PRIVATE`、`SHADOW_HIDDEN`）；`PRIVATE` 显示 `PRIVATE`，`SHADOW_HIDDEN` 出站映射为 `PUBLIC`。删罐沿用 `DELETE /v1/cans/{canId}`，不物理级联清空历史互动。
 - **`GET /v1/me/comments`**：本人全部非 `DELETED` 评论（每条评论/回复一项，含给自己写的评论，同罐多条不合并）；在数据库分页前按可见父罐（`Can::scopeVisibleTo` + 双向拉黑作者库侧排除）过滤，父罐不可见时整项排除。本人折叠评论保留占位（`status = 2`、`content = null`、`author = null`）；父罐仍可见但被引用目标已删除 / 折叠 / 作者被双向拉黑时仅将 `reply_to_id` 置 `null`。`can` 摘要仅返回 `{id, sea_id, content_preview}`（正文前 80 个 Unicode 字符，不拼 HTML，不带父罐作者）。
 - **`GET /v1/me/likes`**：仅返回 `can_likes` 当前有效行（含自赞），按 `(can_likes.created_at DESC, can_likes.can_id DESC)` 倒序分页，并在数据库分页前过滤不可见与双向拉黑父罐；每项返回 `{liked_at, can}`（`liked_at` 与 `can.created_at` 独立返回，`liked_by_me` 以本次命中的共鸣行集合渲染，不写死为 `true`）。取消共鸣沿用 `DELETE /v1/cans/{canId}/like`（父罐不可见仍 404）；取消后从列表消失，再次共鸣按新时间置顶，同时 M6 历史共鸣通知保持原有去重语义与已读状态。
-- **只读与客户端联调**：三条列表纯只读，不修改捞罐池、`seen`、通知未读数或互动计数；点击评论先打开原罐详情并携带目标评论 ID（首版不提供跨页直达深层楼层）；详情访问仍实时鉴权（权限变更时 404 并刷新）；账号切换时客户端须清空本地列表与游标并丢弃旧响应。
+- **只读与客户端联调**：三条列表纯只读，不修改捞罐池、`seen`、通知未读数或互动计数；点击评论经 M8 评论精准定位接口直达目标楼层（`GET /cans/{canId}/comments/{commentId}/context`，见 4.3），M6 通知 `target` 同样可直达；详情访问仍实时鉴权（权限变更时 404 并刷新）；账号切换时客户端须清空本地列表与游标并丢弃旧响应。
+
+### 4.2 跨海发现流（`GET /v1/discovery/cans`）
+
+由 `DiscoveryController` / `DiscoveryService` 承载，挂 `AuthMiddleware`，纯只读（不改 `seen`、捞罐池分值、评论计数或通知已读状态，渲染批查 `can_likes` 只读）。严格查询参数白名单：`mode`（必填 `latest`/`unanswered`）、`sea_id`（可选 SMALLINT 正整数）、`limit`（默认 20，1–50）、`cursor`；未知参数 / 非法取值一律 400 `INVALID_PARAM`。
+
+- **聚合范围（配置白名单）**：仅聚合 `config('can.discovery.allowed_sea_ids')` 白名单内、现存且 `warning_banner` 为空的海（服务层强制排除预警海——即使运营误配置也不会跨海露出，预警海仍可从海目录进入）。空白名单不聚合：不带 `sea_id` 返回 200 空页（入口由客户端按配置隐藏），绝不默认开放全部海。传 `sea_id` 时未知 / 不在白名单 / 预警海统一 404，不区分原因（防枚举）。白名单是运营配置的产品决策值，固化在 `config/can.php`，不走 `.env`；游标不当作鉴权，白名单变化后按当前生效集合过滤。
+- **集合与排序**：`latest` = 生效海集合内他人的 `PUBLIC` 罐头，按 `(created_at DESC, id DESC)`，允许关评罐；`unanswered` = `latest` 集合中进一步满足 `allow_comment = true` 且 `reply_count = 0`（`reply_count` 统计 NORMAL 评论、含作者自评、折叠后可能重新归零，收到首条 NORMAL 评论即退出，无热度加权、无时间截断）。入口文案建议「暂无评论」，不承诺无人回应。
+- **可见性过滤（不复用 `scopeVisibleTo`）**：聚合流显式库侧过滤 `visibility = 'PUBLIC'`、`author_user_id <> 当前登录人`（统一排除本人全部罐头——含本人公开，防止借发现流可见性差异推断本人暗隐藏处置状态；作者自查走 M7）、`sea_id IN (生效集合)` 与双向拉黑对端（`SafetyFacadeInterface::getMutuallyBlockedUserIds()` 一次批量读后 `whereNotIn`）。全部过滤在 `limit + 1` 分页之前完成，连续不可见记录不产生假空页。
+- **游标**：复用 `KeysetCursor`（UTC 微秒 + UUID），查询域 `discovery:{mode}:{sea:{seaId}|all}:{sha256(viewerId) 前 16 位}`；跨模式 / 跨海范围 / 跨账号 / 跨接口复用与损坏游标一律 400。空页返回 200 `{"items":[],"next_cursor":null}`。响应项为 `CanPresenter` 白名单视图（`SHADOW_HIDDEN` 不会出现——非作者不可见，作者被本人排除规则排除）。
+
+### 4.3 评论精准定位与双向翻页（`/comments/{commentId}/context`、`/comments/context-page`）
+
+由 `CommentController` / `CommentService` 扩展，复用父罐可见性唯一实现（`CanService::resolveVisibleCan`）、`CommentPresenter`（整页批量渲染作者与引用，零 N+1）与既有 `idx_comments_can_created` 索引。两条路径均严格查询参数白名单；不改变原 `GET /comments` 的响应结构与行为，禁止 `OFFSET` 或循环调用旧接口。
+
+- **定位（`GET /cans/{canId}/comments/{commentId}/context?radius=`）**：`radius` 默认 10、范围 1–20。先按现有规则鉴权父罐（不可见 404 `CAN_NOT_FOUND`），再查同罐且可见的锚点评论：错误罐、跨罐伪造、已删除、已折叠、作者被双向拉黑、形状非法的锚点统一 404 `COMMENT_NOT_FOUND`，不泄露隐藏原因（客户端可重新请求原罐详情）。锚点前后各按 `(created_at, id)` 严格比较取 `radius + 1` 条（较旧侧倒排取数后反转，较新侧正排），去掉探测行后合并为旧→新列表且锚点只出现一次（整页至多 `2×radius + 1` 条）；周边评论遵循评论列表同一规则（折叠占位、删除与拉黑过滤、引用失效出站归 null）。响应 `{items, anchor_id, older_cursor, newer_cursor}`：无更多时对应游标为 `null`；有更多时游标取当前页可见边界项（向前用最老可见项、向后用最新可见项，严格不包含边界，探测行由下一页重新取回，无缺口无重复）。
+- **单侧翻页（`GET /cans/{canId}/comments/context-page?direction=&cursor=&limit=`）**：`direction` 必填 `older`/`newer`，`cursor` 必填，`limit` 默认 20、范围 1–50。沿请求方向严格不包含边界继续；**返回项一律旧→新排列**（`older` 侧服务端倒排取数后反转），与上下文顺序一致，前端可直接顺序拼接、无重复遗漏。`next_cursor` 取本页可见边界项（`older` 用最旧项、`newer` 用最新项），无更多时为 `null`。
+- **上下文游标域**：独立绑定本人摘要、`can_id` 与方向（`can-context:{canId}:{direction}:{sha256(viewerId) 前 16 位}`）——原单罐评论游标（`can:{canId}`）、跨方向、跨罐、跨账号、损坏 / 缺域游标一律 400；同账号同方向复用合法。
+- **定位入口与只读**：M6 通知 `target` 与 M7 我的评论 `comment.id + can.id` 均可直达定位；两条路径纯只读，一次定位的 SQL 次数不随评论所在页深增长（keyset 严格比较定位）。锚点在点击前失效（删除 / 折叠 / 拉黑）时统一 404 并由客户端回退原罐详情。
 
 ## 5. Safety 联动（CAN / COMMENT 载体）
 
@@ -201,6 +230,7 @@
 | `pool.seen_ttl_seconds` | 604800 | 已捞集合 TTL（7 天），只有实际认领新罐时续期 |
 | `pool.restore_window_minutes` | 120 | 每小时修剪后按 `updated_at` 恢复近期变更投影的窗口 |
 | `pool.rebuild_chunk` | 500 | 按海重建命令的分批大小 |
+| `discovery.allowed_sea_ids` | `[]` | 跨海发现流白名单：仅聚合列出的现存海（服务层强制排除带 `warning_banner` 的海；空数组 = 不聚合，发现流为空页）。运营配置的产品决策值，调整直接改 `config/can.php`，不走 `.env` |
 
 `SCOPED_TOKEN_SECRET`（`.env`，≥ 32 字节）供 `HmacSigner::scopedToken()` 使用，更换会使既有单帖标识失去稳定匹配。
 
@@ -260,4 +290,16 @@
     暗隐藏经事件移出池、pick HTTP 边界（鉴权 / 严格入参 / 404 / 空池 / 限流）
   - `CanReportTest` / `CommentReportTest`：CAN / COMMENT 载体接生产 TargetRegistry——可见性解析、固定标签、
     拉黑 / 隐藏不可报、达阈值自动处置（暗隐藏 / 折叠 + reply_count 同步）、处置器对状态不符目标返回 null
+  - `DiscoveryApiTest`：发现流完整契约——鉴权、严格查询参数白名单与空配置行为（空白名单空页 / 带 sea_id 统一 404）、
+    白名单聚合与预警海强制排除、可见性矩阵（已删 / 私密 / 暗隐藏 / 本人公开 / 本人暗隐藏全排除）、
+    双向拉黑过滤先于分页（无假空页）、同微秒跨海排序与游标翻页、跨域 / 跨海 / 跨模式 / 跨账号游标拒绝、
+    等回应生命周期（关评排除 / 首评退出 / 作者自评退出 / 折叠归零重进）、只读零副作用
+    （`seen` / 池分值 / 评论计数 / 通知已读不变）、1 条 vs 20 条查询次数一致、原海列表与捞罐回归
+  - `CommentContextTest`：评论定位与双向翻页完整契约——鉴权与 radius / direction / cursor / limit 白名单、
+    锚点不可定位统一 404（跨罐 / 已删 / 折叠 / 拉黑 / 父罐不可见 / 形状非法）、首尾与中间锚点 radius 语义
+    （探测行不出站、锚点一次、游标 null 边界）、M6 通知与 M7 我的评论两种入口定位同一目标、同微秒不同 ID 稳定排序、
+    双向翻页拼接无重复遗漏（含翻页间删除与拉黑）、折叠占位 / 引用被拉黑清空 / 分身软删与注销渲染、
+    原单罐游标与跨方向 / 跨罐 / 跨账号游标拒绝、浅层与深层定位 SQL 次数一致
+  - `DiscoveryMigrationTest`：M8 部分索引迁移——精确定义、从 M7 升级 / 回滚 / 重放 / 全新建库、
+    参数化 EXPLAIN (ANALYZE, BUFFERS) 核验发现流首屏 / 深页 / unanswered 与评论定位双向均按索引序扫描无额外 Sort
 - 容器装配契约（`tests/Unit/ContainerTest.php`）：Can 系服务单例、控制器构造注入与每请求重建。
