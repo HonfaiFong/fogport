@@ -60,6 +60,12 @@ final class ErrorCode
     public const int FLASH_QUEUE_EMPTY = 50005;
     /** 重复建聊时所选初始身份与会话既有成员身份不一致（409） */
     public const int CONVERSATION_IDENTITY_LOCKED = 50006;
+    /** 消息不可撤回：非本人消息、类型不属于 TEXT / IMAGE（409） */
+    public const int MESSAGE_RECALL_NOT_ALLOWED = 50007;
+    /** 消息已超过服务端创建时间起的撤回窗口（409） */
+    public const int MESSAGE_RECALL_EXPIRED = 50008;
+    /** 撤回写开关关闭（chat.recall_enabled=false）：拒绝新撤回，本人已撤回重试幂等不受影响（409） */
+    public const int MESSAGE_RECALL_DISABLED = 50009;
 
     // ===== Notification 6xxxx =====
     public const int PUSH_TOKEN_INVALID = 60001;

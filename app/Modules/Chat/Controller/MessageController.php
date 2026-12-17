@@ -145,6 +145,26 @@ final class MessageController
     }
 
     /**
+     * POST /v1/conversations/{conversationId}/messages/{seq}/recall：撤回本人图文消息。
+     * 请求体仅接受空 JSON 对象 {}；seq 为十进制字符串（PG BIGINT，非法 400）。
+     * 首次 200 返回 {target_seq, recall_seq}；重复撤回幂等返回同一结果。
+     *
+     * @throws JsonException
+     */
+    public function recall(Request $request, string $conversationId, string $seq): Response
+    {
+        Validator::validateJson($request, []);
+
+        $result = $this->messages->recall(
+            $request->requireIdentity()['user_id'],
+            $conversationId,
+            SeqInput::parsePositive($seq, 'seq'),
+        );
+
+        return ApiResponse::ok($request, $result);
+    }
+
+    /**
      * seq / 水位入参：查询串或 JSON 字符串里的合法十进制数，范围 PG BIGINT；
      * 缺省返回 null，数组等非法类型直接 400（杜绝 (string) array 警告变 500）。
      *

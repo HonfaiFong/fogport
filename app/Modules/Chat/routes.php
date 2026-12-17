@@ -22,11 +22,16 @@ Route::post('/v1/push/auth', [PushAuthController::class, 'auth'])
 Route::group('/v1/conversations', static function () use ($rateLimit): void {
     Route::post('/from-content', [ConversationController::class, 'store'])->middleware([$rateLimit('create')]);
     Route::get('', [ConversationController::class, 'index']);
+    // 静态路径先于 {conversationId} 动态资源路径注册（未读汇总 / 置顶列表）
+    Route::get('/unread-count', [ConversationController::class, 'unreadCount']);
+    Route::get('/pinned', [ConversationController::class, 'pinned']);
 
     Route::group('/{conversationId}', static function () use ($rateLimit): void {
         Route::get('/messages', [MessageController::class, 'index']);
         Route::post('/messages', [MessageController::class, 'store'])->middleware([$rateLimit('send')]);
+        Route::post('/messages/{seq}/recall', [MessageController::class, 'recall']);
         Route::post('/read', [MessageController::class, 'read']);
         Route::post('/reveal', [MessageController::class, 'reveal']);
+        Route::patch('/preferences', [ConversationController::class, 'preferences']);
     });
 })->middleware([new AuthMiddleware()]);

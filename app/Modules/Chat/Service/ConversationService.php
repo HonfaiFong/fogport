@@ -7,17 +7,22 @@ namespace app\Modules\Chat\Service;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Can\Facade\CanChatFacadeInterface;
+use app\Modules\Chat\Enum\ConversationFolder;
+use app\Modules\Chat\Enum\ConversationPreferenceField;
 use app\Modules\Chat\Model\Conversation;
 use app\Modules\Chat\Model\ConversationMember;
+use app\Modules\Chat\Model\Message;
 use app\Modules\Chat\Presenter\ConversationPresenter;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\support\KeysetCursor;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use JsonException;
+use LogicException;
 use Ramsey\Uuid\Uuid;
 
 /**
@@ -33,8 +38,14 @@ use Ramsey\Uuid\Uuid;
  *   继续访问走列表与消息端点，不提供隐藏来源的复用回退；
  * - 授权复核一律查 Safety PG 真值（任一方向拉黑统一 404）；
  * - 列表读：本人域与对端域一次 join 完成库侧过滤（拉黑对端在分页前排除），
- *   keyset 游标绑定查询域（本人摘要，防明文 UUID 入 base64），未读数与对端资料
- *   按页批量读，无逐会话 N+1。
+ *   keyset 游标绑定查询域（本人摘要 + 分区，防明文 UUID 入 base64），未读数与对端资料
+ *   按页批量读，无逐会话 N+1；普通列表与置顶列表共用同一份成员联查基查询；
+ * - 未读汇总与逐会话 unread_count（ConversationMember::unreadMessages）共用
+ *   Message::applyUnreadPredicate 唯一谓词实现（对方发送、本人水位后、TEXT / IMAGE 白名单、
+ *   未撤回），单条聚合查询一次算全量；
+ * - 偏好设置（置顶 / 归档）在用户对锁内条件更新成员行：状态迁移收敛在 match 单点，
+ *   重复置顶 / 归档零写入不刷新排序，归档清置顶、置顶清归档（互斥），仅实际变化才投递
+ *   仅推本人的自端同步提醒，响应体由迁移结果直接给出（不提交后再读一遍成员行）。
  * 本服务无状态（不持连接），容器装配 singleton。
  */
 final readonly class ConversationService
@@ -43,6 +54,7 @@ final readonly class ConversationService
         private IdentityFacadeInterface $identity,
         private SafetyFacadeInterface $safety,
         private CanChatFacadeInterface $canChat,
+        private ChatRealtimeService $realtime,
     ) {
     }
 
@@ -146,38 +158,42 @@ final readonly class ConversationService
      * 会话列表：按最近活动（last_msg_at DESC, id DESC）keyset 分页，默认 20、最大 50。
      * 本人域与对端域一次 join 在库侧过滤（含拉黑对端排除），再取 limit+1，无空缺页。
      *
+     * 分区（$folder）：不带 folder 保持旧客户端既有契约（全部可见会话、原顺序与
+     * chat:{digest} 游标域）；inbox 只返回非归档且非置顶项（chat:inbox:{digest}），
+     * archive 只返回本人已归档项（chat:archive:{digest}）——游标域跨分区互传一律 400。
+     *
      * @return array{items: list<array>, next_cursor: ?string}
      * @throws BusinessException 游标非法或跨用户复用 400（零结果页同样先校验游标）
      * @throws JsonException 游标编码失败（理论不可达，last_msg_at 恒为合法时间）
      */
-    public function listForUser(string $viewerId, int $limit = 20, ?string $cursor = null): array
+    public function listForUser(string $viewerId, int $limit = 20, ?string $cursor = null, ?ConversationFolder $folder = null): array
     {
         $viewerId = strtolower($viewerId);
         $limit = min(max($limit, 1), 50);
-        $scope = 'chat:' . self::viewerDigest($viewerId);
+        $scope = self::cursorScope($viewerId, match ($folder) {
+            null => '',
+            ConversationFolder::Inbox => ':inbox',
+            ConversationFolder::Archive => ':archive',
+        });
 
-        $query = Conversation::query()
-            ->join('conversation_members as mine', static fn ($join) => $join
-                ->on('mine.conversation_id', '=', 'conversations.id')
-                ->where('mine.user_id', '=', $viewerId))
-            ->join('conversation_members as peer', static fn ($join) => $join
-                ->on('peer.conversation_id', '=', 'conversations.id')
-                ->where('peer.user_id', '!=', $viewerId));
-        // 任一方向拉黑的会话对双方隐藏：对端成员拉黑在库侧过滤（分页前完成，无空缺页）
-        $blockedPeers = $this->safety->getMutuallyBlockedUserIds($viewerId);
-        if ($blockedPeers !== []) {
-            $query->whereNotIn('peer.user_id', $blockedPeers);
-        }
+        $query = $this->memberJoinedQuery($viewerId);
+        // 分区谓词只作用于本人成员行（置顶与归档互斥，不会同时出现）
+        $query = match ($folder) {
+            null => $query,
+            ConversationFolder::Inbox => $query->whereNull('mine.pinned_at')->whereNull('mine.archived_at'),
+            ConversationFolder::Archive => $query->whereNotNull('mine.archived_at'),
+        };
         if ($cursor !== null) {
-            // 游标绑定查询域（本人摘要），跨用户复用一律 400
+            // 游标绑定查询域（本人摘要 + 分区），跨用户 / 跨分区复用一律 400；
+            // 解码在任何数据库查询之前完成，非法 / 跨域游标直接 400 免查库。
+            // 范围下界 + keyset 行构造器元组比较（与 (last_msg_at < $since) OR (last_msg_at = $since AND id < $sinceId)
+            // 严格等价）：整个条件下推排序索引扫描，命中 LIMIT 即止、零额外 Sort
             [$since, $sinceId] = KeysetCursor::decode($cursor, $scope);
-            $query->where(static function ($q) use ($since, $sinceId): void {
-                $q->where('conversations.last_msg_at', '<', $since)
-                    ->orWhere(static fn ($inner) => $inner
-                        ->where('conversations.last_msg_at', $since)
-                        ->where('conversations.id', '<', $sinceId));
-            });
+            $query->where('conversations.last_msg_at', '<=', $since)
+                ->whereRaw('(conversations.last_msg_at, conversations.id) < (?, ?)', [$since, $sinceId]);
         }
+        // 任一方向拉黑的会话对双方隐藏：对端成员拉黑在库侧过滤（分页前完成，无空缺页）
+        $query = $this->applyVisibleScope($query, $viewerId);
 
         // keyset 翻页需要 (last_msg_at, id) 双列稳定排序；limit+1 判断下一页
         $rows = $query->addSelect('conversations.*')
@@ -193,6 +209,166 @@ final readonly class ConversationService
             'items' => $this->renderConversations($page, $viewerId),
             // 游标行取自库侧过滤后的整页（全部可见），保证翻页无缺口
             'next_cursor' => $hasMore ? self::encodeCursor($page->last(), $scope) : null,
+        ];
+    }
+
+    /**
+     * 置顶列表：仅返回可见（排除双向拉黑，分页前库侧过滤）且本人 pinned_at 非空的会话，
+     * 按 (pinned_at DESC, conversation_id DESC) 倒序 keyset 分页（重复置顶不刷新排序，
+     * 置顶时刻即稳定排序键），游标域绑定 chat:pinned:{digest}。$limit 由控制器严格收敛 1..50。
+     *
+     * @return array{items: list<array>, next_cursor: ?string}
+     * @throws BusinessException 游标非法或跨用户复用 400
+     * @throws JsonException 游标编码失败（理论不可达，pinned_at 恒为合法时间）
+     */
+    public function listPinned(string $viewerId, int $limit = 20, ?string $cursor = null): array
+    {
+        $viewerId = strtolower($viewerId);
+        $scope = self::cursorScope($viewerId, ':pinned');
+
+        $query = $this->memberJoinedQuery($viewerId)->whereNotNull('mine.pinned_at');
+        if ($cursor !== null) {
+            // 解码在任何数据库查询之前完成，非法 / 跨域游标直接 400 免查库；
+            // 游标条件与排序完全对齐 idx_conversation_members_user_pinned (user_id, pinned_at DESC, conversation_id DESC)：
+            // 范围下界 + keyset 行构造器元组比较（与 (pinned_at < $since) OR (pinned_at = $since AND conversation_id < $sinceId)
+            // 严格等价）：整个条件下推部分索引、按索引序扫描命中 LIMIT 即止、零额外 Sort
+            [$since, $sinceId] = KeysetCursor::decode($cursor, $scope);
+            $query->where('mine.pinned_at', '<=', $since)
+                ->whereRaw('(mine.pinned_at, mine.conversation_id) < (?, ?)', [$since, $sinceId]);
+        }
+        // 拉黑对端在分页前排除（无空缺页）
+        $query = $this->applyVisibleScope($query, $viewerId);
+
+        $rows = $query->addSelect('conversations.*', 'mine.pinned_at as mine_pinned_at')
+            ->orderByDesc('mine.pinned_at')
+            ->orderByDesc('mine.conversation_id')
+            ->limit($limit + 1)
+            ->get();
+        $hasMore = $rows->count() > $limit;
+        /** @var \Illuminate\Database\Eloquent\Collection<int, Conversation> $page */
+        $page = $rows->take($limit);
+
+        return [
+            'items' => $this->renderConversations($page, $viewerId),
+            // 游标行取置顶时刻（排序键本身），与活动列表游标域互不相通
+            'next_cursor' => $hasMore ? self::encodePinnedCursor($page->last(), $scope) : null,
+        ];
+    }
+
+    /**
+     * 未读汇总：total / unread_conversations / archived_unread（后者是前者子集）。
+     * 与逐会话 unread_count（ConversationMember::unreadMessages）共用 Message::applyUnreadPredicate
+     * 唯一谓词实现：本人成员行 × 对端成员行 join（排除双向拉黑），对方发送、seq 大于本人水位、
+     * TEXT / IMAGE 白名单、未撤回；单条聚合查询一次算全量（无逐会话循环、
+     * 禁止 last_seq - last_read_seq 口径）；对端注销的会话按列表既有约定保持可见照常计数；
+     * 与 M6 互动通知未读完全独立。
+     *
+     * @return array{total: int, unread_conversations: int, archived_unread: int}
+     */
+    public function unreadSummary(string $viewerId): array
+    {
+        $viewerId = strtolower($viewerId);
+        $query = Message::applyUnreadPredicate(
+            DB::table('messages')
+                ->join('conversation_members as mine', static fn ($join) => $join
+                    ->on('mine.conversation_id', '=', 'messages.conversation_id')
+                    ->where('mine.user_id', '=', $viewerId))
+                ->join('conversation_members as peer', static fn ($join) => $join
+                    ->on('peer.conversation_id', '=', 'messages.conversation_id')
+                    ->where('peer.user_id', '!=', $viewerId)),
+            'mine',
+        );
+        // 拉黑对端的会话整体隐藏（与列表同一份真值过滤），未读一并排除
+        $blockedPeers = $this->safety->getMutuallyBlockedUserIds($viewerId);
+        if ($blockedPeers !== []) {
+            $query->whereNotIn('peer.user_id', $blockedPeers);
+        }
+
+        $row = $query->selectRaw('count(*) as total, count(distinct messages.conversation_id) as conversations, count(*) filter (where mine.archived_at is not null) as archived')
+            ->first();
+
+        return [
+            'total' => (int) ($row->total ?? 0),
+            'unread_conversations' => (int) ($row->conversations ?? 0),
+            'archived_unread' => (int) ($row->archived ?? 0),
+        ];
+    }
+
+    /**
+     * 设置本人会话偏好（置顶 / 归档，每次一个字段）：用户对锁内复核成员资格与双向拉黑
+     * （非成员 / 不存在 / 拉黑统一 404）后按锁内成员行当前状态裁决迁移：无变化零写入
+     * 直接返回原状态（重复置顶不刷新 pinned_at 排序，取消不恢复旧状态）；有变化时目标
+     * 时间只算一次，载荷与最终状态单点构造——置顶清归档、归档清置顶（互斥），取消归档
+     * 不恢复历史置顶。仅在状态实际变化时投递仅推本人其他设备的自端同步提醒
+     * （绝不向对端发送设置变更），且绝不写 conversations 的活动时间。
+     * 200 响应体由迁移结果给出（不提交后再读一遍成员行），与 05-chat.md 定稿一致。
+     * 禁言仍允许整理自己既有会话（发言资格不在此路径）。
+     *
+     * @return array{pinned: bool, pinned_at: ?string, archived: bool, archived_at: ?string} 本人最终偏好状态
+     * @throws BusinessException 非成员 / 已拉黑 / 不存在 404
+     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
+     */
+    public function updatePreference(string $userId, string $conversationId, ConversationPreferenceField $field, bool $value): array
+    {
+        $userId = strtolower($userId);
+        $membership = $this->locateMembership($userId, $conversationId);
+        $peerId = $membership->peer->user_id;
+        $conversationId = $membership->member->conversation_id;
+
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
+        [$pinnedAt, $archivedAt] = DB::transaction(function () use ($userId, $peerId, $conversationId, $field, $value): array {
+            $this->safety->lockUserPair($userId, $peerId);
+            // 锁内复核成员资格与双向拉黑（PG 真值）：非成员 / 不存在 / 拉黑统一 404
+            $member = ConversationMember::query()
+                ->scopes(['ofConversation' => [$conversationId], 'ofUser' => [$userId]])
+                ->first()
+                ?? throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
+            if ($this->safety->isMutuallyBlocked($userId, $peerId)) {
+                throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
+            }
+
+            // 先从锁内成员行读当前偏好状态，按字段与目标值裁决是否变化
+            $pinnedAt = $member->pinned_at;
+            $archivedAt = $member->archived_at;
+            $changed = match ($field) {
+                ConversationPreferenceField::Pinned => ($pinnedAt !== null) !== $value,
+                ConversationPreferenceField::Archived => ($archivedAt !== null) !== $value,
+            };
+            if (!$changed) {
+                // 无变化零写入：重复置顶不刷新排序，取消不恢复旧状态，也不投递提醒；
+                // 直接返回锁内读到的当前状态（不提交后再查一遍）
+                return [$pinnedAt, $archivedAt];
+            }
+
+            // 有变化：目标时间只算一次；写入载荷与最终状态单点构造（互斥：置顶清归档、
+            // 归档清置顶；取消操作只清本字段，取消归档不恢复历史置顶）。查询构造器绑定
+            // 时间用带微秒偏移的 ISO 字符串避免 grammar 截断到秒，响应体用同一时刻的
+            // Carbon 值，与落库值一致
+            $now = CarbonImmutable::now();
+            $nowBinding = $now->format('Y-m-d\TH:i:s.uP');
+            [$payload, $nextPinnedAt, $nextArchivedAt] = match ($field) {
+                ConversationPreferenceField::Pinned => $value
+                    ? [['pinned_at' => $nowBinding, 'archived_at' => null], $now, null]
+                    : [['pinned_at' => null], null, $archivedAt],
+                ConversationPreferenceField::Archived => $value
+                    ? [['archived_at' => $nowBinding, 'pinned_at' => null], null, $now]
+                    : [['archived_at' => null], $pinnedAt, null],
+            };
+            ConversationMember::query()
+                ->scopes(['ofConversation' => [$conversationId], 'ofUser' => [$userId]])
+                ->update($payload);
+
+            // 设置实际变化：仅提醒本人其他设备刷新（绝不向对端发送个人设置变更）
+            $this->realtime->dispatch(ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, $conversationId, targetUserId: $userId);
+
+            return [$nextPinnedAt, $nextArchivedAt];
+        });
+
+        return [
+            'pinned' => $pinnedAt !== null,
+            'pinned_at' => $pinnedAt?->utc()->toIso8601String(),
+            'archived' => $archivedAt !== null,
+            'archived_at' => $archivedAt?->utc()->toIso8601String(),
         ];
     }
 
@@ -278,9 +454,59 @@ final readonly class ConversationService
         return substr(hash('sha256', $viewerId), 0, 16);
     }
 
+    /**
+     * 分区游标域统一构造（与 05-chat.md 契约一一对应）：chat[:inbox|:archive|:pinned]:{digest}。
+     * $partition 传空串即旧客户端全量域（旧游标兼容），传 :inbox / :archive / :pinned 即分区域；
+     * 各域互不相通，跨域复用由 KeysetCursor::decode 一律 400。
+     */
+    private static function cursorScope(string $viewerId, string $partition = ''): string
+    {
+        return 'chat' . $partition . ':' . self::viewerDigest($viewerId);
+    }
+
+    /**
+     * 列表基查询（普通列表 / 置顶列表公共成员联查）：conversations × 本人成员行 × 对端成员行
+     * 一次 join；分区谓词 / 游标 / 排序与拉黑过滤由调用方按各自契约追加。
+     */
+    private function memberJoinedQuery(string $viewerId): Builder
+    {
+        return Conversation::query()
+            ->join('conversation_members as mine', static fn ($join) => $join
+                ->on('mine.conversation_id', '=', 'conversations.id')
+                ->where('mine.user_id', '=', $viewerId))
+            ->join('conversation_members as peer', static fn ($join) => $join
+                ->on('peer.conversation_id', '=', 'conversations.id')
+                ->where('peer.user_id', '!=', $viewerId));
+    }
+
+    /**
+     * 可见范围（列表 / 置顶列表共用）：任一方向拉黑的会话对双方隐藏，
+     * 对端成员拉黑在库侧过滤（分页前完成，无空缺页）。
+     */
+    private function applyVisibleScope(Builder $query, string $viewerId): Builder
+    {
+        $blockedPeers = $this->safety->getMutuallyBlockedUserIds($viewerId);
+        if ($blockedPeers !== []) {
+            $query->whereNotIn('peer.user_id', $blockedPeers);
+        }
+
+        return $query;
+    }
+
     /** @throws JsonException */
     private static function encodeCursor(Conversation $conversation, string $scope): string
     {
         return KeysetCursor::encode($conversation->last_msg_at?->utc()->format('Y-m-d\TH:i:s.uP'), $conversation->id, $scope);
+    }
+
+    /** @throws JsonException */
+    private static function encodePinnedCursor(Conversation $conversation, string $scope): string
+    {
+        // 置顶游标键取本人成员行的 pinned_at（置顶列表的排序键），由 listPinned 联查带回
+        $pinnedAt = $conversation->getAttribute('mine_pinned_at')
+            ?? throw new LogicException("会话 $conversation->id 缺失置顶游标键");
+        $moment = $pinnedAt instanceof CarbonImmutable ? $pinnedAt : CarbonImmutable::parse((string) $pinnedAt);
+
+        return KeysetCursor::encode($moment->utc()->format('Y-m-d\TH:i:s.uP'), $conversation->id, $scope);
     }
 }

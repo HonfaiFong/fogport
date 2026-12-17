@@ -13,10 +13,12 @@ use LogicException;
 /**
  * 会话出站白名单：id / source_type / last_msg_preview / last_msg_at /
  * unread_count / peer（经 Identity renderConversationPeersBatch 批量白名单渲染）/
- * me（本人成员的初始身份与已读水位）。
+ * me（本人成员的初始身份、已读水位与本人偏好布尔态 pinned / archived）。
  *
  * 隐私红线：对端未亮真身时 peer 只含 mode/display_name/avatar_code/mood_tag，
  * 绝不携带底层 user_id / persona_id / 跨场景标识；本人成员行可以携带自己的 persona_id。
+ * 置顶 / 归档是本人维度偏好：只出现在本人 me 视图（布尔态；完整时刻仅本人偏好接口返回），
+ * 绝不进入对端视图，也绝不修改 last_msg_at / last_msg_preview 等会话活动字段。
  */
 final class ConversationPresenter
 {
@@ -62,6 +64,8 @@ final class ConversationPresenter
                     'persona_id' => $mineRow->persona_id,
                     'revealed' => $mineRow->identity_revealed,
                     'last_read_seq' => (string) $mineRow->last_read_seq,
+                    'pinned' => $mineRow->pinned_at !== null,
+                    'archived' => $mineRow->archived_at !== null,
                 ],
             ];
         }

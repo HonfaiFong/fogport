@@ -158,11 +158,22 @@ $container->singleton(DiscoveryService::class, static function (Container $conta
     );
 });
 
-// Chat：CanChatFacade（复用 Can 可见性唯一实现）走接口桥接；会话 / 消息 / 实时服务全类依赖自动装配
+// Chat：CanChatFacade（复用 Can 可见性唯一实现）走接口桥接；会话 / 实时服务全类依赖自动装配；
+// 消息服务带撤回窗口 / 撤回写开关标量依赖：闭包注入并经构造期严格校验（非法配置启动期即失败）
 $container->singleton(CanChatFacadeInterface::class, CanChatFacade::class);
 $container->singleton(ConversationService::class);
-$container->singleton(MessageService::class);
 $container->singleton(ChatRealtimeService::class);
+$container->singleton(MessageService::class, static function (Container $container): MessageService {
+    // 撤回窗口 / 写开关原始 config 值直接进构造，严格校验收敛在 MessageService 构造唯一入口
+    return new MessageService(
+        $container[IdentityFacadeInterface::class],
+        $container[SafetyFacadeInterface::class],
+        $container[ConversationService::class],
+        $container[ChatRealtimeService::class],
+        config('chat.recall_window_seconds'),
+        config('chat.recall_enabled'),
+    );
+});
 
 // Notification：CanNotificationFacade（只读批量可见性裁决）走接口桥接；通知 / 实时服务全类依赖自动装配
 $container->singleton(CanNotificationFacadeInterface::class, CanNotificationFacade::class);

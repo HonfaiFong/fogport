@@ -7,6 +7,7 @@ namespace tests\Feature\Chat;
 use app\Modules\Chat\Service\ChatRealtimeService;
 use app\queue\redis\fast\ChatRealtimeConsumer;
 use app\support\Realtime\RealtimePusher;
+use app\support\UuidV7;
 use Illuminate\Support\Facades\DB;
 use JsonException;
 use tests\Support\HttpKernel;
@@ -99,24 +100,111 @@ final class ChatRealtimeTest extends ChatTestCase
         $this->assertSame('1', $view['seq']);
     }
 
-    public function testRevealNotifiesPeerOnlyWithEmptyPayload(): void
+    public function testFirstRevealNotifiesPeerAndSelfDevicesThenStaysSilentOnRepeat(): void
     {
         // 作者为未亮相 PERSONA：亮相动作生效并投递任务（REAL 成员创建即已亮相，是无操作）
         $fixture = $this->makePersonaConversation();
         $conversationId = $fixture['conversation']['id'];
+        $authorId = strtolower($fixture['author']['id']);
+        // 双方先各自归档：首次亮相解除双方归档，本人其他设备经自端帧感知
+        $this->patchPreferences($fixture['author'], $conversationId, ['archived' => true]);
+        $this->patchPreferences($fixture['initiator'], $conversationId, ['archived' => true]);
+        $this->flushRealtimeQueue();
 
         $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal");
 
+        // 恰好两条任务：对端 PEER_REVEALED（携带亮相者），本人 SELF_SYNC_REQUIRED（只带目标本人）
         $jobs = $this->queuedRealtimeJobs();
-        $this->assertCount(1, $jobs);
-        $this->assertSame(ChatRealtimeService::EVENT_PEER_REVEALED, $jobs[0]['data']['event']);
-        $this->assertSame($conversationId, $jobs[0]['data']['conversation_id']);
-        $this->assertSame(strtolower($fixture['author']['id']), $jobs[0]['data']['actor_user_id'], '亮相任务携带亮相者标识');
-        $this->assertArrayNotHasKey('targets', $jobs[0]['data'], '目标由消费者按成员行裁决，不入任务');
+        $this->assertCount(2, $jobs, json_encode($jobs));
+        $peerJob = $jobs[0]['data']['event'] === ChatRealtimeService::EVENT_PEER_REVEALED ? $jobs[0] : $jobs[1];
+        $selfJob = $jobs[0] === $peerJob ? $jobs[1] : $jobs[0];
+        $this->assertSame(ChatRealtimeService::EVENT_PEER_REVEALED, $peerJob['data']['event']);
+        $this->assertSame($conversationId, $peerJob['data']['conversation_id']);
+        $this->assertSame($authorId, $peerJob['data']['actor_user_id'], '亮相任务携带亮相者标识');
+        $this->assertArrayNotHasKey('targets', $peerJob['data'], '目标由消费者按成员行裁决，不入任务');
+        $this->assertSame(ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, $selfJob['data']['event']);
+        $this->assertSame($conversationId, $selfJob['data']['conversation_id']);
+        $this->assertSame($authorId, $selfJob['data']['target_user_id'], '自端任务目标必须是亮相者本人（多端刷新）');
+        $this->assertArrayNotHasKey('actor_user_id', $selfJob['data']);
 
+        // 消费后对端收 PEER_REVEALED、本人收 SELF_SYNC_REQUIRED，帧载荷均为空对象
         $this->consumeQueue();
+        [$first, $second] = $this->events();
+        $initiatorId = strtolower($fixture['initiator']['id']);
+        $peerFrame = $first['channels'][0] === "private-user-$initiatorId" ? $first : $second;
+        $selfFrame = $first === $peerFrame ? $second : $first;
+        $this->assertFrame($peerFrame, $initiatorId, ChatRealtimeService::EVENT_PEER_REVEALED);
+        $this->assertFrame($selfFrame, $authorId, ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED);
+
+        // 首次亮相解除双方归档（归档恢复由 05-chat 自动恢复契约另行覆盖）
+        foreach (DB::table('conversation_members')->where('conversation_id', $conversationId)->pluck('archived_at') as $archivedAt) {
+            $this->assertNull($archivedAt, '首次亮相应解除双方归档');
+        }
+
+        // 重复亮相零写入：无任何新事件
+        $this->postEmptyObject($fixture['author'], "/v1/conversations/$conversationId/reveal");
+        $this->assertSame([], $this->queuedRealtimeJobs(), '重复亮相不得再投递任何任务');
+        $this->consumeQueue();
+        $this->assertCount(2, $this->events(), '重复亮相不得产生新帧');
+    }
+
+    public function testReadAdvancePushesSelfSyncFrameToOwnerOnly(): void
+    {
+        // 已读水位实际推进：SELF_SYNC 帧只推本人私有频道（绝不通知对端泄露已读行为）
+        $fixture = $this->makeConversation();
+        $conversationId = $fixture['conversation']['id'];
+        $this->sendViaHttp($fixture['author'], $conversationId);
+        $this->flushRealtimeQueue();
+
+        $this->postRaw($fixture['initiator'], "/v1/conversations/$conversationId/read", ['last_read_seq' => '1'], 200);
+
+        $consumer = new ChatRealtimeConsumer();
+        foreach ($this->queuedRealtimeJobs() as $job) {
+            $consumer->consume($job['data']);
+        }
+        $this->flushRealtimeQueue();
+
+        $frames = $this->events();
+        $this->assertCount(1, $frames, json_encode($frames));
+        $this->assertFrame($frames[0], strtolower($fixture['initiator']['id']), ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED);
+    }
+
+    public function testSelfSyncJobsDroppedOnBadShapeForeignTargetBlockAndInactiveOwner(): void
+    {
+        // SELF_SYNC 消费端安全守卫：形状 / 成员资格 / 拉黑 / 账号活跃逐层拦截
+        $fixture = $this->makeConversation();
+        $conversationId = $fixture['conversation']['id'];
+        $service = $this->service();
+        $initiatorId = strtolower($fixture['initiator']['id']);
+
+        // 形状守卫：缺失 / 非法 UUID / 数组类型 target 一律静默丢弃
+        $service->consume(['event' => ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, 'conversation_id' => $conversationId]);
+        $service->consume(['event' => ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, 'conversation_id' => $conversationId, 'target_user_id' => 'not-a-uuid']);
+        $service->consume(['event' => ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, 'conversation_id' => $conversationId, 'target_user_id' => ['00000000-0000-7000-8000-000000000000']]);
+        $this->assertSame([], $this->events(), '非法形状自端任务必须被丢弃');
+
+        // 伪造非成员 target：静默丢弃（目标必须经成员行现场复核）
+        $service->consume(['event' => ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, 'conversation_id' => $conversationId, 'target_user_id' => UuidV7::generate()]);
+        $this->assertSame([], $this->events(), '非成员目标的自端任务必须被丢弃');
+
+        // 双向拉黑期间：静默丢弃
+        $block = $this->blocks->blockUsersInternal($fixture['author']['id'], $fixture['initiator']['id'], 'CAN', '一条罐头');
+        $service->consume(['event' => ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, 'conversation_id' => $conversationId, 'target_user_id' => $initiatorId]);
+        $this->assertSame([], $this->events(), '拉黑期间自端任务必须被丢弃');
+        $this->blocks->unblock($fixture['author']['id'], $block['id']);
+
+        // 目标本人封禁：跳过零推送；注销：同样跳过
+        DB::table('users')->where('id', $fixture['initiator']['id'])->update(['status' => 3]);
+        $service->consume(['event' => ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, 'conversation_id' => $conversationId, 'target_user_id' => $initiatorId]);
+        $this->assertSame([], $this->events(), '封禁目标停止提醒');
+        $this->deleteUserRow($fixture['initiator']['id']);
+        $service->consume(['event' => ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, 'conversation_id' => $conversationId, 'target_user_id' => $initiatorId]);
+        $this->assertSame([], $this->events(), '注销目标停止提醒');
+
+        // 对照：活跃成员目标恢复推送
+        $service->consume(['event' => ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, 'conversation_id' => $conversationId, 'target_user_id' => $fixture['author']['id']]);
         [$frame] = $this->events();
-        $this->assertFrame($frame, strtolower($fixture['initiator']['id']), ChatRealtimeService::EVENT_PEER_REVEALED);
+        $this->assertFrame($frame, strtolower($fixture['author']['id']), ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED);
     }
 
     public function testConsumerDerivesTargetsFromMembersAndRejectsArbitraryActor(): void

@@ -16,16 +16,15 @@ use app\support\UuidV7;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
 use stdClass;
-use support\Log;
 use Throwable;
-use Webman\RedisQueue\Redis;
 
 /**
- * 消息：seq 可靠同步（幂等发送 / 增量拉取 / 已读水位）与单向亮真身。
+ * 消息：seq 可靠同步（幂等发送 / 增量拉取 / 已读水位）、单向亮真身与消息撤回。
  *
  * 并发约定（锁协议：用户对咨询锁 → users/personas 行锁 → conversations 行 UPDATE → messages）：
- * - 写路径（发送 / 亮相）在单个 PG 事务内先取 Safety 用户对咨询锁（与拉黑协议共用），
+ * - 写路径（发送 / 亮相 / 撤回）在单个 PG 事务内先取 Safety 用户对咨询锁（与拉黑协议共用），
  *   复核拉黑与对端资格（PG 真值）；本人成员行联查会话 last_seq 一次读出，之后经
  *   appendMessage 以 Eloquent UPDATE 推进水位（UPDATE 自身持会话行锁）并插入消息——
  *   每会话唯一 seq 写入口在用户对锁内串行；消息、成员状态、预览与 seq 同事务写入，
@@ -35,12 +34,22 @@ use Webman\RedisQueue\Redis;
  * - 发送按锁内当前亮相状态裁决发言模式：已亮相（含 REAL 成员）以真身发言，
  *   未亮相以初始分身发言（软删分身经资格校验拒绝）；
  * - 幂等先查再分配 seq：用户对锁内串行，同一 client_msg_id 同正文 200 原序号、
- *   不同正文 409，唯一约束只作不变式兜底；
+ *   不同正文 409，唯一约束只作不变式兜底；命中已撤回消息重放统一 409（不返回原正文，
+ *   禁止按新消息复活——现有同键重放规则的唯一例外）；
+ * - 撤回在用户对锁内复核原消息作者、类型与窗口：已撤回原样返回同一 {target_seq, recall_seq}
+ *   （不推进 seq 不再提醒），首次撤回经 appendMessage 分配控制 seq 写 SYSTEM_RECALL 并同事务
+ *   标记原行（recalled_at / recall_seq 成对、body 清空为 {} 不泄露原文）、推进预览
+ *   「撤回了一条消息」（不清空双方归档）；新撤回写受 chat.recall_enabled 开关门禁
+ *   （上线前默认 false，回退先关新写入保留读端；本人已撤回重试幂等不受开关影响）；
  * - 已读只需用户对锁保护关系，轻量读 last_seq 做未来水位裁决，条件更新推进单行水位；
+ *   水位实际推进后仅向本人其他设备投递自端同步提醒（绝不通知对端泄露已读行为）；
+ * - 新发有效消息与首次亮相在原事务锁内解除双方归档（幂等重放 / 重复亮相 / 已读 / 撤回均不解除）；
+ *   首次亮相对端收 PEER_REVEALED、本人同时收 SELF_SYNC_REQUIRED（重复亮相零写入无事件）；
  * - 读路径无锁：拉黑判定查 PG 真值，已拉黑会话对双方隐藏（统一 404）；
  * - 敏感词初筛（纯 CPU DFA）与请求解析在事务前；渲染、Redis 投递、实时 HTTP 全部在事务后；
- * - 实时提醒经 DB::afterCommit 投递 chat-realtime 队列（同步回环推送 HTTP 隔离出业务 Worker，不做发送前频道查询），
- *   WS 或 consumer_fast 关闭时不投递避免积压；投递失败只影响提醒，HTTP after_seq 仍可补齐。
+ * - 实时提醒经 ChatRealtimeService::dispatch（DB::afterCommit 投递 chat-realtime 队列，
+ *   同步回环推送 HTTP 隔离出业务 Worker，不做发送前频道查询），WS 或 consumer_fast 关闭时
+ *   不投递避免积压；投递失败只影响提醒，HTTP after_seq 仍可补齐。
  * 本服务无状态（不持连接），容器装配 singleton。
  */
 final readonly class MessageService
@@ -51,11 +60,56 @@ final readonly class MessageService
     /** SYSTEM_REVEAL 的固定预览文案（对双方一致，不区分视角） */
     private const string REVEAL_PREVIEW = '亮出了真身';
 
+    /** SYSTEM_RECALL 的固定预览文案：撤回作为最新活动让会话上浮 */
+    private const string RECALL_PREVIEW = '撤回了一条消息';
+
+    /** 撤回窗口（秒，自服务端创建时间起）；构造函数经 parseRecallWindowSeconds 唯一严格校验 */
+    private readonly int $recallWindowSeconds;
+
+    /** 撤回写开关（上线前默认 false：原文留存与举报政策待确认）；构造函数经 parseRecallEnabled 唯一严格校验 */
+    private readonly bool $recallEnabled;
+
     public function __construct(
         private IdentityFacadeInterface $identity,
         private SafetyFacadeInterface $safety,
         private ConversationService $conversations,
+        private ChatRealtimeService $realtime,
+        mixed $recallWindowSeconds,
+        mixed $recallEnabled,
     ) {
+        // 配置校验收敛在构造唯一入口（对齐 M8-07）：调用方直接传原始 config 值，非法即启动期失败
+        $this->recallWindowSeconds = self::parseRecallWindowSeconds($recallWindowSeconds);
+        $this->recallEnabled = self::parseRecallEnabled($recallEnabled);
+    }
+
+    /**
+     * 撤回窗口配置的严格解析（仅构造函数调用）：仅接受正整数，
+     * 禁止布尔 / 数字字符串 / 浮点 / 非正值隐式放行。
+     *
+     * @throws InvalidArgumentException 配置非法时（启动期即失败，不带病运行）
+     */
+    private static function parseRecallWindowSeconds(mixed $raw): int
+    {
+        if (!is_int($raw) || $raw <= 0) {
+            throw new InvalidArgumentException('chat.recall_window_seconds 必须是正整数');
+        }
+
+        return $raw;
+    }
+
+    /**
+     * 撤回写开关的严格解析（仅构造函数调用）：仅接受布尔值，
+     * 禁止数字 / 数字字符串 / null 隐式放行。
+     *
+     * @throws InvalidArgumentException 配置非法时（启动期即失败，不带病运行）
+     */
+    private static function parseRecallEnabled(mixed $raw): bool
+    {
+        if (!is_bool($raw)) {
+            throw new InvalidArgumentException('chat.recall_enabled 必须是布尔值');
+        }
+
+        return $raw;
     }
 
     /**
@@ -91,6 +145,10 @@ final readonly class MessageService
                 ->where('client_msg_id', $clientMsgId)
                 ->first();
             if ($replayed !== null) {
+                // 已撤回消息的旧 client_msg_id 重放统一 409：不返回原正文，禁止按新消息复活
+                if ($replayed->recalled_at !== null) {
+                    throw new BusinessException(ErrorCode::SEQ_CONFLICT, 'client_msg_id 已被撤回消息占用', 409);
+                }
                 if (($replayed->body['text'] ?? null) === $text) {
                     return [$replayed, false];
                 }
@@ -115,8 +173,10 @@ final readonly class MessageService
                 $clientMsgId,
                 $preview,
             );
+            // 新发有效消息解除双方归档（幂等重放不经过此处；不改任何一方 pinned_at）
+            $this->unarchiveBothMembers($membership->member->conversation_id);
 
-            $this->dispatchRealtime(ChatRealtimeService::EVENT_CHAT_SYNC_REQUIRED, $membership->member->conversation_id);
+            $this->realtime->dispatch(ChatRealtimeService::EVENT_CHAT_SYNC_REQUIRED, $membership->member->conversation_id);
 
             return [$message, true];
         });
@@ -213,6 +273,7 @@ final readonly class MessageService
     /**
      * 上报已读水位：单调更新（不前进零写入），未来水位 400。
      * 只需用户对锁保护关系；last_seq 轻量读裁决未来水位，条件更新原子推进单行。
+     * 水位实际推进后，经自端同步任务仅通知本人其他设备刷新（绝不通知对端泄露已读行为）。
      *
      * @return array{last_read_seq: string} 实际生效的本人已读水位
      * @throws BusinessException 非成员 / 已拉黑 / 不存在 404 / 水位超前 400
@@ -236,14 +297,22 @@ final readonly class MessageService
                 throw new BusinessException(ErrorCode::INVALID_PARAM, '已读水位不能超过最新消息序号', 400);
             }
 
-            // 单调由条件更新原子保证：水位不前进时零写入
-            ConversationMember::query()
+            // 单调由条件更新原子保证：水位不前进时零写入、不提醒
+            $advanced = ConversationMember::query()
                 ->scopes([
                     'ofConversation' => [$membership->member->conversation_id],
                     'ofUser' => [$userId],
                 ])
                 ->where('last_read_seq', '<', $lastReadSeq)
-                ->update(['last_read_seq' => $lastReadSeq]);
+                ->update(['last_read_seq' => $lastReadSeq]) > 0;
+            if ($advanced) {
+                // 已读行为只属于本人：自端同步任务仅推本人其他设备
+                $this->realtime->dispatch(
+                    ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED,
+                    $membership->member->conversation_id,
+                    targetUserId: $userId,
+                );
+            }
         });
 
         // 返回实际状态：回退请求与并发推进后的真实水位
@@ -302,8 +371,17 @@ final readonly class MessageService
                     'ofUser' => [$userId],
                 ])
                 ->update(['identity_revealed' => true, 'revealed_at' => CarbonImmutable::now()]);
+            // 首次亮真身是有效活动：解除双方归档（重复亮相零写入不经过此处）
+            $this->unarchiveBothMembers($membership->member->conversation_id);
 
-            $this->dispatchRealtime(ChatRealtimeService::EVENT_PEER_REVEALED, $membership->member->conversation_id, $userId);
+            // 首次亮相对端收 PEER_REVEALED，本人收 SELF_SYNC_REQUIRED（亮相状态与双方归档
+            // 解除都属本人可见状态，本人其他设备需刷新）；提交后投递，重复亮相零写入无任何事件
+            $this->realtime->dispatch(ChatRealtimeService::EVENT_PEER_REVEALED, $membership->member->conversation_id, $userId);
+            $this->realtime->dispatch(
+                ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED,
+                $membership->member->conversation_id,
+                targetUserId: $userId,
+            );
         });
 
         // 返回实际状态（重复亮相也返回当前亮相状态与时间）
@@ -319,6 +397,97 @@ final readonly class MessageService
             'revealed' => $member->identity_revealed,
             'revealed_at' => $member->revealed_at?->utc()->toIso8601String(),
         ];
+    }
+
+    /**
+     * 撤回本人发送的图文消息（TEXT / IMAGE）：服务端创建时间起 recall_window_seconds 窗口内，
+     * 已读不影响撤回。首次撤回经 appendMessage 唯一写入口分配控制 seq 写 SYSTEM_RECALL，
+     * 同事务标记原行（recalled_at / recall_seq 成对，body 清空为 {}——撤回原文不在任何接口
+     * 泄露，独立留证表待人工审核后台里程碑评估）、推进预览「撤回了一条消息」并使会话上浮
+     * （不清空双方归档）；提交后投递 CHAT_SYNC_REQUIRED 通知双方。
+     * 幂等：本人已撤回的可撤回消息原样返回同一 {target_seq, recall_seq}，不推进 seq 不再提醒。
+     * 他人消息与 SYSTEM_* 控制消息 409 不可撤回；窗口外 409 已过期；已读不拦截。
+     * 撤回写开关（chat.recall_enabled，上线前默认 false）：成员资格与拉黑复核照常，
+     * 新撤回一律 409 MESSAGE_RECALL_DISABLED；历史占位与控制消息读端、本人已成功撤回的
+     * 重试幂等均不受开关影响（回退先关新写入，保留能解析控制消息的读端）。
+     *
+     * @return array{target_seq: string, recall_seq: string}
+     * @throws BusinessException 非成员 / 已拉黑 / 不存在 404 / 消息不存在 404 /
+     *                          不可撤回 409 MESSAGE_RECALL_NOT_ALLOWED / 超窗 409 MESSAGE_RECALL_EXPIRED /
+     *                          开关关闭 409 MESSAGE_RECALL_DISABLED
+     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
+     */
+    public function recall(string $userId, string $conversationId, int $seq): array
+    {
+        $userId = strtolower($userId);
+        $membership = $this->conversations->locateMembership($userId, $conversationId);
+        $peerId = $membership->peer->user_id;
+
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
+        [$targetSeq, $recallSeq] = DB::transaction(function () use ($userId, $membership, $peerId, $seq): array {
+            $this->safety->lockUserPair($userId, $peerId);
+            if ($this->safety->isMutuallyBlocked($userId, $peerId)) {
+                throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
+            }
+            $conversationId = $membership->member->conversation_id;
+
+            // 会话内 seq 唯一：目标不存在统一 404 NOT_FOUND（成员资格已先行裁决）
+            $target = Message::query()
+                ->scopes(['inConversation' => [$conversationId]])
+                ->where('seq', $seq)
+                ->first()
+                ?? throw new BusinessException(ErrorCode::NOT_FOUND, '消息不存在', 404);
+
+            if ($target->recalled_at !== null) {
+                // 幂等重放：本人已撤回的可撤回消息原样返回（约束保证可撤回类型才可能有 recalled_at）
+                if ($target->sender_user_id === $userId) {
+                    return [(int) $target->seq, (int) $target->recall_seq];
+                }
+                throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '仅能撤回本人发送的图文消息', 409);
+            }
+            // 亮真身 / 撤回控制消息与他人的消息一律不可撤回（已读状态不影响）
+            if ($target->sender_user_id !== $userId
+                || !in_array($target->msg_type, [Message::TYPE_TEXT, Message::TYPE_IMAGE], true)) {
+                throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '仅能撤回本人发送的图文消息', 409);
+            }
+            // 新撤回写开关门禁：在成员与拉黑复核、目标与类型裁决之后——身份 / 关系 / 目标错误
+            // 契约（404 / 409 NOT_ALLOWED）保持不变，仅真实的新撤回写路径被开关拦下
+            if (!$this->recallEnabled) {
+                throw new BusinessException(ErrorCode::MESSAGE_RECALL_DISABLED, '消息撤回暂未开放', 409);
+            }
+            // 服务端创建时间起窗口裁决（可控时钟注入测试；完整微秒精确比较，不做整秒截断）：
+            // 恰好 120 秒边界仍可撤回，超过任意微秒即 409；已读不影响撤回
+            if (CarbonImmutable::now()->greaterThan($target->created_at->addSeconds($this->recallWindowSeconds))) {
+                throw new BusinessException(ErrorCode::MESSAGE_RECALL_EXPIRED, '已超过可撤回时间窗口', 409);
+            }
+
+            // 首次撤回：appendMessage 分配控制 seq 并推进预览（撤回不清空双方归档）；
+            // recalled_at 与控制消息同刻，成对标记原行并把原文清空为 {}
+            $member = $this->memberWithLastSeq($conversationId, $userId);
+            $control = $this->appendMessage(
+                (int) $member->last_seq,
+                $conversationId,
+                $userId,
+                Message::TYPE_SYSTEM_RECALL,
+                ['target_seq' => (string) $target->seq],
+                null,
+                self::RECALL_PREVIEW,
+            );
+            Message::query()
+                ->scopes(['inConversation' => [$conversationId]])
+                ->where('seq', $target->seq)
+                ->update([
+                    'recalled_at' => $control->created_at->format('Y-m-d\TH:i:s.uP'),
+                    'recall_seq' => $control->seq,
+                    'body' => '{}',
+                ]);
+
+            $this->realtime->dispatch(ChatRealtimeService::EVENT_CHAT_SYNC_REQUIRED, $conversationId);
+
+            return [(int) $target->seq, (int) $control->seq];
+        });
+
+        return ['target_seq' => (string) $targetSeq, 'recall_seq' => (string) $recallSeq];
     }
 
     /** 本人成员行联查会话 last_seq：锁内的成员状态读取一次带回 seq 分配所需的水位 */
@@ -376,35 +545,15 @@ final readonly class MessageService
     }
 
     /**
-     * 提交后投递实时提醒任务：把回环事件发布 HTTP 隔离到 chat-realtime 消费进程（不做发送前频道查询）。
-     * 任务只携带内部标识（事件、会话、亮相者），推送目标由消费者按会话成员行现场裁决；
-     * WS 关闭、consumer_fast 关闭或推送凭据缺失时不投递避免积压；
-     * 客户端拒绝（send 返回 false）与投递异常都只按失败告警，不影响已提交的 HTTP 结果，
-     * HTTP after_seq 仍可补齐。
+     * 新发有效消息 / 首次亮真身解除双方归档（调用方已持用户对锁、处于原写事务内）：
+     * 只清 archived_at，不影响未归档方的 pinned_at；幂等重放、重复亮相、已读、撤回
+     * 均不经过此路径。条件更新以受影响行数保证仅在确有归档行时写入。
      */
-    private function dispatchRealtime(string $event, string $conversationId, ?string $actorUserId = null): void
+    private function unarchiveBothMembers(string $conversationId): void
     {
-        DB::afterCommit(static function () use ($event, $conversationId, $actorUserId): void {
-            try {
-                $push = config('plugin.webman.push.app');
-                if (!$push || !$push['enable'] || $push['app_key'] === '' || $push['app_secret'] === '') {
-                    return;
-                }
-                // consumer_fast 进程池关闭时不投递：无人消费的队列只会积压（与 config/process.php 同一开关）
-                if (!config('process.consumer_fast.enable')) {
-                    return;
-                }
-                $job = ['event' => $event, 'conversation_id' => $conversationId];
-                if ($actorUserId !== null) {
-                    $job['actor_user_id'] = $actorUserId;
-                }
-                // 队列客户端返回 false 表示未入队：按失败告警，不影响已提交的业务结果
-                if (Redis::send(ChatRealtimeService::QUEUE, $job) === false) {
-                    Log::warning('chat-realtime 投递失败', ['reason' => 'client_rejected']);
-                }
-            } catch (Throwable $e) {
-                Log::warning('chat-realtime 投递失败', ['exception' => $e::class]);
-            }
-        });
+        ConversationMember::query()
+            ->scopes(['ofConversation' => [$conversationId]])
+            ->whereNotNull('archived_at')
+            ->update(['archived_at' => null]);
     }
 }

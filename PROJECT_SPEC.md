@@ -270,8 +270,8 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | **Can** | `comments` | `id`, `can_id`, `author_user_id`（复合外键 → can_participants，身份与帖同源）, `reply_to_id`（同罐自引用外键）, `content`, `status (1正常/2折叠/3删除)`, `created_at` |
 | **Can** | `can_likes` | `PK(can_id, user_id)`, `created_at`；`can_id` 同模块外键指向 `cans` |
 | **Chat** | `conversations` | `id`, `source_type (CAN/COMMENT/FLASH_MATCH/PROFILE)`, `source_id`, `pair_key (UNIQUE)`, `last_seq (BIGINT)`, `last_msg_preview`, `last_msg_at`；授权直查 Safety PG 真值，无本地状态列 |
-| **Chat** | `conversation_members` | `PK(conversation_id, user_id)`, `initial_mode`, `persona_id`, `identity_revealed (bool)`, `revealed_at`, `last_read_seq (BIGINT)` |
-| **Chat** | `messages` | `id`, `conversation_id`, `seq (BIGINT)`, `sender_user_id`, `msg_type (TEXT/IMAGE/VOICE/SYSTEM_REVEAL)`, `body (JSONB)`, `client_msg_id`, `created_at`；`UNIQUE(conversation_id, seq)`，`UNIQUE(conversation_id, sender_user_id, client_msg_id)` |
+| **Chat** | `conversation_members` | `PK(conversation_id, user_id)`, `initial_mode`, `persona_id`, `identity_revealed (bool)`, `revealed_at`, `last_read_seq (BIGINT)`, `pinned_at`, `archived_at`（本人偏好互斥 CHECK + 置顶部分索引；设置绝不写会话活动字段） |
+| **Chat** | `messages` | `id`, `conversation_id`, `seq (BIGINT)`, `sender_user_id`, `msg_type (TEXT/IMAGE/VOICE/SYSTEM_REVEAL/SYSTEM_RECALL)`, `body (JSONB)`, `client_msg_id`, `recalled_at`, `recall_seq`（撤回成对标记，仅 TEXT/IMAGE 可撤回，撤回清空原文）；`UNIQUE(conversation_id, seq)`，`UNIQUE(conversation_id, sender_user_id, client_msg_id)` |
 | **Safety** | `user_blocks` | `PK(blocker_user_id, blocked_user_id)`, `source_context`, `created_at` + 反向联合索引 |
 | **Safety** | `reports` | `id`, `reporter_id`, `target_type`, `target_id`, `target_user_id`, `reason (YP/HARASSMENT/AD/PORN)`, `weight`, `status`, `created_at`；`UNIQUE(reporter_id, target_type, target_id)` |
 | **Safety** | `banned_fingerprints` | `id`, `type (DEVICE_ID)`, `value_hash (UNIQUE)`, `reason`, `expires_at`；设备指纹由 Safety 管理，第三方身份封禁标记由 Identity 管理 |
@@ -337,8 +337,12 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | **Media** | `POST /media/presign` | 校验文件类型与大小限制，签发 RustFS 直传 Presigned URL |
 | **Chat** | `POST /push/auth` | JWT 授权订阅本人私有频道 |
 | **Chat** | `POST /conversations/from-content` | 从匿名罐头或评论发起私聊（不传目标用户 ID） |
-| **Chat** | `GET /conversations` | 我的私聊会话列表（附带未读数与按 `revealed` 脱敏后的对方视图） |
+| **Chat** | `GET /conversations` | 我的私聊会话列表（附带未读数与按 `revealed` 脱敏后的对方视图；`?folder=inbox|archive` 可选分区） |
+| **Chat** | `GET /conversations/unread-count` | 未读汇总：`{total, unread_conversations, archived_unread}`（归档未读是 total 子集） |
+| **Chat** | `GET /conversations/pinned` | 本人置顶会话独立分页列表 |
+| **Chat** | `PATCH /conversations/{id}/preferences` | 本人会话置顶 / 归档（每次一个布尔字段，返回最终偏好状态） |
 | **Chat** | `GET/POST /conversations/{id}/messages` | 按 `after_seq` 增量拉取消息 / 发送消息（幂等 `client_msg_id`） |
+| **Chat** | `POST /conversations/{id}/messages/{seq}/recall` | 撤回本人图文消息（120 秒窗口，控制消息 SYSTEM_RECALL + 原行脱敏；写开关 `chat.recall_enabled` 默认关闭，关闭时新撤回 409、读端不受影响） |
 | **Chat** | `POST /conversations/{id}/read` | 上报已读水位线 `last_read_seq` |
 | **Chat** | `POST /conversations/{id}/reveal` | **单向亮出真身** |
 | **Chat** | `POST/DELETE /flash-match` | 进入 / 取消闪聊匹配队列 |

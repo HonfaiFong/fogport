@@ -18,6 +18,8 @@ use app\Modules\Can\Service\CommentService;
 use app\Modules\Can\Service\DiscoveryService;
 use app\Modules\Can\Service\LikeService;
 use app\Modules\Can\Service\MyContentService;
+use app\Modules\Chat\Controller\ConversationController;
+use app\Modules\Chat\Controller\MessageController;
 use app\Modules\Chat\Controller\PushAuthController;
 use app\Modules\Chat\Service\ChatRealtimeService;
 use app\Modules\Chat\Service\ConversationService;
@@ -163,7 +165,7 @@ final class ContainerTest extends TestCase
 
     public function testSingletonResolutionReusesTheSameInstance(): void
     {
-        foreach ([PersonaService::class, PushDeviceService::class, RealtimePusher::class, BannedIdentityService::class, TargetRegistry::class, SensitiveWordFilter::class, DeviceFingerprintService::class, BlockService::class, ReportService::class, ModerationService::class, CanPool::class, CanService::class, CommentService::class, LikeService::class, MyContentService::class, DiscoveryService::class, CanNotificationFacadeInterface::class, NotificationService::class, NotificationRealtimeService::class] as $abstract) {
+        foreach ([PersonaService::class, PushDeviceService::class, RealtimePusher::class, BannedIdentityService::class, TargetRegistry::class, SensitiveWordFilter::class, DeviceFingerprintService::class, BlockService::class, ReportService::class, ModerationService::class, CanPool::class, CanService::class, CommentService::class, LikeService::class, MyContentService::class, DiscoveryService::class, CanNotificationFacadeInterface::class, NotificationService::class, NotificationRealtimeService::class, ConversationService::class, MessageService::class, ChatRealtimeService::class] as $abstract) {
             self::assertSame($this->container->get($abstract), $this->container->get($abstract), "$abstract 必须复用同一实例");
         }
 
@@ -250,7 +252,7 @@ final class ContainerTest extends TestCase
     {
         $this->container->bind(UserBlockCheckerInterface::class, static fn (): StubBlockChecker => new StubBlockChecker());
 
-        foreach ([AuthController::class, MeController::class, PersonaController::class, DeviceController::class, PushAuthController::class, UserController::class, BlockController::class, ReportController::class, SeaController::class, CanController::class, CommentController::class, DiscoveryController::class, LikeController::class, MyContentController::class, NotificationController::class] as $controller) {
+        foreach ([AuthController::class, MeController::class, PersonaController::class, DeviceController::class, PushAuthController::class, UserController::class, BlockController::class, ReportController::class, SeaController::class, CanController::class, CommentController::class, DiscoveryController::class, LikeController::class, MyContentController::class, NotificationController::class, ConversationController::class, MessageController::class] as $controller) {
             // controller_reuse=false：每次 make 都是新控制器实例，不存在进程级复用
             self::assertNotSame(
                 $this->container->make($controller),
@@ -323,6 +325,96 @@ final class ContainerTest extends TestCase
             $flatCacheProp->setValue(null, []);
             $this->container->forgetInstance(DiscoveryService::class);
         }
+    }
+
+    public function testRecallWindowSecondsConfigValidatesStrictly(): void
+    {
+        // 校验收敛在 MessageService 构造唯一入口：直接实例化非法值（布尔 / 数字字符串 / 浮点 / 非正值 / null）
+        // 一律在构造期抛 InvalidArgumentException，不允许带病实例
+        $invalidConfigs = [
+            '布尔值 true' => true,
+            '布尔值 false' => false,
+            '数字字符串' => '120',
+            '数字前缀字符串' => '120abc',
+            '浮点数' => 120.5,
+            '零值' => 0,
+            '负值' => -120,
+            'null 配置' => null,
+            '数组配置' => [120],
+        ];
+        foreach ($invalidConfigs as $label => $raw) {
+            try {
+                new MessageService(
+                    $this->container[IdentityFacadeInterface::class],
+                    $this->container[SafetyFacadeInterface::class],
+                    $this->container[ConversationService::class],
+                    $this->container[ChatRealtimeService::class],
+                    $raw,
+                    true,
+                );
+                self::fail("非法配置「{$label}」必须抛出 InvalidArgumentException");
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        // 容器装配闭包对 config('chat.recall_window_seconds') 应用同一严格校验；
+        // 非法配置让 MessageService 解析直接失败（启动期暴露，不带病运行）
+        $configProp = new ReflectionProperty(Config::class, 'config');
+        $flatCacheProp = new ReflectionProperty(Config::class, 'flatCache');
+        /** @var array<string, mixed> $originalConfig */
+        $originalConfig = $configProp->getValue();
+        try {
+            $mutated = $originalConfig;
+            $mutated['chat']['recall_window_seconds'] = '120';
+            $configProp->setValue(null, $mutated);
+            $flatCacheProp->setValue(null, []);
+            $this->container->forgetInstance(MessageService::class);
+
+            $this->expectException(InvalidArgumentException::class);
+            $this->container->get(MessageService::class);
+        } finally {
+            $configProp->setValue(null, $originalConfig);
+            $flatCacheProp->setValue(null, []);
+            $this->container->forgetInstance(MessageService::class);
+        }
+    }
+
+    public function testRecallEnabledConfigValidatesStrictlyAndDefaultsToOff(): void
+    {
+        // 撤回写开关只接受严格布尔：数字 / 数字字符串 / null / 数组在构造期即抛 InvalidArgumentException
+        foreach (['整数' => 1, '字符串 true' => 'true', 'null 配置' => null, '浮点数' => 1.0, '数组配置' => [true]] as $label => $raw) {
+            try {
+                new MessageService(
+                    $this->container[IdentityFacadeInterface::class],
+                    $this->container[SafetyFacadeInterface::class],
+                    $this->container[ConversationService::class],
+                    $this->container[ChatRealtimeService::class],
+                    120,
+                    $raw,
+                );
+                self::fail("非法撤回开关「{$label}」必须抛出 InvalidArgumentException");
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        // 装配默认值来自真实 config/chat.php：上线前必须保持关闭（原文留存与举报政策待确认）
+        $messages = $this->container->get(MessageService::class);
+        self::assertFalse(self::property($messages, 'recallEnabled'), 'chat.recall_enabled 上线前必须默认 false');
+    }
+
+    public function testChatMessageServicesGetContainerWiredDependencies(): void
+    {
+        // 组合根注入的就是容器里的那批单例（MessageService 另带严格校验后的撤回窗口 / 写开关标量）
+        self::assertSame(
+            $this->container->get(ChatRealtimeService::class),
+            self::property($this->container->get(ConversationService::class), 'realtime'),
+        );
+        $messages = $this->container->get(MessageService::class);
+        self::assertSame($this->container->get(ConversationService::class), self::property($messages, 'conversations'));
+        self::assertSame($this->container->get(ChatRealtimeService::class), self::property($messages, 'realtime'));
+        self::assertSame(120, self::property($messages, 'recallWindowSeconds'));
     }
 
     /**

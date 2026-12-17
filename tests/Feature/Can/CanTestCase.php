@@ -70,7 +70,8 @@ abstract class CanTestCase extends IdentityTestCase
         IdentityTestApp::redis()->command('del', $keys);
     }
 
-    /** 测试 fixture：插入一个占位情绪海（正式板块由部署配置，不经迁移播种；真实文案未授权） */
+    /** 测试 fixture：插入一个占位情绪海（正式板块由部署配置，不经迁移播种；真实文案未授权）。
+     * 严格 insert：重复主键 / slug 直接抛错暴露样板缺陷（Chat 样例的重复建海在 ChatTestCase 局部幂等） */
     protected function makeSea(int $id, array $overrides = []): void
     {
         DB::table('seas')->insert(array_merge([

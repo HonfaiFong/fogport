@@ -13,8 +13,11 @@ use Illuminate\Database\Eloquent\Builder;
  *
  * seq 由用户对锁内联读的会话 last_seq + 1 分配（MessageService::appendMessage 唯一写入口）；
  * sender_user_id 经复合外键约束为该会话成员
- * （SYSTEM_REVEAL 的发送者是亮相者本人）。body 是 JSONB：TEXT 为 {text}，
- * SYSTEM_REVEAL 为 {}。client_msg_id 幂等重放键（系统消息为 NULL，唯一索引不约束 NULL）。
+ * （SYSTEM_REVEAL / SYSTEM_RECALL 的发送者是操作者本人）。body 是 JSONB：TEXT 为 {text}，
+ * SYSTEM_REVEAL 为 {}，SYSTEM_RECALL 为 {target_seq}。client_msg_id 幂等重放键（客户端消息
+ * TEXT / IMAGE / VOICE 必带，系统控制消息为 NULL，唯一索引不约束 NULL）。
+ * recalled_at / recall_seq 成对标记撤回原行（仅 TEXT / IMAGE 可撤回，recalled_at 非空时
+ * 原文 body 落库清空为 {}，出站绝不泄露原文）；recall_seq 指向同会话的 SYSTEM_RECALL 控制消息。
  *
  * @property string $id
  * @property string $conversation_id
@@ -24,6 +27,8 @@ use Illuminate\Database\Eloquent\Builder;
  * @property array $body
  * @property string|null $client_msg_id
  * @property CarbonImmutable $created_at
+ * @property CarbonImmutable|null $recalled_at 撤回时刻（NULL = 未撤回）
+ * @property int|string|null $recall_seq 撤回控制消息的 seq（与 recalled_at 成对）
  *
  * @mixin Builder
  */
@@ -37,6 +42,8 @@ final class Message extends Model
 
     public const string TYPE_SYSTEM_REVEAL = 'SYSTEM_REVEAL';
 
+    public const string TYPE_SYSTEM_RECALL = 'SYSTEM_RECALL';
+
     protected $table = 'messages';
 
     /** 保留微秒精度，保证消息时间与 timestamptz 列值精确对齐 */
@@ -46,6 +53,7 @@ final class Message extends Model
 
     protected $fillable = [
         'id', 'conversation_id', 'seq', 'sender_user_id', 'msg_type', 'body', 'client_msg_id', 'created_at',
+        'recalled_at', 'recall_seq',
     ];
 
     protected function casts(): array
@@ -54,6 +62,8 @@ final class Message extends Model
             'seq' => 'integer',
             'body' => 'array',
             'created_at' => 'immutable_datetime',
+            'recalled_at' => 'immutable_datetime',
+            'recall_seq' => 'integer',
         ];
     }
 
@@ -73,5 +83,24 @@ final class Message extends Model
     public function scopeBeforeSeq(Builder $query, int $seq): Builder
     {
         return $query->where('seq', '<', $seq);
+    }
+
+    /**
+     * 有效未读谓词（逐会话 unread_count 与 /conversations/unread-count 汇总的唯一事实来源）：
+     * 对方发送、seq 大于本人水位、TEXT / IMAGE 白名单（IMAGE 为 M9 前向兼容）、未撤回。
+     * 调用方负责把本表与本人成员行放进同一查询；$memberSource 是本人成员行表引用
+     * （提供 user_id / last_read_seq 列，如关联里的 conversation_members、聚合里的 mine 别名）。
+     * 禁止 last_seq - last_read_seq 口径，禁止第二套谓词实现（见 docs/specs/05-chat.md）。
+     *
+     * @param \Illuminate\Database\Eloquent\Builder|\Illuminate\Database\Query\Builder $query
+     *        Eloquent 关联或 DB::table 聚合（二者均支持 whereColumn 链式调用，原样返回）
+     */
+    public static function applyUnreadPredicate($query, string $memberSource)
+    {
+        return $query
+            ->whereColumn('sender_user_id', '<>', "$memberSource.user_id")
+            ->whereColumn('seq', '>', "$memberSource.last_read_seq")
+            ->whereIn('msg_type', [self::TYPE_TEXT, self::TYPE_IMAGE])
+            ->whereNull('recalled_at');
     }
 }

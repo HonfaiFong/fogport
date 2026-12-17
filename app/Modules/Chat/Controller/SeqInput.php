@@ -28,4 +28,19 @@ final class SeqInput
 
         return (int) $raw;
     }
+
+    /**
+     * 严格正整数变体（消息 seq 等恒 >= 1 的定位标识）：'0' 形状合法但越界，直接 400 而非误查库 404。
+     *
+     * @throws BusinessException 形状或范围非法时 400
+     */
+    public static function parsePositive(string $raw, string $field): int
+    {
+        $value = self::parse($raw, $field);
+        if ($value < 1) {
+            throw new BusinessException(ErrorCode::INVALID_PARAM, "参数 $field 缺失或格式错误", 400);
+        }
+
+        return $value;
+    }
 }

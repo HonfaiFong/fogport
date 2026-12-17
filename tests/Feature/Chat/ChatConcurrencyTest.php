@@ -5,10 +5,7 @@ declare(strict_types=1);
 namespace tests\Feature\Chat;
 
 use app\exception\ErrorCode;
-use app\Modules\Chat\Service\ChatRealtimeService;
 use Illuminate\Support\Facades\DB;
-use JsonException;
-use tests\Support\IdentityTestApp;
 
 /**
  * 真实 PG 独立连接的多进程并发（proc_open 并行拉起独立工作进程，同一时刻动手）：
@@ -18,16 +15,6 @@ use tests\Support\IdentityTestApp;
  */
 final class ChatConcurrencyTest extends ChatTestCase
 {
-    protected function tearDown(): void
-    {
-        // 工作进程里的 DB::afterCommit 会把提醒任务投进测试 Redis，用后即清
-        IdentityTestApp::redis()->command('del', ['{redis-queue}-waiting' . ChatRealtimeService::QUEUE]);
-        foreach ($this->markerFiles as $file) {
-            @unlink($file);
-        }
-        parent::tearDown();
-    }
-
     public function testConcurrentFromContentCreatesExactlyOnceAndOthersReuse(): void
     {
         $this->makeSea(1);
@@ -280,52 +267,5 @@ final class ChatConcurrencyTest extends ChatTestCase
         // 真实行为断言：两个方向都解除后会话恢复可达
         $this->getJson($fixture['initiator'], "/v1/conversations/$conversationId/messages");
         $this->assertSame(0, DB::table('user_blocks')->count());
-    }
-
-
-    /** @var list<string> 跨进程屏障标记文件（tearDown 清理） */
-    private array $markerFiles = [];
-
-    private function markerFile(): string
-    {
-        // 屏障路径必须「尚不存在」：出现即代表对端事务已提交（tempnam 会立即建空文件，不可用）
-        return $this->markerFiles[] = sys_get_temp_dir() . '/fogport-chat-barrier-' . bin2hex(random_bytes(8));
-    }
-
-    /**
-     * 并行拉起 chat 工作进程（独立连接 PostgreSQL / Redis，同一时刻动手）。
-     *
-     * @param list<array> $jobs
-     * @return list<array>
-     * @throws JsonException
-     */
-    private function runWorkers(array $jobs): array
-    {
-        $worker = __DIR__ . '/fixtures/chat-worker.php';
-        $environment = getenv();
-        $environment['CHAT_WORKER_START_AT'] = sprintf('%.6F', microtime(true) + 1.5);
-
-        $processes = [];
-        foreach ($jobs as $index => $job) {
-            $environment['CHAT_WORKER_INPUT'] = json_encode($job, JSON_THROW_ON_ERROR);
-            $environment['CHAT_WORKER_INDEX'] = (string) $index;
-            $processes[] = [proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($worker), [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, dirname(__DIR__, 4), $environment), $pipes];
-        }
-
-        $results = [];
-        foreach ($processes as [$process, $pipes]) {
-            $stdout = stream_get_contents($pipes[1]);
-            $stderr = stream_get_contents($pipes[2]);
-            fclose($pipes[1]);
-            fclose($pipes[2]);
-            $this->assertSame(0, proc_close($process), "工作进程异常退出：$stderr");
-            try {
-                $results[] = json_decode($stdout, true, 512, JSON_THROW_ON_ERROR);
-            } catch (JsonException $decodeFailure) {
-                self::fail("工作进程输出不是合法 JSON：{$decodeFailure->getMessage()}\nSTDOUT:\n$stdout\nSTDERR:\n$stderr");
-            }
-        }
-
-        return $results;
     }
 }

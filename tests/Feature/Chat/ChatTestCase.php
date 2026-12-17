@@ -18,10 +18,16 @@ use app\Modules\Chat\Service\MessageService;
 use app\Modules\Identity\Service\PersonaService;
 use app\Modules\Safety\Service\BlockService;
 use app\Modules\Safety\Service\TargetRegistry;
+use app\support\Realtime\RealtimePusher;
+use Illuminate\Container\Container;
 use Illuminate\Support\Facades\DB;
+use JsonException;
+use ReflectionProperty;
+use RuntimeException;
 use tests\Feature\Can\CanTestCase;
 use tests\Support\HttpKernel;
 use tests\Support\IdentityTestApp;
+use Webman\Config;
 
 /**
  * Chat 集成测试基类：真实 PostgreSQL + Redis（CanTestCase 的 IDENTITY_TEST_* 门控与
@@ -37,6 +43,11 @@ abstract class ChatTestCase extends CanTestCase
 
     protected MessageService $messages;
 
+    protected ChatRealtimeService $realtime;
+
+    /** 首次切换前保存的原始 chat.recall_enabled（tearDown 按原值恢复，绝不硬编码 false） */
+    private static ?bool $originalRecallEnabled = null;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -45,10 +56,59 @@ abstract class ChatTestCase extends CanTestCase
         $canChat = $this->canChatFacade();
         $this->personas = $services['personas'];
         $this->blocks = new BlockService(new TargetRegistry([]));
-        $this->conversations = new ConversationService($services['facade'], $safety, $canChat);
-        $this->messages = new MessageService($services['facade'], $safety, $this->conversations);
+        $this->realtime = new ChatRealtimeService(new RealtimePusher(), $safety, $services['facade']);
+        $this->conversations = new ConversationService($services['facade'], $safety, $canChat, $this->realtime);
+        // 撤回写开关生产默认 false（config/chat.php）：Chat 套件在此显式开启（服务层样例与
+        // HTTP 容器路径各一份），开关关闭态的契约由 MessageRecallTest 专项用例覆盖
+        $this->messages = new MessageService(
+            $services['facade'],
+            $safety,
+            $this->conversations,
+            $this->realtime,
+            config('chat.recall_window_seconds'),
+            true,
+        );
+        self::setHttpRecallEnabled(true);
         // 队列插件键不随 TRUNCATE 清理：每个用例自清，防跨用例串扰
         IdentityTestApp::redis()->command('del', ['{redis-queue}-waiting' . ChatRealtimeService::QUEUE]);
+    }
+
+    /**
+     * 切换 HTTP 容器路径的撤回写开关：直接改 Webman\Config 的运行时值并重建 MessageService
+     * 容器单例（组合根闭包在解析期读取 config）。服务层样例不经此路径（setUp 已显式传 true）。
+     * 首次改动前严格校验当前值：缺失或非 bool 一律明确失败且不触碰原配置（静默改 false 会
+     * 掩盖配置错误且无法如实恢复），合法 true / false 原样保存；tearDown 无论用例成败都按
+     * 原值恢复（不硬编码 false）。恢复调用在改动前同样通过该校验（我们维护的值恒为布尔）。
+     */
+    protected static function setHttpRecallEnabled(bool $enabled): void
+    {
+        $configProp = new ReflectionProperty(Config::class, 'config');
+        $flatCacheProp = new ReflectionProperty(Config::class, 'flatCache');
+        /** @var array<string, mixed> $config */
+        $config = $configProp->getValue();
+        $current = $config['chat']['recall_enabled'] ?? null;
+        if (!is_bool($current)) {
+            throw new RuntimeException('chat.recall_enabled 配置缺失或非法（必须是布尔值）：拒绝在原值不可信时改动全局配置');
+        }
+        self::$originalRecallEnabled ??= $current;
+        $config['chat']['recall_enabled'] = $enabled;
+        $configProp->setValue(null, $config);
+        $flatCacheProp->setValue(null, []);
+        Container::getInstance()->forgetInstance(MessageService::class);
+    }
+
+    /** 跨用例不污染：用例结束（含失败）恢复原始撤回开关并清除 flatCache 与容器单例 */
+    protected function tearDown(): void
+    {
+        if (self::$originalRecallEnabled !== null) {
+            self::setHttpRecallEnabled(self::$originalRecallEnabled);
+            self::$originalRecallEnabled = null;
+        }
+        IdentityTestApp::redis()->command('del', ['{redis-queue}-waiting' . ChatRealtimeService::QUEUE]);
+        foreach ($this->markerFiles as $file) {
+            @unlink($file);
+        }
+        parent::tearDown();
     }
 
     /**
@@ -217,9 +277,85 @@ abstract class ChatTestCase extends CanTestCase
         ];
     }
 
+    /** PATCH /conversations/{id}/preferences 的便捷封装（严格布尔载荷），返回 data */
+    protected function patchPreferences(array $me, string $conversationId, array $payload, int $expectStatus = 200): array
+    {
+        $response = $this->kernel()->request('PATCH', "/v1/conversations/$conversationId/preferences", [
+            'token' => $me['token'],
+            'remoteIp' => '198.18.99.7',
+            'json' => $payload,
+        ]);
+        $this->assertSame($expectStatus, $response->status(), $response->rawBody());
+
+        return $response->json()['data'] ?? [];
+    }
+
     /** 直接把用户置为注销（identity.user_deleted 的落库终态） */
     protected function deleteUserRow(string $userId): void
     {
         DB::table('users')->where('id', $userId)->delete();
+    }
+
+    /** @var array<int, true> 本用例已建海样本（Chat 局部处理重复建海） */
+    private array $sampleSeaIds = [];
+
+    /**
+     * Chat 样本局部处理重复建海：同一用例内 makeConversation / makePersonaConversation /
+     * 直接样板会重复建同 ID 海，幂等跳过保持 CanTestCase::makeSea 的严格 insert 契约
+     * （schema 每用例重建，本标记随用例实例一起失效，无跨用例串扰）。
+     */
+    protected function makeSea(int $id, array $overrides = []): void
+    {
+        if (isset($this->sampleSeaIds[$id])) {
+            return;
+        }
+        parent::makeSea($id, $overrides);
+        $this->sampleSeaIds[$id] = true;
+    }
+
+    /** @var list<string> 跨进程屏障标记文件（tearDown 清理） */
+    protected array $markerFiles = [];
+
+    protected function markerFile(): string
+    {
+        // 屏障路径必须「尚不存在」：出现即代表对端事务已提交（tempnam 会立即建空文件，不可用）
+        return $this->markerFiles[] = sys_get_temp_dir() . '/fogport-chat-barrier-' . bin2hex(random_bytes(8));
+    }
+
+    /**
+     * 并行拉起 chat 工作进程（独立连接 PostgreSQL / Redis，同一时刻动手）。
+     *
+     * @param list<array> $jobs
+     * @return list<array>
+     * @throws JsonException
+     */
+    protected function runWorkers(array $jobs): array
+    {
+        $worker = __DIR__ . '/fixtures/chat-worker.php';
+        $environment = getenv();
+        $environment['CHAT_WORKER_START_AT'] = sprintf('%.6F', microtime(true) + 1.5);
+
+        $processes = [];
+        foreach ($jobs as $index => $job) {
+            $environment['CHAT_WORKER_INPUT'] = json_encode($job, JSON_THROW_ON_ERROR);
+            $environment['CHAT_WORKER_INDEX'] = (string) $index;
+            $processes[] = [proc_open(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($worker), [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, dirname(__DIR__, 3), $environment), $pipes];
+        }
+
+        $results = [];
+        foreach ($processes as [$process, $pipes]) {
+            $stdout = stream_get_contents($pipes[1]);
+            $stderr = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $this->assertSame(0, proc_close($process), "工作进程异常退出：$stderr");
+            try {
+                $results[] = json_decode($stdout, true, 512, JSON_THROW_ON_ERROR);
+            } catch (JsonException $decodeFailure) {
+                self::fail("工作进程输出不是合法 JSON：{$decodeFailure->getMessage()}\nSTDOUT:\n$stdout\nSTDERR:\n$stderr");
+            }
+        }
+
+        return $results;
     }
 }

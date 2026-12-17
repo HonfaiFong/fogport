@@ -22,13 +22,15 @@ final class ChatMessageApiTest extends ChatTestCase
         $fixture = $this->makeConversation();
         $conversationId = $fixture['conversation']['id'];
 
-        // 首发 201：POST 只回原消息与序号（seq 从 1 开始，十进制字符串，sender 以 SELF / PEER 标识）
+        // 首发 201：POST 只回原消息与序号（seq 从 1 开始，十进制字符串，sender 以 SELF / PEER 标识；
+        // M10 起消息视图统一带 recalled 布尔，未撤回恒为 false）
         $first = $this->sendViaHttp($fixture['initiator'], $conversationId, ['client_msg_id' => 'dup-1', 'body' => ['text' => '你好']]);
-        $this->assertSame(['seq', 'msg_type', 'body', 'sender', 'created_at'], array_keys($first), 'POST 响应即消息白名单，不含对端视图 / 水位 / 页位置');
+        $this->assertSame(['seq', 'msg_type', 'body', 'sender', 'created_at', 'recalled'], array_keys($first), 'POST 响应即消息白名单，不含对端视图 / 水位 / 页位置');
         $this->assertSame('1', $first['seq']);
         $this->assertSame('TEXT', $first['msg_type']);
         $this->assertSame('SELF', $first['sender']);
         $this->assertSame(['text' => '你好'], $first['body']);
+        $this->assertFalse($first['recalled']);
         $this->assertArrayNotHasKey('client_msg_id', $first);
         $this->assertArrayNotHasKey('sender_user_id', $first);
 

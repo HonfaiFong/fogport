@@ -10,11 +10,13 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 /**
- * 会话成员（conversation_members）：双方各自的初始身份与真身亮相状态。
+ * 会话成员（conversation_members）：双方各自的初始身份、真身亮相状态与本人偏好。
  *
  * PK (conversation_id, user_id)；REAL 成员创建即 identity_revealed=true
  * （真身从创建起可见，无系统亮相消息），PERSONA 成员初始脱敏、仅本人可不可逆亮相。
  * persona_id 是指向 Identity 的跨模块逻辑标识（零外键），发送新消息时经 Facade 复核归属。
+ * pinned_at / archived_at 是本人维度偏好（互斥，见 ck_conversation_members_pin_archive_mutex）：
+ * 只影响本人列表分区与排序，绝不写会话活动时间，也绝不进入对端视图。
  *
  * @property string $conversation_id
  * @property string $user_id
@@ -23,6 +25,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property bool $identity_revealed
  * @property CarbonImmutable|null $revealed_at
  * @property int $last_read_seq
+ * @property CarbonImmutable|null $pinned_at 本人置顶时刻（NULL = 未置顶）
+ * @property CarbonImmutable|null $archived_at 本人归档时刻（NULL = 未归档）
  * @property-read int|string $last_seq 随会话联查时选出的 BIGINT 字段
  *
  * @mixin Builder
@@ -44,7 +48,7 @@ final class ConversationMember extends Model
 
     protected $fillable = [
         'conversation_id', 'user_id', 'initial_mode', 'persona_id',
-        'identity_revealed', 'revealed_at', 'last_read_seq',
+        'identity_revealed', 'revealed_at', 'last_read_seq', 'pinned_at', 'archived_at',
     ];
 
     protected function casts(): array
@@ -53,6 +57,8 @@ final class ConversationMember extends Model
             'identity_revealed' => 'boolean',
             'revealed_at' => 'immutable_datetime',
             'last_read_seq' => 'integer',
+            'pinned_at' => 'immutable_datetime',
+            'archived_at' => 'immutable_datetime',
         ];
     }
 
@@ -69,14 +75,16 @@ final class ConversationMember extends Model
     }
 
     /**
-     * 本人的未读消息：同一会话内对方发送、本人水位之后的 TEXT。
+     * 本人的未读消息：同一会话内对方发送、本人水位之后的有效图文，已撤回与 SYSTEM_*
+     * 控制消息一律不计。谓词是 Message::applyUnreadPredicate 唯一实现（与
+     * /conversations/unread-count 汇总共用），禁止 last_seq - last_read_seq 口径。
      * 供列表页 withCount 一次批量统计（(conversation_id, seq) 唯一索引驱动）。
      */
     public function unreadMessages(): HasMany
     {
-        return $this->hasMany(Message::class, 'conversation_id', 'conversation_id')
-            ->whereColumn('sender_user_id', '<>', 'conversation_members.user_id')
-            ->whereColumn('seq', '>', 'conversation_members.last_read_seq')
-            ->where('msg_type', Message::TYPE_TEXT);
+        return Message::applyUnreadPredicate(
+            $this->hasMany(Message::class, 'conversation_id', 'conversation_id'),
+            'conversation_members',
+        );
     }
 }

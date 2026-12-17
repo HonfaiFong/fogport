@@ -16,17 +16,20 @@ declare(strict_types=1);
 require dirname(__DIR__, 4) . '/vendor/autoload.php';
 
 use app\exception\BusinessException;
+use app\Modules\Chat\Enum\ConversationPreferenceField;
 use app\Modules\Safety\Service\BlockService;
 use app\Modules\Safety\Service\TargetRegistry;
 use app\Modules\Can\Facade\CanChatFacade;
 use app\Modules\Can\Service\CanService;
 use app\Modules\Can\Service\CanPool;
 use app\Modules\Can\Service\CommentService;
+use app\Modules\Chat\Service\ChatRealtimeService;
 use app\Modules\Chat\Service\ConversationService;
 use app\Modules\Chat\Service\MessageService;
 use app\Modules\Safety\Facade\SafetyFacade;
 use app\Modules\Safety\Service\DeviceFingerprintService;
 use app\Modules\Safety\Service\SensitiveWordFilter;
+use app\support\Realtime\RealtimePusher;
 use tests\Support\HttpKernel;
 use tests\Support\IdentityTestApp;
 
@@ -41,8 +44,10 @@ $safety = new SafetyFacade(
     new DeviceFingerprintService(HttpKernel::FINGERPRINT_SECRET),
 );
 $canChat = new CanChatFacade(new CanService($services['facade'], $safety, new CanPool($services['facade'], $safety, 200, 3, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET));
-$conversations = new ConversationService($services['facade'], $safety, $canChat);
-$messages = new MessageService($services['facade'], $safety, $conversations);
+$realtime = new ChatRealtimeService(new RealtimePusher(), $safety, $services['facade']);
+$conversations = new ConversationService($services['facade'], $safety, $canChat, $realtime);
+// fixture 并发样例显式开启撤回写开关（生产默认 false，开关关闭契约不经多进程样例）
+$messages = new MessageService($services['facade'], $safety, $conversations, $realtime, config('chat.recall_window_seconds'), true);
 $comments = new CommentService($services['facade'], $safety, new CanService($services['facade'], $safety, new CanPool($services['facade'], $safety, 200, 3, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET), new CanPool($services['facade'], $safety, 200, 3, 604800, 5000, 120), HttpKernel::SCOPED_TOKEN_SECRET);
 $blocks = new BlockService(new TargetRegistry([]));
 
@@ -83,6 +88,21 @@ try {
         case 'reveal':
             $messages->reveal($input['user_id'], $input['conversation_id']);
             $result = ['revealed' => true];
+            break;
+        case 'preferences':
+            // 置顶 / 归档偏好（field: pinned|archived, value: bool），M10 并发竞争用
+            $result = $conversations->updatePreference(
+                $input['user_id'],
+                $input['conversation_id'],
+                ConversationPreferenceField::from($input['field']),
+                (bool) $input['value'],
+            );
+            break;
+        case 'read':
+            $result = $messages->markRead($input['user_id'], $input['conversation_id'], (int) $input['last_read_seq']);
+            break;
+        case 'recall':
+            $result = $messages->recall($input['user_id'], $input['conversation_id'], (int) $input['seq']);
             break;
         case 'comment':
             // 与建聊并发竞争：评论写路径 users → cans，验证两条路径锁序一致不交叉死锁
