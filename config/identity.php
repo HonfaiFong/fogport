@@ -1,9 +1,9 @@
 <?php
 
 /**
- * Identity 模块配置：第三方登录、双 Token 会话、一次性票据与限流。
+ * Identity 模块配置：第三方登录、双 Token 会话、一次性票据。
  *
- * 只有密钥 / 凭据与部署环境差异（代理拓扑）走 .env；协议版本、TTL、限流阈值等
+ * 只有密钥 / 凭据走 .env；协议版本、TTL 等
  * 产品决策都是固定值，调整直接改这里。
  * 第三方平台的 AppID / Secret 只来自服务端环境变量；enabled 是保护开关，
  * 平台未经真机验收前保持 false，对外统一表现为「该登录方式暂不可用」。
@@ -39,18 +39,6 @@ return [
         'access_ttl' => 900,
         // 会话固定上限，秒；Refresh Token 轮换时不顺延
         'refresh_ttl' => 2592000,
-    ],
-
-    // 限流阈值（次数 / 窗口秒）。challenge 与凭据交换类接口都必须被覆盖
-    'rate_limit' => [
-        'push_auth' => ['limit' => 30, 'window' => 60],
-        'challenge' => ['limit' => 30, 'window' => 60],
-        'exchange' => ['limit' => 20, 'window' => 60],
-        'register' => ['limit' => 10, 'window' => 60],
-        'refresh' => ['limit' => 60, 'window' => 60],
-        // 受信代理（IP 或 CIDR，逗号分隔）。只有来自这些地址的请求才采信 X-Forwarded-For；
-        // 留空时一律按 TCP 连接的对端 IP 限流，反向代理后面的所有客户端会共用一个计数
-        'trusted_proxies' => array_values(array_filter(array_map('trim', explode(',', (string) env('IDENTITY_TRUSTED_PROXIES', ''))))),
     ],
 
     'social' => [

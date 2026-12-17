@@ -40,4 +40,4 @@ Fogport 采用单机 `webman/push`，由一个 Worker 用 `Workerman\Events\Even
 | `PUSH_APP_KEY` | 默认为空，启用服务时设置为 URL 安全的随机应用标识 |
 | `PUSH_APP_SECRET` | 默认为空，启用服务时设置为独立的随机密钥，仅服务端保存 |
 
-`/v1/push/auth` 的限流不再提供独立环境变量：阈值取自 `config/identity.php` 的 `rate_limit.push_auth`（默认每个用户每 60 秒 30 次），调整直接改配置。
+`/v1/push/auth` 的限流不再提供独立环境变量：阈值取自 `config/rate_limit.php` 的 `chat.push_auth`（默认每个用户每 60 秒 30 次），调整直接改配置。

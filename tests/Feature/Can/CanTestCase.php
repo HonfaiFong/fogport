@@ -66,7 +66,7 @@ abstract class CanTestCase extends IdentityTestCase
     /** 清掉一批用户某场景的限流桶（跨用例 / 批量操作时防 429），默认发帖场景 */
     protected function flushCanRateLimits(array $userIds, string $scene = 'can'): void
     {
-        $keys = array_map(static fn (string $userId): string => "rl:sliding:can:$scene:user:$userId", $userIds);
+        $keys = array_map(static fn (string $userId): string => "rl:sliding:can.$scene:user:$userId", $userIds);
         IdentityTestApp::redis()->command('del', $keys);
     }
 

@@ -15,6 +15,7 @@
 use support\Request;
 
 return [
+    'trusted_proxies' => array_values(array_filter(array_map('trim', explode(',', (string) env('TRUSTED_PROXIES', ''))))),
     // 运行环境标识（local / production）。production 时启动守卫与进程配置收紧，见
     // app\bootstrap\ProductionGuard 与 config/process.php 的 Monitor 开关
     'env' => (string) env('APP_ENV', 'local'),

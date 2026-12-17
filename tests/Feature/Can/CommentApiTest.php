@@ -298,7 +298,7 @@ final class CommentApiTest extends CanTestCase
         $bob = $this->makeCanUser();
         $canId = $this->createCanViaHttp($alice)['id'];
         $this->flushCanRateLimits([$bob['id']], 'comment');
-        $limit = (int) config('can.rate_limit.comment.limit');
+        $limit = (int) config('rate_limit.can.comment.limit');
         $this->assertSame(30, $limit);
 
         for ($i = 0; $i < $limit; $i++) {

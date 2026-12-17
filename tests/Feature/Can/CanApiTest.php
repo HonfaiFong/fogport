@@ -172,7 +172,7 @@ final class CanApiTest extends CanTestCase
         $this->makeSea(1);
         $alice = $this->makeCanUser();
         $this->flushCanRateLimits([$alice['id']]);
-        $limit = (int) config('can.rate_limit.can.limit');
+        $limit = (int) config('rate_limit.can.can.limit');
         $this->assertSame(10, $limit);
 
         for ($i = 0; $i < $limit; $i++) {

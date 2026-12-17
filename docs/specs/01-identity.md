@@ -232,21 +232,22 @@ Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、�
 
 **推送设备**按 `(device_id, vendor)` 原子上报，同时绑定当前登录账号与认证会话 `session_id`（同模块可空外键指向 `user_refresh_tokens.id`，`ON DELETE CASCADE`）；事务内按 `users → user_refresh_tokens → user_push_devices` 锁顺序复核账号活跃与会话有效。切换登录账号后更新同一条记录的 `user_id`、`session_id`、平台、Token 和更新时间。iOS 允许 `apns/fcm`，Android 允许 `fcm/huawei/xiaomi/oppo/vivo/honor`。`push_token`、`device_id` 分别最多 512、128 字符。上报响应只回传设备、平台与厂商。读取可投递设备列表只返回账号活跃且所绑会话仍属于该用户、未吊销、未过期的记录；存量 `session_id IS NULL` 的记录兼容保留且在客户端通过有效会话重新上报前不参与投递；单端退出删除该会话绑定的设备行，全端退出 / 封禁 / 账号注销移除该用户全部绑定；自然过期会话经定时清理删除时，经外键 `ON DELETE CASCADE` 自动清理对应设备绑定与 `push_token`，不再长期滞留表内。
 
-限流（`RateLimitMiddleware`，精确滑动窗口，键 `fogport:rl:sliding:auth:{scene}:{key}`）：挑战与凭据交换类接口全部覆盖，按客户端 IP；登录态的敏感操作另按用户计。
+限流（`RateLimitMiddleware`，精确滑动窗口，键 `fogport:rl:sliding:identity.{scene}:{by}:{value}`）：挑战与凭据交换类接口全部覆盖，按客户端 IP；登录态的敏感操作另按用户计。
 
 | scene | 默认阈值 | 覆盖 |
 | --- | --- | --- |
 | `challenge` | 30 / 分钟 | `POST /auth/social/challenges` |
-| `exchange` | 20 / 分钟 | 登录、注销申请与确认（IP）；reauth、绑定、`DELETE /me`（用户） |
+| `exchange` | 20 / 分钟 | 登录、注销申请与确认（IP） |
+| `account_exchange` | 20 / 分钟 | reauth、绑定、`DELETE /me`（用户） |
 | `register` | 10 / 分钟 | `POST /auth/register` |
 | `refresh` | 60 / 分钟 | `POST /auth/refresh` |
 
-**客户端 IP 的取法**：默认只用 TCP 连接的对端 IP。只有对端命中 `IDENTITY_TRUSTED_PROXIES`（IP 或 CIDR，逗号分隔）时，才采信它在 `X-Forwarded-For` 末尾写入的那一个地址，且必须是合法 IP，否则退回对端 IP。不使用 Webman 的 `getRealIp()`——它信任一切内网对端的转发头，而面向内网的直连客户端并不都是可信代理；应用侧也不解析未经接入的自定义 CDN 请求头。
+**客户端 IP 的取法**　默认使用 TCP 对端。只有对端命中 `app.trusted_proxies` 且 `X-Forwarded-For` 为单个合法 IP 时采信转发地址。多值、缺失或非法时使用对端。IPv6 统一格式，IPv4 映射地址与 IPv4 共用额度。
 
 反向代理与 CDN 的部署口径：
 
-- 应用直接暴露给客户端：`IDENTITY_TRUSTED_PROXIES` 留空，每个客户端按自己的地址计数
-- 应用在 nginx 等反向代理之后（含 CDN → 反向代理多跳链路）：把直接面向应用的反代地址（或网段）填入 `IDENTITY_TRUSTED_PROXIES`，并由反代层按实际接入的 CDN 受信网段与来源头校验真实客户端 IP 后，把经核实的单个真实客户端 IP 写到 `X-Forwarded-For` 的**最后一个**值（如 `proxy_add_x_forwarded_for`；未经反代信任校验的前序值或伪造转发头会被忽略）。配置错误时所有客户端会共用代理的那一个计数
+- 应用直接暴露给客户端：`TRUSTED_PROXIES` 留空，每个客户端按自己的地址计数
+- 反代部署按 [HTTP 受信代理](../../README.md#http-受信代理) 配置，最后一层必须覆盖转发头。
 
 ### 6.1 错误码（Identity 2xxxx）
 
@@ -276,19 +277,19 @@ Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、�
 
 ### 7.1 `config/identity.php` 读取的环境变量
 
-只有 8 个环境变量走 `.env`（密钥 / 凭据与部署环境差异），其余（协议版本、分身上限、票据与 Token TTL、限流阈值、上游超时、会话清理参数）都是 `config/identity.php` 及 `TokenService::pruneStaleSessions()` 内的固定值，调整直接改代码。
+只有 8 个环境变量走 `.env`（密钥 / 凭据与部署环境差异），其余（协议版本、分身上限、票据与 Token TTL、上游超时、会话清理参数）都是 `config/identity.php` 及 `TokenService::pruneStaleSessions()` 内的固定值，限流阈值统一在 `config/rate_limit.php`，调整直接改代码。
 
 | 变量 | 说明 |
 | --- | --- |
 | `JWT_ACCESS_SECRET` | HS256 密钥，≥ 32 字节 |
 | `IDENTITY_BAN_MARKER_SECRET` | 封禁标记专用 HMAC 密钥，≥ 32 字节；部署前配置并长期稳定保管 |
-| `IDENTITY_TRUSTED_PROXIES` | 受信代理列表（IP 或 CIDR，逗号分隔）；留空表示只按 TCP 对端 IP 限流 |
+| `TRUSTED_PROXIES` | 受信代理列表（IP 或 CIDR，逗号分隔）；留空表示只按 TCP 对端 IP 限流 |
 | `IDENTITY_WECHAT_ENABLED` + `WECHAT_APP_ID` + `WECHAT_APP_SECRET` | 微信开放平台「移动应用」 |
 | `IDENTITY_QQ_ENABLED` + `QQ_APP_ID` | QQ 互联「移动应用」 |
 
 会话清理不需要环境变量：每天 04:15 由 Crontab 进程执行，批量 1000、吊销会话保留 7 天、过期会话保留 1 天、单次最多 50 批（`TokenService` 内置，测试可经可选参数覆盖小批量；单机 Crontab 直调，无分布式锁，同库单活调度）。`allow_reauth` 平台开关已随本次精简移除，读取不到时按开放处理（见 4.4）。
 
-`config/app.php` 另外读取 `APP_DEBUG`（见 7.2）。示例见 `.env.example`：密钥类变量都是空值加说明，不提供任何可直接使用的占位密钥。
+`config/app.php` 另外读取 `APP_DEBUG` 与 `TRUSTED_PROXIES`（见 7.2）。示例见 `.env.example`：密钥类变量都是空值加说明，不提供任何可直接使用的占位密钥。
 
 ### 7.2 部署约束
 
@@ -298,7 +299,7 @@ Identity 级联删除的只有 `users` 及其同库外键（分身、绑定、�
 - **`APP_DEBUG` 必须为 false**：`config/app.php` 的 `debug` 由 `APP_DEBUG` 解析，未设置或无法识别一律按 false。只有显式 `true` / `1` 时未预期异常的原始消息才会进入响应；生产兜底错误固定为「服务器内部错误，请稍后重试」并带 `trace_id`，完整堆栈只进日志
 - **`JWT_ACCESS_SECRET`**：留空或少于 32 字节时鉴权接口返回 500（日志里有原因），其余接口不受影响；轮换会使所有 Access Token 立即失效（Refresh Token 不受影响）
 - **`IDENTITY_BAN_MARKER_SECRET`**：启用第三方身份前配置。密钥不足 32 字节会阻止依赖封禁标记的流程；更换会导致旧哈希失去匹配能力。
-- **反向代理**：按 6 节的说明配置 `IDENTITY_TRUSTED_PROXIES` 与 `X-Forwarded-For`，否则所有客户端共用代理的一个限流计数
+- **反向代理**：按 6 节的说明配置 `TRUSTED_PROXIES` 与 `X-Forwarded-For`，否则所有客户端共用代理的一个限流计数
 - 出站必须能访问 `api.weixin.qq.com:443` 与 `graph.qq.com:443`，TLS 证书链需被系统信任（未配置 `cafile` 时走系统默认信任库）
 - 队列消费者等非 HTTP 进程不走 Fiber 包裹，不要在这些进程里直接调用上游网关
 

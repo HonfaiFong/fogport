@@ -141,7 +141,7 @@
 - 未读数：本人水位之后对方发送的未撤回 TEXT / IMAGE 条数（`unreadMessages` 关联一次 withCount
   批量统计；SYSTEM_* 控制消息与已撤回消息一律不计——对方未读消息被撤回后角标立即减一）。
   汇总端点与逐会话计数共用同一谓词语义，单条聚合 SQL 一次算全量，禁止 `last_seq - last_read_seq`。
-- 建聊限流 10 / 分钟、发送限流 60 / 分钟（`config/chat.php`，键 `fogport:rl:sliding:chat:{scene}:user:{userId}`）；
+- 建聊限流 10 / 分钟、发送限流 60 / 分钟（`config/rate_limit.php`，键 `fogport:rl:sliding:chat.{scene}:user:{userId}`）；
   列表 / 未读 / 置顶 / 偏好 / 撤回复用通用读写路径，暂不单独限流。
 - 自动解除归档：任一方新发有效消息（`POST /messages` 首次写入）或首次亮真身（`POST /reveal`
   首次写入）在原事务锁内清空**双方** `archived_at`（不影响任何一方 `pinned_at`）；幂等重放、
@@ -221,10 +221,12 @@ Safety 侧 `blockUsersInternal` / `unblock` 先取用户对锁（unblock 先非�
 
 ## 9. 配置与错误码（`config/chat.php`）
 
+限流项为 `config/rate_limit.php` 中的完整配置路径。
+
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `rate_limit.create` | 10 / 60 秒 | 从内容发起私聊，按用户计数 |
-| `rate_limit.send` | 60 / 60 秒 | 发送消息，按用户计数 |
+| `rate_limit.chat.create` | 10 / 60 秒 | 从内容发起私聊，按用户计数 |
+| `rate_limit.chat.send` | 60 / 60 秒 | 发送消息，按用户计数 |
 | `recall_window_seconds` | 120 | 撤回窗口（秒，自服务端创建时间起）。经 `MessageService::parseRecallWindowSeconds` 严格校验（仅正整数），非法配置在容器装配期即抛 `InvalidArgumentException` |
 | `recall_enabled` | **false** | 撤回写开关。默认关闭：撤回与证据保留政策未定前不开放真实撤回写入（读端已就绪：历史占位与 SYSTEM_RECALL 控制消息始终可解析，本人已成功撤回的重试幂等不受开关影响）。经 `MessageService::parseRecallEnabled` 严格校验（仅布尔值），非法配置在容器装配期即失败。**开启前必须完成下方「上线前确认清单」** |
 

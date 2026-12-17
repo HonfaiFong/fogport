@@ -11,8 +11,7 @@ use RuntimeException;
  *
  * 键格式 rl:sliding:{scene}:{key}（ZSET：member 为本次请求的随机标识，score 为 Redis TIME 的
  * Unix 毫秒），由 config/redis.php 的 fogport: 前缀补齐为 PROJECT_SPEC.md 第 6 节约定的
- * fogport:rl:sliding:{scene}:{key}。旧固定窗口 String 键 fogport:rl:{scene}:{key} 不再读写，
- * 随自身 TTL 自然过期，统一切流后首个窗口重新计数。本类无状态，可跨请求复用。
+ * fogport:rl:sliding:{scene}:{key}。例如 fogport:rl:sliding:chat.send:user:10001。
  */
 final class RateLimiter
 {
@@ -44,7 +43,7 @@ final class RateLimiter
     /**
      * 记一次命中；滑动窗口内的记录数达到 limit 时拒绝（拒绝不新增记录、不续期 TTL）。
      *
-     * @param string $scene 场景，如 auth:challenge
+     * @param string $scene 场景，如 identity.challenge
      * @param string $key 维度，如 ip:{ip} 或 user:{userId}
      * @throws RandomException 无法生成窗口成员 ID
      */

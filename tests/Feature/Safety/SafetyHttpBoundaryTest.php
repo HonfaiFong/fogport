@@ -188,10 +188,10 @@ final class SafetyHttpBoundaryTest extends SafetyTestCase
         $canId = $this->registerHttpCanTarget($ownerId);
 
         // 清掉同用户的残留计数（跨运行可能残留自上一次的窗口）
-        $this->flushRedisKeys(["rl:sliding:safety:block:user:{$alice['user']['id']}", "rl:sliding:safety:report:user:{$alice['user']['id']}"]);
+        $this->flushRedisKeys(["rl:sliding:safety.block:user:{$alice['user']['id']}", "rl:sliding:safety.report:user:{$alice['user']['id']}"]);
 
-        $blockLimit = (int) config('safety.rate_limit.block.limit');
-        $reportLimit = (int) config('safety.rate_limit.report.limit');
+        $blockLimit = (int) config('rate_limit.safety.block.limit');
+        $reportLimit = (int) config('rate_limit.safety.report.limit');
         $this->assertSame(30, $blockLimit);
         $this->assertSame(20, $reportLimit);
 
@@ -204,6 +204,12 @@ final class SafetyHttpBoundaryTest extends SafetyTestCase
         $this->assertSame(409, $statuses[$blockLimit - 1], '窗口内的重复拉黑按业务 409 处理，但仍计数');
         $this->assertSame(429, $statuses[$blockLimit]);
         $this->assertSame(ErrorCode::RATE_LIMITED, $kernel->request('POST', '/v1/blocks/by-target', ['token' => $token, 'json' => ['target_type' => 'CAN', 'target_id' => $canId]])->json()['code']);
+
+        $options = ['remoteIp' => '192.0.2.88', 'token' => $token, 'json' => ['target_type' => 'CAN', 'target_id' => $canId]];
+        $this->assertSame(429, $kernel->request('POST', '/v1/blocks/by-target', $options)->status(), '换 IP 不重置用户额度');
+        $options['token'] = $this->registerVia('wechat', 'boundary-second')['access_token'];
+        $options['remoteIp'] = '203.0.113.10';
+        $this->assertSame(201, $kernel->request('POST', '/v1/blocks/by-target', $options)->status(), '同 IP 的用户各自计数');
 
         // report 场景独立计数：首次举报用已登记目标（201），其后目标未注册（404），都参与计数
         $reportStatuses = [];

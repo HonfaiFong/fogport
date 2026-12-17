@@ -61,6 +61,8 @@ Can 模块的并发约定（发言写路径锁顺序 `users` → `personas` → 
 
 ## Redis 键
 
+HTTP 限流规则统一放在 `config/rate_limit.php`。路由通过 `new RateLimitMiddleware('chat.send')` 选择场景。每条规则包含 `by`（ip 或 user）、`limit`（次数）和 `window`（秒），后两项均为正整数。用户规则必须在认证后执行。相同场景、相同主体共享窗口，完整键如 `fogport:rl:sliding:chat.send:user:10001`。IP 规则使用 `Request::clientIp()`，见 [代理部署](../../README.md#http-受信代理)。
+
 - 业务 `default` 连接自动添加 `fogport:`，调用方只传逻辑键名，例如 `auth:ticket:{kind}:{nonce}`。队列插件使用独立配置，默认前缀同为 `fogport:`。
 
 ## HTTP JSON 入参

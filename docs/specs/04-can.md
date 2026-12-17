@@ -218,12 +218,14 @@
 
 ## 6. 配置与限流（`config/can.php`）
 
+限流项为 `config/rate_limit.php` 中的完整配置路径。
+
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `rate_limit.can` | 10 / 60 秒 | 发布罐头，按用户计数（键 `fogport:rl:sliding:can:can:user:{userId}`） |
-| `rate_limit.comment` | 30 / 60 秒 | 发表评论，按用户计数 |
-| `rate_limit.like` | 60 / 60 秒 | 点赞 / 取消共鸣，按用户计数 |
-| `rate_limit.pick` | 30 / 60 秒 | 随机捞罐，按用户计数 |
+| `rate_limit.can.can` | 10 / 60 秒 | 发布罐头，按用户计数（键 `fogport:rl:sliding:can.can:user:{userId}`） |
+| `rate_limit.can.comment` | 30 / 60 秒 | 发表评论，按用户计数 |
+| `rate_limit.can.like` | 60 / 60 秒 | 点赞 / 取消共鸣，按用户计数 |
+| `rate_limit.can.pick` | 30 / 60 秒 | 随机捞罐，按用户计数 |
 | `pool.candidate_batch` | 200 | 每批从池中按分数取出的候选上限 |
 | `pool.candidate_batches` | 3 | 捞取最多推进的批数（总扫描上限 = 200×3 = 600；常见命中只读第一批） |
 | `pool.keep_top` | 5000 | Crontab 每海修剪保留的最高分数量 |

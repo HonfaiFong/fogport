@@ -218,7 +218,7 @@ abstract class ChatTestCase extends CanTestCase
     /** 清掉一批用户某场景的 chat 限流桶 */
     protected function flushChatRateLimits(array $userIds, string $scene = 'create'): void
     {
-        $keys = array_map(static fn (string $userId): string => "rl:sliding:chat:$scene:user:$userId", $userIds);
+        $keys = array_map(static fn (string $userId): string => "rl:sliding:chat.$scene:user:$userId", $userIds);
         IdentityTestApp::redis()->command('del', $keys);
     }
 

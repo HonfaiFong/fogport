@@ -45,6 +45,7 @@
     "workerman/http-client": "^3.1",
     "webman/push": "^1.1",
     "illuminate/validation": "^11.0",
+    "symfony/http-foundation": "^7.0",
     "webman/console": "^2.0"
   },
   "suggest": {

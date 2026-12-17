@@ -17,31 +17,29 @@ use Webman\Route;
  * 没有解绑接口：第三方绑定一经建立只能随账号注销一起删除。
  */
 
-$rateLimit = static fn (string $scene, string $keyMode = 'ip'): RateLimitMiddleware => new RateLimitMiddleware($scene, $keyMode);
-
-Route::group('/v1', static function () use ($rateLimit): void {
+Route::group('/v1', static function (): void {
     // ---- 匿名入口 ----
     Route::post('/auth/social/challenges', [AuthController::class, 'challenge'])
-        ->middleware([new AuthMiddleware(true), $rateLimit('challenge')]);
-    Route::post('/auth/social/{provider}/login', [AuthController::class, 'socialLogin'])->middleware([$rateLimit('exchange')]);
-    Route::post('/auth/register', [AuthController::class, 'register'])->middleware([$rateLimit('register')]);
-    Route::post('/auth/refresh', [AuthController::class, 'refresh'])->middleware([$rateLimit('refresh')]);
-    Route::post('/auth/deletion/requests', [AuthController::class, 'requestDeletion'])->middleware([$rateLimit('exchange')]);
-    Route::post('/auth/deletion/confirm', [AuthController::class, 'confirmDeletion'])->middleware([$rateLimit('exchange')]);
+        ->middleware([new AuthMiddleware(true), new RateLimitMiddleware('identity.challenge')]);
+    Route::post('/auth/social/{provider}/login', [AuthController::class, 'socialLogin'])->middleware([new RateLimitMiddleware('identity.exchange')]);
+    Route::post('/auth/register', [AuthController::class, 'register'])->middleware([new RateLimitMiddleware('identity.register')]);
+    Route::post('/auth/refresh', [AuthController::class, 'refresh'])->middleware([new RateLimitMiddleware('identity.refresh')]);
+    Route::post('/auth/deletion/requests', [AuthController::class, 'requestDeletion'])->middleware([new RateLimitMiddleware('identity.exchange')]);
+    Route::post('/auth/deletion/confirm', [AuthController::class, 'confirmDeletion'])->middleware([new RateLimitMiddleware('identity.exchange')]);
 
     // ---- 需要登录态 ----
-    Route::group('/auth', static function () use ($rateLimit): void {
-        Route::post('/reauth/{provider}', [AuthController::class, 'reauth'])->middleware([$rateLimit('exchange', 'user')]);
+    Route::group('/auth', static function (): void {
+        Route::post('/reauth/{provider}', [AuthController::class, 'reauth'])->middleware([new RateLimitMiddleware('identity.account_exchange')]);
         Route::post('/logout', [AuthController::class, 'logout']);
         Route::post('/logout-all', [AuthController::class, 'logoutAll']);
     })->middleware([new AuthMiddleware()]);
 
-    Route::group('/me', static function () use ($rateLimit): void {
+    Route::group('/me', static function (): void {
         Route::get('', [MeController::class, 'show']);
         Route::patch('', [MeController::class, 'update']);
-        Route::delete('', [MeController::class, 'destroy'])->middleware([$rateLimit('exchange', 'user')]);
+        Route::delete('', [MeController::class, 'destroy'])->middleware([new RateLimitMiddleware('identity.account_exchange')]);
         Route::get('/identities', [MeController::class, 'identities']);
-        Route::post('/identities/{provider}', [MeController::class, 'bind'])->middleware([$rateLimit('exchange', 'user')]);
+        Route::post('/identities/{provider}', [MeController::class, 'bind'])->middleware([new RateLimitMiddleware('identity.account_exchange')]);
     })->middleware([new AuthMiddleware()]);
 
     Route::group('/personas', static function (): void {

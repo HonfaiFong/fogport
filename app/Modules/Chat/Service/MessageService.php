@@ -64,10 +64,10 @@ final readonly class MessageService
     private const string RECALL_PREVIEW = '撤回了一条消息';
 
     /** 撤回窗口（秒，自服务端创建时间起）；构造函数经 parseRecallWindowSeconds 唯一严格校验 */
-    private readonly int $recallWindowSeconds;
+    private int $recallWindowSeconds;
 
     /** 撤回写开关（上线前默认 false：原文留存与举报政策待确认）；构造函数经 parseRecallEnabled 唯一严格校验 */
-    private readonly bool $recallEnabled;
+    private bool $recallEnabled;
 
     public function __construct(
         private IdentityFacadeInterface $identity,

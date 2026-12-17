@@ -82,7 +82,7 @@ final class HttpKernel
             'WECHAT_APP_SECRET' => 'http-test-not-a-real-secret',
             'IDENTITY_QQ_ENABLED' => 'true',
             'QQ_APP_ID' => '101234567',
-            'IDENTITY_TRUSTED_PROXIES' => '203.0.113.99',
+            'TRUSTED_PROXIES' => '203.0.113.99',
             'WS_ENABLED' => 'true',
             'PUSH_API_LISTEN' => self::PUSH_API_LISTEN,
             'PUSH_APP_KEY' => self::PUSH_APP_KEY,

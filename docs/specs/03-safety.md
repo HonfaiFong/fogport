@@ -148,7 +148,7 @@
 
 ## 9. 限流
 
-`RateLimitMiddleware` 已泛化为按配置组取阈值（`configGroup` / `keyNamespace` 构造参数），Identity 场景键名 `fogport:rl:sliding:auth:{scene}:{key}`；Safety 场景键名 `fogport:rl:sliding:safety:{scene}:user:{userId}`，全部按用户计数（排在 `AuthMiddleware` 之后）：
+`safety.block` 和 `safety.report` 均在认证后按用户计数，键为 `fogport:rl:sliding:safety.{scene}:user:{userId}`。
 
 | scene | 默认阈值 | 覆盖 |
 | --- | --- | --- |
@@ -157,12 +157,14 @@
 
 ## 10. 配置（`config/safety.php`）
 
+限流项为 `config/rate_limit.php` 中的完整配置路径。
+
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `fingerprint_secret` | `env('SAFETY_FINGERPRINT_SECRET', '')` | 设备指纹 HMAC 密钥，≥ 32 字节；留空时设备封禁流程在调用阶段抛异常 |
 | `auto_moderation_threshold` | `100` | 触发自动处置的有效举报权重阈值 |
 | `sensitive_words` | 内置基础词表 | 敏感词全量列表，配置整体覆盖 |
-| `rate_limit.block` / `rate_limit.report` | 30/60 与 20/60 | 限流阈值 |
+| `rate_limit.safety.block` / `rate_limit.safety.report` | 30/60 与 20/60 | 限流阈值 |
 
 容器装配铁律：Safety 全部服务（`TargetRegistry` / `SensitiveWordFilter` / `DeviceFingerprintService` / `BlockService` / `ReportService` / `NullModerationProvider` / `ModerationService` / `SafetyFacadeInterface` / `UserBlockCheckerInterface`——Identity 契约的 Safety 实现）都是无状态单例 `singleton`：拉黑判定直查 PostgreSQL，模块内不持任何连接，事务锁已收口到 `app\support\DbLock`。
 

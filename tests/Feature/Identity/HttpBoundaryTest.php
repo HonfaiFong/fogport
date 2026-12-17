@@ -254,7 +254,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         $kernel = HttpKernel::boot();
         // 固定 IP 的计数可能残留自一分钟内的上一次运行，先清掉这几个桶
         $buckets = ['198.51.100.1', '198.51.100.2', '203.0.113.99', '192.0.2.10', '192.0.2.11'];
-        IdentityTestApp::redis()->command('del', array_map(fn (string $ip): string => "rl:sliding:auth:challenge:ip:$ip", $buckets));
+        IdentityTestApp::redis()->command('del', array_map(fn (string $ip): string => "rl:sliding:identity.challenge:ip:$ip", $buckets));
 
         $challenge = function (string $remoteIp, ?string $forwardedFor = null) use ($kernel): HttpResponse {
             $options = ['remoteIp' => $remoteIp, 'json' => ['provider' => 'wechat', 'purpose' => 'login']];
@@ -265,8 +265,8 @@ final class HttpBoundaryTest extends IdentityTestCase
             return $kernel->request('POST', '/v1/auth/social/challenges', $options);
         };
 
-        // 限流阈值取自真实 config/identity.php（默认 30 次 / 分钟），测试按配置值发满再越限一次
-        $limit = (int) config('identity.rate_limit.challenge.limit');
+        // 限流阈值取自真实 config/rate_limit.php（默认 30 次 / 分钟），测试按配置值发满再越限一次
+        $limit = (int) config('rate_limit.identity.challenge.limit');
         $statuses = fn (string $remoteIp, ?string $forwardedFor = null): array =>
             array_map(fn () => $challenge($remoteIp, $forwardedFor)->status(), range(1, $limit + 1));
         $expected = [...array_fill(0, $limit, 200), 429];
@@ -276,7 +276,7 @@ final class HttpBoundaryTest extends IdentityTestCase
         $this->assertSame(429, $challenge('198.51.100.1', '192.0.2.77')->status(), '未受信对端的转发头不能用来绕过限流');
         $this->assertSame(200, $challenge('198.51.100.2')->status(), '不同对端 IP 各自计数');
 
-        // 受信代理（203.0.113.99，测试内核里通过 IDENTITY_TRUSTED_PROXIES 配置）：按它写入 X-Forwarded-For 的客户端 IP 计数
+        // 受信代理（203.0.113.99，测试内核里通过 TRUSTED_PROXIES 配置）：按它写入 X-Forwarded-For 的客户端 IP 计数
         $this->assertSame($expected, $statuses('203.0.113.99', '192.0.2.10'));
         $this->assertSame(200, $challenge('203.0.113.99', '192.0.2.11')->status(), '受信代理后面的不同客户端各自计数');
         $this->assertSame(200, $challenge('203.0.113.99', 'not-an-ip')->status(), '非法的转发地址退回按代理自身计数');

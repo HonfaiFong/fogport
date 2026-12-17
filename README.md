@@ -42,7 +42,7 @@ docker compose -f compose.yaml -f compose.prod.yaml run --rm \
 
 - `APP_ENV=production` 触发启动守卫：空/占位密钥、开启的 `APP_DEBUG` 一律拒绝启动（`start.php` 在 fork 前预检、Worker bootstrap 与 CLI 复核三道同源校验），Monitor 自动关闭（见 `docs/specs/01-identity.md` 7.2）。
 - 关键环境（`APP_ENV` / 密钥 / DB / Redis / WS 与队列开关）由三个服务共用的同一组 Compose 插值提供（`compose.yaml` 的 `x-app-env` 与 prod 叠加同步维护）；`env_file` 只兜底三方登录、RustFS 等低风险可选变量。含特殊字符的 Redis 密码经容器环境变量在运行时展开，不进入 shell 字符串。
-- PostgreSQL / Redis 不发布宿主端口；HTTP/WS 只绑定 `127.0.0.1`，由部署机上的反向代理对公网服务（记得配 `IDENTITY_TRUSTED_PROXIES`）。
+- PostgreSQL / Redis 不发布宿主端口；HTTP/WS 只绑定 `127.0.0.1`，由部署机上的反向代理对公网服务（记得配 `TRUSTED_PROXIES`）。
 - Compose **不会**自动加载 `compose.dev.yaml` / `compose.prod.yaml`（只有名为 `compose.override.yaml` 的文件会被隐式合并）——不要创建 override 文件，始终显式 `-f`。
 - 进程数按需调整：`HTTP_WORKER_COUNT`（默认 4）、`QUEUE_FAST_CONSUMER_COUNT` / `QUEUE_SLOW_CONSUMER_COUNT`（默认各 1）。
 
@@ -124,3 +124,20 @@ docker compose -f compose.yaml -f compose.prod.yaml run --rm migrate php webman 
 - **主键**：UUIDv7，应用层生成（`app/support/UuidV7.php`），防枚举泄漏
 - **对象存储**：RustFS（S3 兼容），由独立设备提供，连接参数见 `.env` 的 `RUSTFS_*`
 - **迁移**：Phinx；**ORM**：illuminate —— 两者独立，互不干扰
+
+## HTTP 受信代理
+
+Webman 直连时留空 `TRUSTED_PROXIES`。使用反代时，只填应用实际看到的最后一层代理 IP 或受控 CIDR，多个地址用逗号分隔。宿主机端口绑定到 127.0.0.1 时，容器看到的对端也可能是网桥网关。确保只有可信服务能通过该入口访问应用。更新环境变量后重建应用容器使配置生效。
+
+在宿主机 Nginx 的 HTTP API location 内设置以下指令，端口随 APP_HTTP_PORT 调整。保留现有 TLS 和 WebSocket 配置。
+
+```nginx
+proxy_pass http://127.0.0.1:8787;
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-For $remote_addr;
+```
+
+接入 CDN 时，在 Nginx 启用 Real IP 模块，使用 `set_real_ip_from` 逐项指定 CDN 官方回源网段，按提供商约定选择 `real_ip_header`，多跳 XFF 链按实际信任边界配置 `real_ip_recursive on`，并限制源站直连。只向 Webman 发送核实后的单个地址。客户端 VPN 的出口地址仍是可见来源。
+
+在隔离环境从两个来源请求登录挑战，检查 Redis 的 `fogport:rl:sliding:identity.challenge:ip:{地址}`。应有两个独立计数，伪造 XFF 不应改变计数归属。若只出现代理地址，检查白名单与转发头是否为空、多值或非法。升级旧开发环境时替换原代理变量，旧限流键按 TTL 自然过期。

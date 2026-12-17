@@ -101,7 +101,7 @@ final class LikeApiTest extends CanTestCase
         $bob = $this->makeCanUser();
         $canId = $this->createCanViaHttp($alice)['id'];
         $this->flushCanRateLimits([$bob['id']], 'like');
-        $limit = (int) config('can.rate_limit.like.limit');
+        $limit = (int) config('rate_limit.can.like.limit');
         $this->assertSame(60, $limit);
 
         for ($i = 0; $i < $limit; $i++) {
