@@ -20,6 +20,13 @@ final readonly class UserController
     {
     }
 
+    public function avatar(Request $request, string $userId, string $mediaId): Response
+    {
+        $user = $this->account->publicProfile($request->requireIdentity()['user_id'], $userId);
+
+        return ApiResponse::ok($request, \app\Modules\Media\Facade\MediaFacade::access($mediaId, 'AVATAR', $user['id']));
+    }
+
     /**
      * @throws JsonException
      */

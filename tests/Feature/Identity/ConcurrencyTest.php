@@ -88,6 +88,7 @@ final class ConcurrencyTest extends IdentityTestCase
         DB::beginTransaction();
         try {
             $this->account->confirmDeletion($deletion['deletion_ticket']);
+            $this->expireDeletionPeriod();
             $results = $this->runInParallel([$job], function (): void {
                 // 子进程已通过第一次检查，只有命中原绑定的唯一索引才会被注销事务阻塞。
                 $deadline = microtime(true) + 8;

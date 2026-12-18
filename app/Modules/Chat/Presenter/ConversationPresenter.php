@@ -22,6 +22,16 @@ use LogicException;
  */
 final class ConversationPresenter
 {
+    public static function closure(Conversation $row, string $viewer): array
+    {
+        return [
+            'closed' => $row->closed_at !== null,
+            'close_version' => (int) $row->close_version,
+            'reopen_requested' => $row->reopen_requested_by === $viewer,
+            'peer_requested' => $row->reopen_requested_by !== null && $row->reopen_requested_by !== $viewer,
+        ];
+    }
+
     /**
      * 批量渲染一页会话视图（与输入同序）。
      *
@@ -53,6 +63,7 @@ final class ConversationPresenter
             $mineRow = $mineRows[$conversation->id] ?? throw new LogicException("会话 $conversation->id 缺失本人成员行");
             $views[] = [
                 'id' => $conversation->id,
+                ...self::closure($conversation, $mineRow->user_id),
                 'source_type' => $conversation->source_type,
                 'last_seq' => (string) $conversation->last_seq,
                 'last_msg_preview' => $conversation->last_msg_preview,

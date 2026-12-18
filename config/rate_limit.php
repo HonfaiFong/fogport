@@ -19,7 +19,9 @@ return [
         'like' => ['by' => 'user', 'limit' => 60, 'window' => 60],
         'pick' => ['by' => 'user', 'limit' => 30, 'window' => 60],
     ],
+    'media' => ['upload' => ['by' => 'user', 'limit' => 20, 'window' => 60]],
     'chat' => [
+        'flash' => ['by' => 'user', 'limit' => 10, 'window' => 60],
         'create' => ['by' => 'user', 'limit' => 10, 'window' => 60],
         'send' => ['by' => 'user', 'limit' => 60, 'window' => 60],
         'push_auth' => ['by' => 'user', 'limit' => 30, 'window' => 60],

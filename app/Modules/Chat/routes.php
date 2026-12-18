@@ -5,7 +5,17 @@ use app\middleware\RateLimitMiddleware;
 use app\Modules\Chat\Controller\ConversationController;
 use app\Modules\Chat\Controller\MessageController;
 use app\Modules\Chat\Controller\PushAuthController;
+use app\Modules\Chat\Controller\FlashController;
 use Webman\Route;
+
+Route::group('/v1/flash-match', static function (): void {
+    Route::get('/tags', [FlashController::class, 'tags']);
+    Route::post('', [FlashController::class, 'join'])->middleware([new RateLimitMiddleware('chat.flash')]);
+    Route::get('/{id}', [FlashController::class, 'status']);
+    Route::delete('/{id}', [FlashController::class, 'cancel']);
+    Route::post('/{id}/leave', [FlashController::class, 'leave']);
+    Route::post('/{id}/reconnect', [FlashController::class, 'reconnect']);
+})->middleware([new AuthMiddleware()]);
 
 /**
  * Chat 模块路由（前缀 /v1）。
@@ -27,9 +37,11 @@ Route::group('/v1/conversations', static function (): void {
     Route::group('/{conversationId}', static function (): void {
         Route::get('/messages', [MessageController::class, 'index']);
         Route::post('/messages', [MessageController::class, 'store'])->middleware([new RateLimitMiddleware('chat.send')]);
+        Route::get('/messages/{seq}/media', [MessageController::class, 'media']);
         Route::post('/messages/{seq}/recall', [MessageController::class, 'recall']);
         Route::post('/read', [MessageController::class, 'read']);
         Route::post('/reveal', [MessageController::class, 'reveal']);
+        Route::post('/{action:close|reopen|withdraw}', [ConversationController::class, 'closure']);
         Route::patch('/preferences', [ConversationController::class, 'preferences']);
     });
 })->middleware([new AuthMiddleware()]);

@@ -6,7 +6,7 @@
 
 ### 1.1 产品核心定位
 
-一款主打“情绪树洞 + 低压力破冰”的匿名社交 App，核心围绕“真身 / 分身双轨身份”运转：用户可以用零负担的分身在“情绪之海”倾诉、评论、随机捞罐头与闪聊；当与陌生人产生共鸣并建立信任后，可在私聊中选择单向或双向“亮出真身”，沉淀为稳定社交关系。
+一款主打“情绪树洞 + 低压力破冰”的匿名社交 App，核心围绕“真身 / 分身双轨身份”运转：用户可以用零负担的分身在“情绪之海”倾诉、评论、随机捞罐头，使用真身进行临时闪聊；当与陌生人产生共鸣并建立信任后，可在私聊中选择单向或双向“亮出真身”，沉淀为稳定社交关系。
 
 ### 1.2 绝对禁止踩踏的架构红线（AI 写代码前必须遵守）
 
@@ -29,7 +29,7 @@
 | **运行环境与框架** | PHP 8.3+ / Webman 2.x（Workerman） | 常驻内存高性能框架，统一管理 HTTP / WS / 队列 / 定时任务 |
 | **主数据库** | PostgreSQL 16+（`pdo_pgsql` + `illuminate/database`） | 善用 `UUID`、`JSONB`、部分索引与 `UPDATE ... RETURNING` |
 | **数据库迁移** | Phinx（`robmorgan/phinx`） | webman 官方推荐方案；单库迁移，保留完整升级与回滚历史。类名须与文件名驼峰形式一致 |
-| **缓存 / 队列** | Redis 7（`ext-redis` + `webman/redis-queue`） | 承担捞罐池 ZSET、去重 Set、闪聊队列及异步队列 |
+| **缓存 / 队列** | Redis 7（`ext-redis` + `webman/redis-queue`） | 承担捞罐池 ZSET、去重 Set、订阅租约及异步队列 |
 | **对象存储** | RustFS（兼容 S3 协议） | 由**独立设备**提供，不在本地 compose 中启动；通过 `async-aws/s3`（或 `aws/aws-sdk-php`）对接，配置 `path_style_endpoint = true`；客户端走 Presigned URL 直传。SDK 待选型安装 |
 | **实时长连接** | Webman 官方 `webman/push` | 与 HTTP 同仓库启动，单进程管理 Pusher 兼容私有频道 |
 | **消息推送** | 自建统一推送抽象层（`PushChannelInterface`） | 适配 APNs + FCM + 华/米/OV/荣厂商通道，支持分阶段接入 |
@@ -44,8 +44,8 @@
 
 1. **HTTP Worker**：处理全部 REST API、本地 PG 事务、签发 RustFS 预签名链接与私有频道订阅签名。
 2. **WebSocket Worker**：由 `webman/push` 单机进程校验订阅签名、维护在线连接，并通过回环 HTTP API 提供频道状态查询与事件发布。[实时通信规范](docs/specs/02-realtime.md)
-3. **队列消费进程池**（双池隔离，详见 2.4）：`consumer_fast` 消费 `chat-realtime` 与 `notification-realtime`（WS 实时提醒）并预留 `push-high`（离线 Push，待后续推送里程碑）；`consumer_slow` 消费 `moderation-normal` / `cleanup-low` 做三方内容机审与废弃媒体清理（两进程池默认均需通过 `QUEUE_FAST_ENABLED` / `QUEUE_SLOW_ENABLED` 开启）。
-4. **Crontab 定时进程**：每天 04:15 清理失效会话；每小时逐海先按默认 120 分钟恢复窗口增量恢复近期变更投影，再修剪保留每海最高 5000 分（超窗变更或丢池需运行 `php webman can:rebuild-pool [--sea=ID]`）。闪聊清理待 Chat 闪聊里程碑随功能一并接入，当前无空转定时任务。
+3. **队列消费进程池**（双池隔离，详见 2.4）：`consumer_fast` 消费 `chat-realtime` 与 `notification-realtime`（WS 实时提醒）并按配置消费 `push-high`（脱敏离线提醒）；`consumer_slow` 消费 `moderation-normal` / `cleanup-low` 做三方内容机审与废弃媒体清理（两进程池默认均需通过 `QUEUE_FAST_ENABLED` / `QUEUE_SLOW_ENABLED` 开启）。
+4. **Crontab 定时进程**：每天 04:15 清理失效会话；每小时逐海先按默认 120 分钟恢复窗口增量恢复近期变更投影，再修剪保留每海最高 5000 分（超窗变更或丢池需运行 `php webman can:rebuild-pool [--sea=ID]`）。每两秒巡检临时闪聊，每分钟处理到期注销及媒体任务。
 5. **Monitor 文件监控进程**：开发期检测代码变更并热重载，`APP_ENV=production` 时关闭（见 7.2 部署约束与启动守卫）。
 
 ### 2.3 统一 Event 事件循环
@@ -56,7 +56,7 @@
 | --- | --- |
 | `webman`（`HTTP_WORKER_COUNT`，默认 4） | HTTP 业务接口 |
 | `plugin.webman.push.server`（1 进程） | WebSocket 长连接与回环推送 API |
-| `consumer_fast`（`QUEUE_FAST_ENABLED` 默认关闭；`QUEUE_FAST_CONSUMER_COUNT` 默认 1） | 消费 `chat-realtime`、`notification-realtime` 发送实时提醒，预留 `push-high`（待后续离线推送里程碑） |
+| `consumer_fast`（`QUEUE_FAST_ENABLED` 默认关闭；`QUEUE_FAST_CONSUMER_COUNT` 默认 1） | 消费 `chat-realtime`、`notification-realtime` 发送实时提醒，按配置消费 `push-high` |
 | `consumer_slow`（`QUEUE_SLOW_ENABLED` 默认关闭；`QUEUE_SLOW_CONSUMER_COUNT` 默认 1） | 独立消费 `moderation-normal` 和 `cleanup-low`，隔离慢 I/O |
 | `crontab` / `monitor` | 定时任务与文件监控（Monitor 生产关闭） |
 
@@ -102,7 +102,7 @@ fogport/
 │   │   ├── fast/
 │   │   │   ├── ChatRealtimeConsumer.php         # 队列 chat-realtime（私聊 WS 提醒）
 │   │   │   ├── NotificationRealtimeConsumer.php # 队列 notification-realtime（站内通知 WS 提醒）
-│   │   │   └── PushConsumer.php                 # 队列 push-high（离线推送，待后续里程碑）
+│   │   │   └── PushConsumer.php                 # 队列 push-high（离线推送，默认关闭）
 │   │   └── slow/
 │   │       ├── ModerationConsumer.php  # 队列 moderation-normal（三方内容机审）
 │   │       └── CleanupConsumer.php     # 队列 cleanup-low（RustFS 媒体清理）
@@ -157,11 +157,11 @@ fogport/
 
 ### 3.2 模块单向依赖矩阵（严禁循环依赖）
 
-* **`Identity`**：最底层，不依赖其他业务模块。
+* **Media** 仅管理资产生命周期，供 Identity、Can、Chat 通过 MediaFacade 调用。Identity 管理账号、分身、绑定及设备。
 * **`Safety`**：仅可依赖 `Identity`（读取用户 `trust_score`、执行账号封禁状态更新）。
 * **`Can`**：可依赖 `Identity`（校验分身归属、调用脱敏渲染）、`Safety`（内容初筛、过滤双向拉黑）。
 * **`Chat`**：可依赖 `Identity`、`Safety`、`Can`（通过罐头/评论 ID 反查底层目标用户与分身标识）。
-* **`Notification`**：监听 `webman/event` 提交后事件（`can.commented` / `can.replied` / `can.liked`），只读 `Identity`（账号活跃状态及后续设备推送 Token）与 `Can` 的只读门面 `CanNotificationFacadeInterface`（批量校验来源可见性与双向拉黑，严禁反向依赖）。
+* **Notification** 通过提交后事件接收互动和私聊信号，通过 Can、Chat、Identity 的只读门面复核目标和收件人。
 * **反向联动**：按提交后事件契约处理（清单见 [00-conventions](docs/specs/00-conventions.md)）；拉黑授权由 Chat / Can 在锁内直查 Safety PG 真值（无派生镜像状态），踢线与捞罐池投影等联动走各自事件。
 
 ### 3.3 Webman 底座 + Laravel 风格业务逻辑规范
@@ -205,7 +205,7 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 ### 规则 1：动作级真身/分身双轨与单帖身份锁定
 
 * 用户有且仅有 1 个**真身（User）**，可创建多个常驻或一次性**分身（Persona）**。
-* 发罐头、发评论、发起私聊、进入闪聊时，每次动作均可独立选择 `REAL` 或 `PERSONA`。
+* 发罐头、评论及普通私聊可以选择 REAL 或 PERSONA。闪聊仅允许 REAL。
 * **单帖身份隔离与锁定**：用户在同一罐头下首次发言/评论时，写入 `can_participants` 表，生成单帖唯一标识 `scoped_token = substr(hmac_sha256(secret, can_id . ':' . user_id), 0, 16)`。
 * 同一用户在**同一个罐头**下多次回复，拥有相同的 `scoped_token`，前端可稳定识别“楼主”或“同一个匿名层主”。
 * 同一用户在**不同罐头**下，`scoped_token` 完全不同，彻底切断跨帖追踪。
@@ -233,7 +233,7 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 * 每条会话维护单调递增的 `last_seq`。发消息时在一个 PG 事务内执行：
 1. `UPDATE conversations SET last_seq = last_seq + 1, ... WHERE id = ? RETURNING last_seq`（利用行锁防并发序号冲突）。
 2. 结合 `client_msg_id` 幂等写入 `messages` 表。
-3. 事务提交后经 `chat-realtime` 异步投递（`RealtimePusher` 对回环发布不做在线探测，见[实时通信规范](docs/specs/02-realtime.md)）；离线 Push（`push-high`）待后续离线推送里程碑实现。
+3. 事务提交后经 `chat-realtime` 异步投递（`RealtimePusher` 对回环发布不做在线探测，见[实时通信规范](docs/specs/02-realtime.md)）；离线提醒经 push-high 队列交付可配置的 HTTPS 网关。
 4. 客户端重连或弱网丢帧时，统一调 `GET /v1/conversations/{id}/messages?after_seq=N` 补齐。
 
 
@@ -241,8 +241,8 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 
 ### 规则 5：闪聊（即时匹配）
 
-* 用户携带分身卡 + 情绪标签进入 `flash:queue:{tag}` 队列。
-* 通过 Redis Lua 脚本原子弹出最早等待的候选人（剔除超过 30 秒的过期节点），后端校验非本人、非双向拉黑、对方 WS 在线后，直接创建 `source_type = 'FLASH_MATCH'` 的会话，通过 WS 同时通知双方进入聊天。
+* 仅允许真身按相同情绪标签匹配，PG 按请求排队并锁内成交，Redis 保存订阅租约。
+* 双方进入临时文字会话，主动离开、断线满 60 秒或 5 分钟无人发送消息就销毁。详见[接口增量与部署说明](docs/specs/13-delivery-contract.md)。
 
 ### 规则 6：穿透马甲拉黑与众包自动 Shadowban
 
@@ -289,7 +289,7 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | `fogport:rl:sliding:{scene}:{by}:{value}` | ZSET | 滑动窗口 | 第三方登录、发帖、举报、闪聊分级限流（Member=每次请求的随机标识，Score=Redis TIME 的 Unix 毫秒；拒绝不占名额不续期） |
 | `fogport:sea:pool:{sea_id}` | ZSET | 定时修剪 | 情绪之海捞罐池（Member=`can_id`，Score=`created Unix 秒 + 零回复红利 14400` 或 `-min(1800×reply_count, 21600)`，只收公开罐头） |
 | `fogport:user:seen:{user_id}` | Set | 7 days | 记录用户已捞过的 `can_id` 去重；只有实际认领新罐时续期 |
-| `fogport:flash:queue:{tag}` | ZSET | 实时清理 | 闪聊即时匹配等待池（Member=`user_id:persona_id`，Score=入队时间戳） |
+| fogport:ws:online:{user}:{socket} | String | 25 秒 | 实际订阅的会话，心跳续约 |
 
 ---
 
@@ -345,7 +345,7 @@ AI 在实现任何功能时，必须严格保证以下 6 条核心业务规则�
 | **Chat** | `POST /conversations/{id}/messages/{seq}/recall` | 撤回本人图文消息（120 秒窗口，控制消息 SYSTEM_RECALL + 原行脱敏；写开关 `chat.recall_enabled` 默认关闭，关闭时新撤回 409、读端不受影响） |
 | **Chat** | `POST /conversations/{id}/read` | 上报已读水位线 `last_read_seq` |
 | **Chat** | `POST /conversations/{id}/reveal` | **单向亮出真身** |
-| **Chat** | `POST/DELETE /flash-match` | 进入 / 取消闪聊匹配队列 |
+| Chat | POST /flash-match、GET/DELETE /flash-match/{id} | 申请、查询与取消闪聊 |
 | **Safety** | `POST /blocks/by-target` | 穿透马甲拉黑（仅传载体类型与 ID） |
 | **Safety** | `GET/DELETE /blocks` | 拉黑列表（仅展示脱敏标签与时间，防反推）与解除拉黑 |
 | **Safety** | `POST /reports` | 提交举报（累加权重，达阈值自动触发 Shadowban） |

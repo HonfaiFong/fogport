@@ -9,6 +9,7 @@
  */
 
 return [
+    'flash_tags' => ['倾诉', '闲聊', '倾听'],
     // 消息撤回窗口（秒，自服务端创建时间起；已读不影响撤回）。
     // 经 MessageService::parseRecallWindowSeconds 严格校验（仅接受正整数，禁止布尔 / 数字字符串 / 浮点 / 非正值）
     'recall_window_seconds' => 120,

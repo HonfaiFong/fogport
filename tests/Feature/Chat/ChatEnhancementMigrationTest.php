@@ -297,7 +297,7 @@ final class ChatEnhancementMigrationTest extends ChatTestCase
         }
 
         // Phinx 事务回滚：版本仍处 M10 头，列 / CHECK / 部分索引俱在，撤回数据与偏好原样
-        $this->assertSame(IdentityTestApp::MIGRATION_HEAD, self::phinxVersion());
+        $this->assertSame(20261218010000, self::phinxVersion());
         $this->assertSame(1, self::columnCount('messages', 'recalled_at'));
         $this->assertSame(1, self::columnCount('messages', 'recall_seq'));
         $this->assertSame(1, self::columnCount('conversation_members', 'pinned_at'));
@@ -311,6 +311,7 @@ final class ChatEnhancementMigrationTest extends ChatTestCase
         $control = DB::table('messages')->where('conversation_id', $conversationId)->where('msg_type', 'SYSTEM_RECALL')->first();
         $this->assertSame(['target_seq' => '1'], json_decode((string) $control->body, true), 'jsonb 落库规范化格式，按解码值断言');
         $this->assertSame(1, DB::table('conversation_members')->where('conversation_id', $conversationId)->whereNotNull('pinned_at')->count());
+        self::migrate();
     }
 
     /** 播种常规 300 × 10 + 长历史 20 × 100 + 无关用户 40 × 10 的真实样本，返回本人 viewer ID */

@@ -417,6 +417,7 @@ final class NotificationApiTest extends NotificationTestCase
         $bobSid = $this->sidOf($bob['session']);
         $bobReauth = $this->reauthTicket($bob['session'], 'wechat', 'del-bob', TicketStore::ACTION_DELETE);
         $this->account->delete($bob['id'], $bobSid, $bobReauth);
+        $this->expireDeletionPeriod();
 
         // 本人注销后所有通知 HTTP 接口返回 401
         $this->assertSame(401, $this->getRawResponse($bob, '/v1/notifications')->status());
@@ -442,6 +443,7 @@ final class NotificationApiTest extends NotificationTestCase
         $carolSid = $this->sidOf($carol['session']);
         $carolReauth = $this->reauthTicket($carol['session'], 'wechat', 'del-carol', TicketStore::ACTION_DELETE);
         $this->account->delete($carol['id'], $carolSid, $carolReauth);
+        $this->expireDeletionPeriod();
 
         $daveItems = $this->listNotificationsViaHttp($dave)['items'];
         $this->assertCount(1, $daveItems);

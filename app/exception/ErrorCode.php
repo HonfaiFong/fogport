@@ -68,5 +68,7 @@ final class ErrorCode
     public const int MESSAGE_RECALL_DISABLED = 50009;
 
     // ===== Notification 6xxxx =====
+    public const int MEDIA_UNAVAILABLE = 51001;
+
     public const int PUSH_TOKEN_INVALID = 60001;
 }

@@ -33,10 +33,10 @@ final class CanMigrationTest extends CanTestCase
         $this->assertSame(1, self::checkConstraintCount('seas', 'ck_seas_positive_id'));
         $this->assertSame(1, self::indexCount('uk_seas_slug'));
 
-        // cans：同模块 sea 外键存在，author_user_id 是跨模块逻辑标识（零外键）；无 media_items
+        // cans：同模块 sea 外键存在，author_user_id 是跨模块逻辑标识（零外键）；含 media_items
         $this->assertSame(1, self::foreignKeyCount('cans'));
         $this->assertSame('NO', self::canColumnNullable('author_user_id'));
-        $this->assertSame(0, self::columnCount('cans', 'media_items'));
+        $this->assertSame(1, self::columnCount('cans', 'media_items'));
         $this->assertSame('YES', self::canColumnNullable('updated_at'));
         $this->assertSame(1, self::checkConstraintCount('cans', 'ck_cans_visibility'));
         $this->assertSame(1, self::checkConstraintCount('cans', 'ck_cans_counts_non_negative'));

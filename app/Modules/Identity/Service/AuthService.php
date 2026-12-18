@@ -80,7 +80,7 @@ final class AuthService
         $identity = $this->social->verify($provider, $credential);
 
         // 查到绑定之后账号随即被注销时身份已释放，转入注册
-        $issued = $this->openSession($this->findBinding($identity)?->user_id);
+        $issued = $this->openSession($this->findBinding($identity)?->user_id, true);
 
         return $issued === null ? $this->registrationPayload($identity) : $this->sessionPayload(...$issued);
     }
@@ -224,19 +224,26 @@ final class AuthService
      * @return array|null [User, IssuedTokens]
      * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
      */
-    private function openSession(?string $userId): ?array
+    private function openSession(?string $userId, bool $login = false): ?array
     {
         if ($userId === null) {
             return null;
         }
 
         /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
-        return DB::transaction(function () use ($userId): ?array {
+        return DB::transaction(function () use ($userId, $login): ?array {
             $user = User::query()->whereKey($userId)->lockForUpdate()->first();
             if ($user === null) {
                 return null;
             }
             $user->assertNotBanned();
+
+            if ($user->purge_at !== null) {
+                if (!$login || !User::query()->whereKey($userId)->whereRaw('purge_at > clock_timestamp()')->update(['purge_at' => null])) {
+                    throw new BusinessException(ErrorCode::FORBIDDEN, '账号正在注销', 403);
+                }
+                $user->purge_at = null;
+            }
 
             return [$user, $this->tokens->issueSession($user->id)];
         });

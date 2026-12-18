@@ -25,7 +25,7 @@ final class MessageController
 {
     private const array CLIENT_MSG_ID = ['required', 'string', 'non_empty', 'no_ctrl', 'max:64'];
 
-    private const array MSG_TYPE = ['required', 'string', 'in:TEXT'];
+    private const array MSG_TYPE = ['required', 'string', 'in:TEXT,IMAGE,VOICE'];
 
     private const array TEXT = ['required', 'string', 'non_empty', 'no_ctrl_except_newline', 'max:2000'];
 
@@ -91,17 +91,23 @@ final class MessageController
         if (isset($data['body']) && $data['body'] instanceof stdClass) {
             $data['body'] = (array) $data['body'];
         }
-        if (isset($data['body']) && is_array($data['body'])) {
-            // 嵌套字段白名单：body 只允许 text（多余字段含显式 null 一律拒绝）
-            JsonInput::rejectUnknownFields($data['body'], ['text']);
+        $rules = self::MESSAGE_RULES;
+        $media = in_array($data['msg_type'] ?? null, ['IMAGE', 'VOICE'], true);
+        if ($media) {
+            unset($rules['body.text']);
+            $rules['body.media_id'] = ['required', 'uuid36'];
         }
-        $data = Validator::validate($data, self::MESSAGE_RULES, self::MESSAGE_MESSAGES);
+        if (isset($data['body']) && is_array($data['body'])) {
+            JsonInput::rejectUnknownFields($data['body'], [$media ? 'media_id' : 'text']);
+        }
+        $data = Validator::validate($data, $rules, self::MESSAGE_MESSAGES);
 
-        ['view' => $view, 'created' => $created] = $this->messages->sendText(
+        ['view' => $view, 'created' => $created] = $this->messages->send(
             $request->requireIdentity()['user_id'],
             $conversationId,
             $data['client_msg_id'],
-            $data['body']['text'],
+            $data['msg_type'],
+            $media ? strtolower($data['body']['media_id']) : $data['body']['text'],
         );
 
         return ApiResponse::ok($request, $view, $created ? 201 : 200);
@@ -162,6 +168,13 @@ final class MessageController
         );
 
         return ApiResponse::ok($request, $result);
+    }
+
+    public function media(Request $request, string $conversationId, string $seq): Response
+    {
+        return ApiResponse::ok($request, $this->messages->media(
+            $request->requireIdentity()['user_id'], $conversationId, SeqInput::parsePositive($seq, 'seq'),
+        ));
     }
 
     /**

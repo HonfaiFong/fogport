@@ -81,6 +81,7 @@ final class CanPresenter
                 'id' => $can->id,
                 'sea_id' => $can->sea_id,
                 'content' => $can->content,
+                ...($can->media_items ? ['media_items' => $can->media_items] : []),
                 'visibility' => $can->visibility === Can::VISIBILITY_SHADOW_HIDDEN ? Can::VISIBILITY_PUBLIC : $can->visibility,
                 'allow_comment' => $can->allow_comment,
                 'reply_count' => $can->reply_count,

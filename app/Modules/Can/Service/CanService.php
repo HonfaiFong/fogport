@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace app\Modules\Can\Service;
 
+use app\Modules\Media\Facade\MediaFacade;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Can\Model\Can;
@@ -61,6 +62,7 @@ final readonly class CanService
         ?string $visibility = null,
         ?bool $allowComment = null,
         ?bool $showGuardian = null,
+        array $mediaIds = [],
     ): array {
         // 敏感词初筛：纯内存 DFA，零 I/O；命中 400 CONTENT_BLOCKED（不回显命中词）
         $this->safety->assertTextSafe($content);
@@ -87,7 +89,7 @@ final readonly class CanService
         }
 
         /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
-        $can = DB::transaction(function () use ($userId, $sea, $content, $mode, $personaId, $visibility, $allowComment, $showGuardian): Can {
+        $can = DB::transaction(function () use ($userId, $sea, $content, $mode, $personaId, $visibility, $allowComment, $showGuardian, $mediaIds): Can {
             // 一次锁用户并校验禁言 / 封禁 / 分身归属（复用 Identity 既有规则；行锁顺序 users → personas）
             $this->identity->assertAuthorAllowedForWrite($userId, $mode, $personaId);
 
@@ -98,6 +100,7 @@ final readonly class CanService
                 'sea_id' => $sea->id,
                 'author_user_id' => $userId,
                 'content' => $content,
+                'media_items' => $mediaIds === [] ? [] : [MediaFacade::bind($userId, 'CAN_IMAGE', $mediaIds[0], $id)],
                 'visibility' => $visibility,
                 'allow_comment' => $allowComment,
                 'show_guardian' => $showGuardian,
@@ -275,6 +278,7 @@ final readonly class CanService
                 return;
             }
             $can->visibility = Can::VISIBILITY_DELETED;
+            MediaFacade::release('CAN_IMAGE', $can->id);
             $can->save();
 
             // 删除后移出捞罐池（提交后投影按 PG 当前状态执行）

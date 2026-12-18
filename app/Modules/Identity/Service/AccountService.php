@@ -2,6 +2,7 @@
 
 namespace app\Modules\Identity\Service;
 
+use app\Modules\Media\Facade\MediaFacade;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Contract\UserBlockCheckerInterface;
@@ -55,7 +56,7 @@ final readonly class AccountService
             throw new BusinessException(ErrorCode::NOT_FOUND, '账号不存在', 404);
         }
         $user = User::query()->find($targetUserId);
-        if ($user === null || $user->status === User::STATUS_BANNED) {
+        if ($user === null || $user->purge_at !== null || $user->status === User::STATUS_BANNED) {
             throw new BusinessException(ErrorCode::NOT_FOUND, '账号不存在', 404);
         }
         $viewerId = strtolower($viewerUserId);
@@ -71,10 +72,24 @@ final readonly class AccountService
      */
     public function updateProfile(string $userId, array $patch): array
     {
-        $user = $this->user($userId);
-        $user->fill($patch)->save();
+        return DB::transaction(function () use ($userId, $patch): array {
+            $user = User::query()->whereKey($userId)->active()->lockForUpdate()->first()
+                ?? throw new BusinessException(ErrorCode::UNAUTHORIZED, '', 401);
+            if (array_key_exists('avatar_media_id', $patch)) {
+                $id = $patch['avatar_media_id'];
+                unset($patch['avatar_media_id']);
+                if ($user->avatar_media_id !== $id) {
+                    MediaFacade::release('AVATAR', $userId);
+                    if ($id !== null) {
+                        MediaFacade::bind($userId, 'AVATAR', $id, $userId);
+                    }
+                    $user->avatar_media_id = $id;
+                }
+            }
+            $user->fill($patch)->save();
 
-        return ProfilePresenter::render($user);
+            return ProfilePresenter::render($user);
+        });
     }
 
     /** 只输出平台与绑定时间，不输出 openid / AppID */
@@ -165,7 +180,7 @@ final readonly class AccountService
         $this->tickets->consume(TicketStore::KIND_REAUTH, $reauthTicket, [
             'user_id' => $userId, 'sid' => $sessionId, 'action' => TicketStore::ACTION_DELETE,
         ]);
-        $this->destroyUser($userId, $sessionId);
+        $this->scheduleDeletion($userId, $sessionId);
     }
 
     /**
@@ -179,17 +194,10 @@ final readonly class AccountService
     public function confirmDeletion(string $deletionTicket): void
     {
         $ticket = $this->tickets->consume(TicketStore::KIND_DELETION, $deletionTicket);
-        $this->destroyUser($ticket['user_id']);
+        $this->scheduleDeletion($ticket['user_id']);
     }
 
-    /**
-     * 注销删除主体（普通入口与封禁票据入口共用）。
-     *
-     * @param string|null $sessionId 普通登录态注销传入本会话 ID：同一 PG 事务内在
-     *   users 行锁后复核账号资格并锁定会话（与 bind 同序：assertNotBanned →
-     *   lockActiveSession）；封禁票据入口没有会话，传 null 跳过会话复核。
-     */
-    private function destroyUser(string $userId, ?string $sessionId = null): void
+    private function scheduleDeletion(string $userId, ?string $sessionId = null): void
     {
         /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         DB::transaction(function () use ($userId, $sessionId): void {
@@ -208,23 +216,34 @@ final readonly class AccountService
                 $user->assertNotBanned();
                 $this->tokens->lockActiveSession($userId, $sessionId);
             }
-            if ($user->status === User::STATUS_BANNED) {
-                // 级联删除也会锁会话行，先取得这些锁，再登记身份标记。
-                UserRefreshToken::query()->where('user_id', $userId)->lockForUpdate()->get(['id']);
-                $this->bannedIdentities->markUserSocialIdentities($userId, 'banned_account_deleted', preserveExistingActive: true);
+            if ($user->purge_at === null) {
+                $user->purge_at = \Carbon\CarbonImmutable::now()->addMonthNoOverflow();
+                $user->save();
+                $this->tokens->revokeAll($userId, 'account_deleted');
             }
-
-            // 分身、第三方绑定、设备推送关联与会话由外键随用户行在同一事务内删除。
-            $user->delete();
-
-            DB::afterCommit(static function () use ($userId): void {
-                Event::emit('identity.user_sessions_revoked', [
-                    'user_id' => $userId, 'sid' => null, 'reason' => 'account_deleted',
-                ]);
-                // 提交后广播注销事件：Safety 监听清理双向拉黑，其他模块按提交后事件清单扩展
-                Event::emit('identity.user_deleted', ['user_id' => $userId]);
-            });
         });
+    }
+
+    /** 到期先落注销标记再删主体，跨模块清理由定时进程按标记重试。 */
+    public function finalizeDue(): void
+    {
+        $ids = User::query()->whereRaw('purge_at <= clock_timestamp()')->orderBy('purge_at')->limit(100)->pluck('id');
+        foreach ($ids as $id) {
+            DB::transaction(function () use ($id): void {
+                $user = User::query()->whereKey($id)->whereRaw('purge_at <= clock_timestamp()')->lockForUpdate()->first();
+                if (!$user) {
+                    return;
+                }
+                if ($user->status === User::STATUS_BANNED) {
+                    UserRefreshToken::query()->where('user_id', $id)->lockForUpdate()->get(['id']);
+                    $this->bannedIdentities->markUserSocialIdentities($id, 'banned_account_deleted', preserveExistingActive: true);
+                }
+                DB::table('account_deletions')->insert(['user_id' => $id]);
+                MediaFacade::release('AVATAR', $id);
+                $user->delete();
+                DB::afterCommit(static fn () => Event::emit('identity.user_deleted', ['user_id' => $id]));
+            });
+        }
     }
 
     private function user(string $userId): User

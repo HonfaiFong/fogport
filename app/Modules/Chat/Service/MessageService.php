@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace app\Modules\Chat\Service;
 
+use app\Modules\Media\Facade\MediaFacade;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Chat\Model\Conversation;
@@ -112,6 +113,19 @@ final readonly class MessageService
         return $raw;
     }
 
+    public function media(string $user, string $id, int $seq): array
+    {
+        $membership = $this->conversations->locateMembership($user, $id);
+        if ($this->safety->isMutuallyBlocked($user, $membership->peer->user_id)) {
+            throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '', 404);
+        }
+        $msg = Message::query()->where('conversation_id', $id)->where('seq', $seq)
+            ->whereIn('msg_type', [Message::TYPE_IMAGE, Message::TYPE_VOICE])->whereNull('recalled_at')->first()
+            ?? throw new BusinessException(ErrorCode::NOT_FOUND, '', 404);
+
+        return MediaFacade::access($msg->body['media_id'], 'CHAT_' . $msg->msg_type, $id);
+    }
+
     /**
      * 发送文本消息：首发 201，幂等重放 200 原序号。
      *
@@ -122,15 +136,25 @@ final readonly class MessageService
      */
     public function sendText(string $userId, string $conversationId, string $clientMsgId, string $text): array
     {
-        // 敏感词初筛与预览截断：纯内存操作，事务前执行
-        $this->safety->assertTextSafe($text);
+        return $this->send($userId, $conversationId, $clientMsgId, Message::TYPE_TEXT, $text);
+    }
+
+    public function send(string $userId, string $conversationId, string $clientMsgId, string $type, string $value): array
+    {
+        if ($type === Message::TYPE_TEXT) {
+            $this->safety->assertTextSafe($value);
+        }
         $userId = strtolower($userId);
         $membership = $this->conversations->locateMembership($userId, $conversationId);
         $peerId = $membership->peer->user_id;
-        $preview = mb_substr($text, 0, self::PREVIEW_MAX_CHARS);
+        $preview = match ($type) {
+            Message::TYPE_TEXT => mb_substr($value, 0, self::PREVIEW_MAX_CHARS),
+            Message::TYPE_IMAGE => '[图片]',
+            Message::TYPE_VOICE => '[语音]',
+        };
 
         /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
-        [$message, $created] = DB::transaction(function () use ($userId, $membership, $peerId, $clientMsgId, $text, $preview): array {
+        [$message, $created] = DB::transaction(function () use ($userId, $membership, $peerId, $clientMsgId, $type, $value, $preview): array {
             $this->safety->lockUserPair($userId, $peerId);
             // 拉黑 / 对端资格复核（PG 真值）：拉黑会话对双方隐藏；封禁 / 注销目标停止新增通信
             if ($this->safety->isMutuallyBlocked($userId, $peerId)
@@ -149,7 +173,7 @@ final readonly class MessageService
                 if ($replayed->recalled_at !== null) {
                     throw new BusinessException(ErrorCode::SEQ_CONFLICT, 'client_msg_id 已被撤回消息占用', 409);
                 }
-                if (($replayed->body['text'] ?? null) === $text) {
+                if ($replayed->msg_type === $type && $replayed->body[$type === Message::TYPE_TEXT ? 'text' : 'media_id'] === $value) {
                     return [$replayed, false];
                 }
                 throw new BusinessException(ErrorCode::SEQ_CONFLICT, 'client_msg_id 已被不同内容占用', 409);
@@ -157,6 +181,13 @@ final readonly class MessageService
 
             // 本人成员当前状态与会话 last_seq 一并读出（成员行联查，替代独立的会话 SELECT FOR UPDATE）
             $member = $this->memberWithLastSeq($membership->member->conversation_id, $userId);
+            if ($member->closed_at !== null) {
+                throw new BusinessException(ErrorCode::CONVERSATION_CLOSED, '会话已关闭', 409);
+            }
+            if ($member->source_type === Conversation::SOURCE_FLASH_MATCH
+                && ($type !== Message::TYPE_TEXT || FlashService::expired($member->conversation_id))) {
+                throw new BusinessException(ErrorCode::CONVERSATION_CLOSED, '闪聊不可发送此消息', 409);
+            }
             // 发言资格按锁内当前亮相状态裁决：已亮相（含 REAL 成员）以真身发言；
             // 未亮相以初始分身发言（软删分身被资格校验拒绝，历史保留）
             [$mode, $personaId] = $member->identity_revealed
@@ -168,8 +199,9 @@ final readonly class MessageService
                 (int) $member->last_seq,
                 $membership->member->conversation_id,
                 $userId,
-                Message::TYPE_TEXT,
-                ['text' => $text],
+                $type,
+                $type === Message::TYPE_TEXT ? ['text' => $value]
+                    : MediaFacade::bind($userId, 'CHAT_' . $type, $value, $membership->member->conversation_id),
                 $clientMsgId,
                 $preview,
             );
@@ -177,6 +209,12 @@ final readonly class MessageService
             $this->unarchiveBothMembers($membership->member->conversation_id);
 
             $this->realtime->dispatch(ChatRealtimeService::EVENT_CHAT_SYNC_REQUIRED, $membership->member->conversation_id);
+
+            if ($member->source_type !== Conversation::SOURCE_FLASH_MATCH) {
+                DB::afterCommit(static fn () => \Webman\Event\Event::emit('chat.message_created', [
+                    'kind' => 'chat', 'id' => $message->id,
+                ]));
+            }
 
             return [$message, true];
         });
@@ -237,7 +275,7 @@ final readonly class MessageService
         $members = ConversationMember::query()
             ->scopes(['ofConversation' => [$membership->member->conversation_id]])
             ->join('conversations', 'conversations.id', '=', 'conversation_members.conversation_id')
-            ->addSelect('conversation_members.*', 'conversations.last_seq')
+            ->addSelect('conversation_members.*', 'conversations.last_seq', 'conversations.closed_at', 'conversations.close_version', 'conversations.reopen_requested_by')
             ->get()
             ->keyBy('user_id');
         $mine = $members->get($userId)
@@ -255,6 +293,10 @@ final readonly class MessageService
             'items' => MessagePresenter::renderMany($page, $userId),
             'has_more' => $hasMore,
             'peer' => $peerView,
+            'closed' => $mine->closed_at !== null,
+            'close_version' => (int) $mine->close_version,
+            'reopen_requested' => $mine->reopen_requested_by === $userId,
+            'peer_requested' => $mine->reopen_requested_by !== null && $mine->reopen_requested_by !== $userId,
             'me' => [
                 'mode' => $mine->initial_mode,
                 'persona_id' => $mine->persona_id,
@@ -350,6 +392,9 @@ final readonly class MessageService
 
             // 锁内成员状态裁决重复（成员行联查一并取会话 last_seq）：已亮相 200 不再写
             $member = $this->memberWithLastSeq($membership->member->conversation_id, $userId);
+            if ($member->closed_at !== null) {
+                throw new BusinessException(ErrorCode::CONVERSATION_CLOSED, '会话已关闭', 409);
+            }
             if ($member->identity_revealed) {
                 return;
             }
@@ -445,9 +490,13 @@ final readonly class MessageService
                 }
                 throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '仅能撤回本人发送的图文消息', 409);
             }
+            $member = $this->memberWithLastSeq($conversationId, $userId);
+            if ($member->source_type === Conversation::SOURCE_FLASH_MATCH) {
+                throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '闪聊不支持撤回', 409);
+            }
             // 亮真身 / 撤回控制消息与他人的消息一律不可撤回（已读状态不影响）
             if ($target->sender_user_id !== $userId
-                || !in_array($target->msg_type, [Message::TYPE_TEXT, Message::TYPE_IMAGE], true)) {
+                || !in_array($target->msg_type, [Message::TYPE_TEXT, Message::TYPE_IMAGE, Message::TYPE_VOICE], true)) {
                 throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '仅能撤回本人发送的图文消息', 409);
             }
             // 新撤回写开关门禁：在成员与拉黑复核、目标与类型裁决之后——身份 / 关系 / 目标错误
@@ -462,8 +511,10 @@ final readonly class MessageService
             }
 
             // 首次撤回：appendMessage 分配控制 seq 并推进预览（撤回不清空双方归档）；
+            if ($target->msg_type !== Message::TYPE_TEXT && isset($target->body['media_id'])) {
+                MediaFacade::release('CHAT_' . $target->msg_type, $membership->member->conversation_id, $target->body['media_id']);
+            }
             // recalled_at 与控制消息同刻，成对标记原行并把原文清空为 {}
-            $member = $this->memberWithLastSeq($conversationId, $userId);
             $control = $this->appendMessage(
                 (int) $member->last_seq,
                 $conversationId,
@@ -499,7 +550,7 @@ final readonly class MessageService
                 'ofUser' => [$userId],
             ])
             ->join('conversations', 'conversations.id', '=', 'conversation_members.conversation_id')
-            ->addSelect('conversation_members.*', 'conversations.last_seq')
+            ->addSelect('conversation_members.*', 'conversations.last_seq', 'conversations.closed_at', 'conversations.source_type')
             ->first()
             ?? throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
     }

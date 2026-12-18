@@ -37,7 +37,7 @@ final class AuthorPresenter
             'mode' => 'REAL',
             'user_id' => $user?->id,
             'display_name' => $user?->nickname ?? '已注销用户',
-            'avatar_url' => null,
+            'avatar_url' => $user?->avatar_media_id ? "/v1/users/{$user->id}/avatar/{$user->avatar_media_id}" : null,
         ];
     }
 

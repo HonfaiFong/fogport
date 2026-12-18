@@ -475,7 +475,7 @@ final class MessageRecallTest extends ChatTestCase
             'seq' => 2,
             'sender_user_id' => $author['id'],
             'msg_type' => 'IMAGE',
-            'body' => '{"media_id":"019b0000-0000-7000-8000-0000000000mx"}',
+            'body' => '{"media_id":"019b0000-0000-7000-8000-0000000000ab"}',
             'client_msg_id' => 'image-probe-recall',
             // 撤回窗口自服务端创建时间起算：落库时刻必须取当前时钟，避免硬编码日期过期成定时炸弹
             'created_at' => CarbonImmutable::now()->format('Y-m-d\TH:i:s.uP'),

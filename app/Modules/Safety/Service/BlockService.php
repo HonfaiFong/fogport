@@ -69,6 +69,10 @@ final readonly class BlockService
                 // 与 Chat 建聊 / 发送共用同一把用户对咨询锁，串行拉黑与会话写路径（提交或回滚自动释放）
                 self::lockUserPair($blockerUserId, $blockedUserId);
 
+                DB::afterCommit(static fn () => \Webman\Event\Event::emit('safety.pair_blocked', [
+                    'a' => $blockerUserId, 'b' => $blockedUserId,
+                ]));
+
                 return UserBlock::query()->create([
                     'id' => UuidV7::generate(),
                     'blocker_user_id' => $blockerUserId,

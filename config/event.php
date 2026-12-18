@@ -12,6 +12,8 @@ use app\Modules\Safety\Listener\CleanupBlocksOnUserDeleted;
 use app\support\Realtime\KickListener;
 
 return [
+    'chat.message_created' => [\app\Modules\Notification\Service\PushDispatchService::class, 'enqueue'],
+    'safety.pair_blocked' => [\app\Modules\Chat\Facade\ChatDeletionFacade::class, 'onBlock'],
     'identity.session_revoked' => [KickListener::class, 'handle'],
     'identity.user_sessions_revoked' => [KickListener::class, 'handle'],
     // Safety 监听注销事件清理双向拉黑（监听器内部经容器现场解析服务，不在属性中缓存）

@@ -23,6 +23,9 @@ use Illuminate\Database\Eloquent\Builder;
  * @property int $last_seq
  * @property string|null $last_msg_preview
  * @property CarbonImmutable $last_msg_at
+ * @property string|null $closed_at
+ * @property int $close_version
+ * @property string|null $reopen_requested_by
  * @property CarbonImmutable $created_at
  *
  * @mixin Builder

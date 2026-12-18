@@ -270,6 +270,7 @@ final readonly class ConversationService
         $viewerId = strtolower($viewerId);
         $query = Message::applyUnreadPredicate(
             DB::table('messages')
+                ->whereNotExists(DB::table('flash_requests')->whereColumn('flash_requests.conversation_id', 'messages.conversation_id'))
                 ->join('conversation_members as mine', static fn ($join) => $join
                     ->on('mine.conversation_id', '=', 'messages.conversation_id')
                     ->where('mine.user_id', '=', $viewerId))
@@ -327,6 +328,10 @@ final readonly class ConversationService
                 throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
             }
 
+            if (Conversation::query()->whereKey($conversationId)->where('source_type', 'FLASH_MATCH')->exists()) {
+                throw new BusinessException(ErrorCode::INVALID_PARAM, '闪聊不支持置顶或归档', 400);
+            }
+
             // 先从锁内成员行读当前偏好状态，按字段与目标值裁决是否变化
             $pinnedAt = $member->pinned_at;
             $archivedAt = $member->archived_at;
@@ -372,6 +377,51 @@ final readonly class ConversationService
         ];
     }
 
+    public function changeClosure(string $userId, string $id, int $version, string $action): array
+    {
+        $membership = $this->locateMembership($userId, $id);
+        $peerId = $membership->peer->user_id;
+
+        return DB::transaction(function () use ($userId, $peerId, $id, $version, $action): array {
+            $this->safety->lockUserPair($userId, $peerId);
+            $row = Conversation::query()->whereKey($id)->lockForUpdate()->first();
+            if (!$row || $row->source_type === Conversation::SOURCE_FLASH_MATCH
+                || $this->safety->isMutuallyBlocked($userId, $peerId)
+                || !$this->identity->isUserActive($peerId)) {
+                throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
+            }
+            if ($version !== $row->close_version) {
+                if ($action === 'close' && $row->closed_at !== null && $version === $row->close_version - 1) {
+                    return ConversationPresenter::closure($row, $userId);
+                }
+                throw new BusinessException(ErrorCode::SEQ_CONFLICT, '会话版本已变化，请刷新', 409);
+            }
+            if ($action === 'close' && $row->closed_at === null) {
+                $row->closed_at = \Carbon\CarbonImmutable::now();
+                ++$row->close_version;
+            } elseif ($action === 'reopen' && $row->closed_at !== null) {
+                if ($row->reopen_requested_by === $peerId) {
+                    $row->closed_at = null;
+                    $row->reopen_requested_by = null;
+                    ++$row->close_version;
+                } else {
+                    $row->reopen_requested_by = $userId;
+                }
+            } elseif ($action === 'withdraw' && $row->reopen_requested_by === $userId) {
+                $row->reopen_requested_by = null;
+                ++$row->close_version;
+            }
+            if ($row->isDirty()) {
+                $row->save();
+                foreach ([$userId, $peerId] as $target) {
+                    $this->realtime->dispatch(ChatRealtimeService::EVENT_SELF_SYNC_REQUIRED, $row->id, targetUserId: $target);
+                }
+            }
+
+            return ConversationPresenter::closure($row, $userId);
+        });
+    }
+
     /**
      * 双人会话的成员视角定位：非法 UUID / 非成员 / 会话不存在 / 成员不变式破坏统一 404
      * （会话 ID 在任何 PostgreSQL 查询前先做形状校验，杜绝非法 UUID 的 22P02 500）。
@@ -395,6 +445,10 @@ final readonly class ConversationService
         // （本模型 primaryKey 为 null，双方会并成同一键），不可用
         $peer = $members->first(static fn (ConversationMember $candidate): bool => $candidate->user_id !== $userId)
             ?? throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
+
+        if (FlashService::expired($conversationId)) {
+            throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '闪聊已结束', 404);
+        }
 
         return new ConversationMembership($member, $peer);
     }
@@ -470,7 +524,7 @@ final readonly class ConversationService
      */
     private function memberJoinedQuery(string $viewerId): Builder
     {
-        return Conversation::query()
+        return Conversation::query()->where('conversations.source_type', '!=', Conversation::SOURCE_FLASH_MATCH)
             ->join('conversation_members as mine', static fn ($join) => $join
                 ->on('mine.conversation_id', '=', 'conversations.id')
                 ->where('mine.user_id', '=', $viewerId))

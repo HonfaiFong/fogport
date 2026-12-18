@@ -121,7 +121,7 @@ final class IdentityFacadeTest extends IdentityTestCase
             $userQueries = DB::getQueryLog();
             $this->assertCount(1, $userQueries);
             /** @noinspection SqlNoDataSourceInspection PostgreSQL 由 docker compose 提供，IDE 侧不配置数据源。 */
-            $this->assertStringContainsString('select "id", "nickname", "is_guardian" from "users"', $userQueries[0]['query']);
+            $this->assertStringContainsString('select "id", "nickname", "avatar_media_id", "is_guardian" from "users"', $userQueries[0]['query']);
 
             DB::flushQueryLog();
             $this->assertSame([
@@ -168,6 +168,7 @@ final class IdentityFacadeTest extends IdentityTestCase
         $personaId = $this->personas->create($userId, '即将注销', 'cat', 'calm')['id'];
         $reauth = $this->reauthTicket($session, 'wechat', 'alice', TicketStore::ACTION_DELETE);
         $this->account->delete($userId, $this->sidOf($session), $reauth);
+        $this->expireDeletionPeriod();
         $this->assertFalse(Persona::query()->whereKey($personaId)->exists());
 
         $spec = ['mode' => 'PERSONA', 'scoped_token' => '1234567890abcdef', 'is_op' => true];
@@ -197,6 +198,7 @@ final class IdentityFacadeTest extends IdentityTestCase
         $activeId = $this->registerVia('wechat', 'bob')['user']['id'];
         $reauth = $this->reauthTicket($session, 'wechat', 'alice', TicketStore::ACTION_DELETE);
         $this->account->delete($deletedId, $this->sidOf($session), $reauth);
+        $this->expireDeletionPeriod();
 
         $this->assertSame([
             'deleted' => [

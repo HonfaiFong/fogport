@@ -46,6 +46,8 @@ final class CanController
         $data = Validator::validateJson($request, [
             'sea_id' => self::SEA_ID,
             'content' => self::CONTENT,
+            'media_ids' => ['array', 'list', 'max:1'],
+            'media_ids.*' => ['required', 'uuid36'],
             'identity_mode' => self::IDENTITY_MODE,
             // PERSONA 时条件必填；显式 null 放行（REAL 分支由服务拒绝非 null）
             'persona_id' => ['required_if:identity_mode,PERSONA', 'nullable', 'uuid36'],
@@ -65,6 +67,7 @@ final class CanController
             $data['visibility'] ?? null,
             $data['allow_comment'] ?? null,
             $data['show_guardian'] ?? null,
+            $data['media_ids'] ?? [],
         );
 
         return ApiResponse::ok($request, $view, 201);
@@ -102,6 +105,13 @@ final class CanController
         $item = $this->pools->pick($request->requireIdentity()['user_id'], $data['sea_id']);
 
         return ApiResponse::ok($request, ['item' => $item]);
+    }
+
+    public function media(Request $request, string $canId, string $mediaId): Response
+    {
+        $can = $this->cans->showCan($request->requireIdentity()['user_id'], $canId);
+
+        return ApiResponse::ok($request, \app\Modules\Media\Facade\MediaFacade::access($mediaId, 'CAN_IMAGE', $can['id']));
     }
 
     /**

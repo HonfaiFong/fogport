@@ -2,7 +2,10 @@
 
 namespace app\queue\redis\fast;
 
-use RuntimeException;
+use app\Modules\Notification\Service\PushDispatchService;
+use InvalidArgumentException;
+use Ramsey\Uuid\Uuid;
+use support\Container;
 use Webman\RedisQueue\Consumer;
 
 /**
@@ -24,8 +27,10 @@ class PushConsumer implements Consumer
 
     public function consume($data): void
     {
-        // TODO: 委托 app\Modules\Notification\Service\PushDispatchService::dispatch($data)
-        // 需实现 PROJECT_SPEC.md 规则 6「锁屏脱敏推送」：严禁透出真实昵称与敏感原文
-        throw new RuntimeException('Consumer not implemented: ' . static::class);
+        if (!is_string($data['id'] ?? null) || !Uuid::isValid($data['id'])
+            || !in_array($data['kind'] ?? null, ['chat', 'notification'], true)) {
+            throw new InvalidArgumentException('离线推送任务参数无效');
+        }
+        Container::get(PushDispatchService::class)->dispatch($data['kind'], $data['id']);
     }
 }

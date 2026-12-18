@@ -19,6 +19,18 @@ use tests\Support\HttpKernel;
  */
 final class ConversationPreferencesTest extends ChatTestCase
 {
+    public function testCloseRequiresBothConsentsToReopen(): void
+    {
+        ['initiator' => $a, 'author' => $b, 'conversation' => $conversation] = $this->makeConversation();
+        $base = '/v1/conversations/' . $conversation['id'];
+        $this->assertTrue($this->postRaw($a, "$base/close", ['close_version' => 0], 200)['closed']);
+        $this->sendViaHttp($b, $conversation['id'], [], 409);
+        $this->assertTrue($this->postRaw($a, "$base/reopen", ['close_version' => 1], 200)['closed']);
+        $this->assertTrue($this->postRaw($a, "$base/reopen", ['close_version' => 1], 200)['closed']);
+        $this->assertFalse($this->postRaw($b, "$base/reopen", ['close_version' => 1], 200)['closed']);
+        $this->sendViaHttp($b, $conversation['id']);
+    }
+
     public function testPinAndUnpinAreIdempotentAndKeepOriginalOrder(): void
     {
         $first = $this->makeConversation();

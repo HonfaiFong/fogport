@@ -16,6 +16,8 @@ use Illuminate\Support\Carbon;
  *
  * @property string $id
  * @property string $nickname
+ * @property string|null $avatar_media_id
+ * @property \Carbon\CarbonImmutable|null $purge_at
  * @property string|null $avatar_key
  * @property string|null $bio
  * @property int|null $gender
@@ -50,6 +52,7 @@ class User extends Model
             'trust_score' => 'integer',
             'is_guardian' => 'boolean',
             'status' => 'integer',
+            'purge_at' => 'immutable_datetime',
             'terms_accepted_at' => 'datetime',
             'created_at' => 'datetime',
             'updated_at' => 'datetime',
@@ -79,7 +82,7 @@ class User extends Model
     /** 未被封禁（状态正常或禁言）：登录、发言等入口的用户侧过滤 */
     public function scopeActive(Builder $query): Builder
     {
-        return $query->whereIn('status', [self::STATUS_NORMAL, self::STATUS_MUTED]);
+        return $query->whereNull('purge_at')->whereIn('status', [self::STATUS_NORMAL, self::STATUS_MUTED]);
     }
 
     /** 封禁阻止登录、刷新与一切受保护请求；禁言（STATUS_MUTED）不影响登录 */

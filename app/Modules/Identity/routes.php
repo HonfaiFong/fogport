@@ -51,6 +51,7 @@ Route::group('/v1', static function (): void {
 
     // 公开真身主页：双向拉黑、封禁、注销与非法 UUID 统一 404（防枚举）
     Route::group('/users', static function (): void {
+        Route::get('/{userId}/avatar/{mediaId}', [UserController::class, 'avatar']);
         Route::get('/{userId}', [UserController::class, 'show']);
     })->middleware([new AuthMiddleware()]);
 

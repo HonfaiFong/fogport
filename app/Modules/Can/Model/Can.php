@@ -46,13 +46,14 @@ final class Can extends Model
     protected $dateFormat = 'Y-m-d H:i:s.uP';
 
     protected $fillable = [
-        'id', 'sea_id', 'author_user_id', 'content', 'visibility',
+        'id', 'sea_id', 'author_user_id', 'content', 'media_items', 'visibility',
         'allow_comment', 'show_guardian', 'reply_count', 'like_count', 'created_at',
     ];
 
     protected function casts(): array
     {
         return [
+            'media_items' => 'array',
             'sea_id' => 'integer',
             'allow_comment' => 'boolean',
             'show_guardian' => 'boolean',

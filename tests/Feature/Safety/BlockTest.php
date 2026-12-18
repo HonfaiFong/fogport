@@ -373,6 +373,7 @@ final class BlockTest extends SafetyTestCase
         $this->assertSame(3, self::rowCount('user_blocks'));
 
         $this->account->delete($deleterId, $sid, $ticket);
+        $this->expireDeletionPeriod();
 
         $this->assertSame(1, self::rowCount('user_blocks'), '注销提交后监听器清理了该用户的全部拉黑关系');
         // bob 的关联读取：注销用户从关联里消失，与 alice 的既有关系不受影响

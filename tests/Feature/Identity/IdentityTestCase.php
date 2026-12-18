@@ -56,7 +56,7 @@ abstract class IdentityTestCase extends TestCase
         IdentityTestApp::boot();
         static::migrate();
         // 封禁标记、Safety、Can、Chat 与 Notification 的表都故意不关联 users（跨模块零外键），必须独立清空。
-        DB::statement('TRUNCATE TABLE users, banned_identity_markers, user_blocks, reports, banned_fingerprints, seas, cans, can_participants, comments, can_likes, conversations, conversation_members, messages, notifications CASCADE');
+        DB::statement('TRUNCATE TABLE users, banned_identity_markers, user_blocks, reports, banned_fingerprints, seas, cans, can_participants, comments, can_likes, conversations, conversation_members, messages, notifications, announcements, announcement_reads, account_deletions, media_assets, flash_requests CASCADE');
 
         $services = IdentityTestApp::services();
         [
@@ -197,5 +197,12 @@ abstract class IdentityTestCase extends TestCase
                 ],
             ],
         ]), new ArrayInput([]), new BufferedOutput(OutputInterface::VERBOSITY_SILENT, false));
+    }
+
+    protected function expireDeletionPeriod(): void
+    {
+        \Illuminate\Support\Facades\DB::table('users')->whereNotNull('purge_at')
+            ->update(['purge_at' => '2000-01-01T00:00:00Z']);
+        $this->account->finalizeDue();
     }
 }

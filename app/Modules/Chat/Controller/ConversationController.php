@@ -151,6 +151,15 @@ final class ConversationController
         return ApiResponse::ok($request, $state);
     }
 
+    public function closure(Request $request, string $conversationId, string $action): Response
+    {
+        $data = Validator::validateJson($request, ['close_version' => ['required', 'strict_int', 'integer', 'min:0']]);
+
+        return ApiResponse::ok($request, $this->conversations->changeClosure(
+            $request->requireIdentity()['user_id'], $conversationId, $data['close_version'], $action,
+        ));
+    }
+
     /** folder 查询参数：缺省 null（旧契约）；出现则必须合法枚举，且分区模式下查询参数白名单 folder / limit / cursor */
     private static function optionalFolder(Request $request): ?ConversationFolder
     {

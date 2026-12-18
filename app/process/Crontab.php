@@ -27,6 +27,23 @@ class Crontab
 {
     public function onWorkerStart(): void
     {
+        new WorkermanCrontab('* * * * *', static function (): void {
+            \app\Modules\Media\Service\MediaService::sweep();
+            Container::get(\app\Modules\Identity\Service\AccountService::class)->finalizeDue();
+            foreach (\app\Modules\Identity\Facade\DeletionFacade::pending() as $id) {
+                try {
+                    \app\Modules\Can\Facade\CanDeletionFacade::purge($id);
+                    Container::get(\app\Modules\Chat\Facade\ChatDeletionFacade::class)->purge($id);
+                    \app\Modules\Notification\Facade\InboxFacade::purge($id);
+                    \app\Modules\Identity\Facade\DeletionFacade::complete($id);
+                } catch (Throwable $e) {
+                    Log::error('注销清理待重试', ['user_id' => $id, 'exception' => $e::class]);
+                }
+            }
+        });
+        new WorkermanCrontab('*/2 * * * * *', static function (): void {
+            Container::get(\app\Modules\Chat\Service\FlashService::class)->sweep();
+        });
         $this->registerSessionCleanup();
         $this->registerCanPoolMaintenance();
     }

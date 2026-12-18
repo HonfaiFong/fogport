@@ -1,6 +1,6 @@
 # 06 · Notification 模块设计：站内互动通知与实时刷新
 
-> 状态：已实现站内互动通知（评论、回复、共鸣）、幂等落库、隐私与实时可见性裁决（`CanNotificationFacadeInterface`）、通知列表与分类未读计数、单条/批量/全部已读、以及多端在线刷新提醒（`notification-realtime` 队列与 `NOTIFICATION_SYNC_REQUIRED` 帧）。人工审核、运营公告、厂商离线推送（`push-high`）、推送偏好与历史互动补发均后置。
+> 状态：已实现站内互动通知（评论、回复、共鸣）、幂等落库、隐私与实时可见性裁决（`CanNotificationFacadeInterface`）、通知列表与分类未读计数、单条/批量/全部已读、以及多端在线刷新提醒（`notification-realtime` 队列与 `NOTIFICATION_SYNC_REQUIRED` 帧）。公告和离线推送见[接口增量与部署说明](13-delivery-contract.md)。
 
 ## 1. 范围
 
@@ -19,15 +19,6 @@
 - 在线刷新提醒：`notification-realtime` 快速队列（`consumer_fast` 进程池）推送 `NOTIFICATION_SYNC_REQUIRED`（空对象 `data: {}`）至 `private-user-{user_id}`。关闭 WS 或快速队列时 HTTP 流程完整可用。
 - 历史数据：仅从启用后新发生的有效互动开始计算（首次共鸣按启用后首次有效新增计算）。
 - 私聊提醒继续独立使用 [Chat 的已读水位与未读数](05-chat.md)，不复制消息、不重复计数。
-
-**待实现（后续里程碑，勿虚报）**
-
-| 事项 | 现状 |
-| --- | --- |
-| 离线厂商推送（`push-high` 队列与 `PushChannelInterface`） | 后置 |
-| 推送偏好设置 / 免打扰 | 后置 |
-| 人工审核结果通知与运营公告 | 后置 |
-| 历史互动数据补发与账号注销后的物理清理调度 | 后置（注销后本人 401 不可读，清理周期与账号保留策略统一制定） |
 
 ## 2. 模块边界与依赖
 

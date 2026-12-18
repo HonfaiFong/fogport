@@ -2,7 +2,10 @@
 
 namespace app\queue\redis\slow;
 
-use RuntimeException;
+use app\Modules\Media\Service\MediaService;
+use InvalidArgumentException;
+use Ramsey\Uuid\Uuid;
+use support\Container;
 use Webman\RedisQueue\Consumer;
 
 /**
@@ -20,7 +23,9 @@ class CleanupConsumer implements Consumer
 
     public function consume($data): void
     {
-        // TODO: 委托 app\Modules\Can\Service\MediaCleanupService::handle($data)
-        throw new RuntimeException('Consumer not implemented: ' . static::class);
+        if (!is_string($data['id'] ?? null) || !Uuid::isValid($data['id'])) {
+            throw new InvalidArgumentException('媒体任务 ID 无效');
+        }
+        Container::get(MediaService::class)->process($data['id']);
     }
 }

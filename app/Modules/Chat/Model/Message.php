@@ -100,7 +100,7 @@ final class Message extends Model
         return $query
             ->whereColumn('sender_user_id', '<>', "$memberSource.user_id")
             ->whereColumn('seq', '>', "$memberSource.last_read_seq")
-            ->whereIn('msg_type', [self::TYPE_TEXT, self::TYPE_IMAGE])
+            ->whereIn('msg_type', [self::TYPE_TEXT, self::TYPE_IMAGE, self::TYPE_VOICE])
             ->whereNull('recalled_at');
     }
 }

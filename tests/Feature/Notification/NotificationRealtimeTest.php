@@ -208,6 +208,7 @@ final class NotificationRealtimeTest extends NotificationTestCase
         $bobSid = $this->sidOf($bob['session']);
         $bobReauth = $this->reauthTicket($bob['session'], 'wechat', 'rt-del-bob', TicketStore::ACTION_DELETE);
         $this->account->delete($bob['id'], $bobSid, $bobReauth);
+        $this->expireDeletionPeriod();
         $this->service()->consume(['notification_id' => $bobNotiId]);
         $this->assertSame([], $this->syncEvents(), '注销用户不得推送实时提醒');
     }

@@ -120,6 +120,23 @@ final readonly class NotificationService
         /** @var Collection<int, Notification> $page */
         $page = $rows->take($limit);
 
+        $targets = $this->targets($viewerId, $page);
+
+        return [
+            'items' => NotificationPresenter::renderMany($page, $targets),
+            'next_cursor' => $hasMore ? self::encodeCursor($page->last(), $scope) : null,
+        ];
+    }
+
+    public function pushRecipient(string $id): ?string
+    {
+        $row = Notification::query()->whereKey($id)->where('is_read', false)->first();
+
+        return $row && isset($this->targets($row->user_id, [$row])[$id]) ? $row->user_id : null;
+    }
+
+    private function targets(string $viewerId, iterable $page): array
+    {
         $queries = [];
         foreach ($page as $notification) {
             $payload = $notification->payload;
@@ -132,14 +149,7 @@ final readonly class NotificationService
             );
         }
 
-        $targets = $queries === []
-            ? []
-            : $this->canNotifications->resolveNotificationTargetsBatch($viewerId, $queries);
-
-        return [
-            'items' => NotificationPresenter::renderMany($page, $targets),
-            'next_cursor' => $hasMore ? self::encodeCursor($page->last(), $scope) : null,
-        ];
+        return $queries === [] ? [] : $this->canNotifications->resolveNotificationTargetsBatch($viewerId, $queries);
     }
 
     /**
@@ -259,6 +269,7 @@ final readonly class NotificationService
             return null;
         }
 
+        DB::afterCommit(static fn () => PushDispatchService::enqueue(['kind' => 'notification', 'id' => $id]));
         self::dispatchRealtime($id);
 
         return $id;

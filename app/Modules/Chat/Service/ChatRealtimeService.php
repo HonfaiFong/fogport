@@ -114,7 +114,7 @@ final readonly class ChatRealtimeService
 
         // 目标按两个成员行现场裁决（不接受任务自带目标）；授权查 PG 真值，无本地派生状态
         $members = ConversationMember::query()->scopes(['ofConversation' => [$conversationId]])->orderBy('user_id')->get(['user_id']);
-        if ($members->count() !== 2
+        if ($members->count() !== 2 || FlashService::expired($conversationId)
             || $this->safety->isMutuallyBlocked($members[0]->user_id, $members[1]->user_id)) {
             return;
         }

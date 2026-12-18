@@ -15,6 +15,9 @@ final class PushServer extends Server
         $message = json_decode($data, true);
         $event = $message['event'] ?? null;
         if ($event === 'pusher:ping') {
+            foreach (array_keys($connection->channels) as $name) {
+                Presence::heartbeat($name, $connection->socketID);
+            }
             parent::onMessage($connection, $data);
             return;
         }
@@ -36,6 +39,7 @@ final class PushServer extends Server
         // 上游按消息累加计数，重复订阅只应确认现有订阅。
         if (!isset($connection->channels[$channel])) {
             parent::subscribePrivateChannel($connection, $channel);
+            Presence::subscribe($channel, $connection->socketID);
         }
     }
 
@@ -43,6 +47,18 @@ final class PushServer extends Server
     {
         if (isset($connection->channels[$channel])) {
             parent::unsubscribePrivateChannel($connection, $channel);
+            Presence::heartbeat($channel, $connection->socketID, true);
+        }
+    }
+
+    public function onClose($connection): void
+    {
+        try {
+            foreach (array_keys($connection->channels ?? []) as $channel) {
+                Presence::heartbeat($channel, $connection->socketID, true);
+            }
+        } finally {
+            parent::onClose($connection);
         }
     }
 

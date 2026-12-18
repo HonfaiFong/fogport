@@ -24,6 +24,7 @@ Route::group('/v1', static function (): void {
         Route::post('', [CanController::class, 'store'])->middleware([new RateLimitMiddleware('can.can')]);
         Route::post('/pick', [CanController::class, 'pick'])->middleware([new RateLimitMiddleware('can.pick')]);
         Route::get('', [CanController::class, 'index']);
+        Route::get('/{canId}/media/{mediaId}', [CanController::class, 'media']);
         Route::get('/{canId}', [CanController::class, 'show']);
         Route::delete('/{canId}', [CanController::class, 'destroy']);
 

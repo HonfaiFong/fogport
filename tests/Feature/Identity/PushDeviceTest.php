@@ -240,6 +240,7 @@ final class PushDeviceTest extends IdentityTestCase
         ]);
         $reauth = $this->reauthTicket($bob, 'wechat', 'bob', TicketStore::ACTION_DELETE);
         $this->account->delete($bobId, $bobSid, $reauth);
+        $this->expireDeletionPeriod();
 
         $this->assertSame([], $this->facade->getPushDevices($bobId));
         $this->assertSame(0, self::rowCount('user_push_devices'));

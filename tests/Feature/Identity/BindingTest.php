@@ -282,6 +282,7 @@ final class BindingTest extends IdentityTestCase
         $this->assertSame(2, self::rowCount('user_refresh_tokens'));
 
         $this->account->delete($userId, $sid, $this->reauthTicket($session, 'wechat', 'alice', TicketStore::ACTION_DELETE));
+        $this->expireDeletionPeriod();
 
         foreach (['users', 'personas', 'user_push_devices', 'user_refresh_tokens', 'user_social_identities'] as $table) {
             $this->assertSame(0, self::rowCount($table), "$table 应随账号级联删除");
@@ -290,10 +291,22 @@ final class BindingTest extends IdentityTestCase
     }
 
     /** @throws JsonException */
+    public function testVerifiedLoginCancelsPendingDeletion(): void
+    {
+        $first = $this->registerVia();
+        $id = $first['user']['id'];
+        $this->account->delete($id, $this->sidOf($first), $this->reauthTicket($first, 'wechat', 'alice', TicketStore::ACTION_DELETE));
+        $this->assertNotNull(DB::table('users')->where('id', $id)->value('purge_at'));
+        $this->assertBusinessError(fn () => $this->tokens->authenticate($first['access_token']), ErrorCode::TOKEN_REVOKED, 401);
+        $this->assertSame($id, $this->loginVia()['user']['id']);
+        $this->assertNull(DB::table('users')->where('id', $id)->value('purge_at'));
+    }
+
     public function testDeletedIdentityMustRegisterAgainWithNewUuid(): void
     {
         $first = $this->registerVia();
         $this->account->delete($first['user']['id'], $this->sidOf($first), $this->reauthTicket($first, 'wechat', 'alice', TicketStore::ACTION_DELETE));
+        $this->expireDeletionPeriod();
 
         $afterDeletion = $this->loginVia();
         $this->assertArrayHasKey('registration_ticket', $afterDeletion, '注销后同一外部身份不能直接登录');

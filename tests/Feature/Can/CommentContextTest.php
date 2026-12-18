@@ -450,6 +450,7 @@ final class CommentContextTest extends CanTestCase
         $daveSid = $this->sidOf($dave['session']);
         $daveTicket = $this->reauthTicket($dave['session'], 'wechat', 'ctx-render-dave', TicketStore::ACTION_DELETE);
         $this->account->delete($dave['id'], $daveSid, $daveTicket);
+        $this->expireDeletionPeriod();
         $afterDeletion = $this->getJsonData($alice, "/v1/cans/{$can['id']}/comments/{$c3['id']}/context?radius=5");
         $deletionById = array_column($afterDeletion['items'], null, 'id');
         $this->assertSame('已注销用户', $deletionById[$daveComment['id']]['author']['display_name']);

@@ -462,6 +462,7 @@ final class MyContentApiTest extends CanTestCase
         $daveSid = $this->sidOf($dave['session']);
         $daveReauth = $this->reauthTicket($dave['session'], 'wechat', 'me-vis-dave', TicketStore::ACTION_DELETE);
         $this->account->delete($dave['id'], $daveSid, $daveReauth);
+        $this->expireDeletionPeriod();
 
         foreach (['/v1/me/cans', '/v1/me/comments', '/v1/me/likes'] as $path) {
             $this->assertSame(401, $this->getRaw($dave, $path)->status(), "注销后旧会话调用 $path 应 401");

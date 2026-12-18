@@ -20,21 +20,12 @@ use JsonException;
  * 跨海发现流（M8）：允许海的他人公开罐头聚合，模式 latest（最新）与 unanswered（暂无评论）。
  *
  * 契约要点：
- * - 聚合范围只取配置白名单内、现存且无 warning_banner 的海（服务层强制排除预警海，
- *   预警海仍可从海目录进入）；空白名单不聚合，直接返回空页，绝不默认开放全部海；
- * - 统一排除登录人本人全部罐头（含本人公开与本人暗隐藏）：作者自查走 M7，避免借发现流
- *   的可见性差异推断本人暗隐藏处置状态；同时排除双向拉黑对端作者；
- * - 不复用 scopeVisibleTo：它还放行本人 PRIVATE / SHADOW_HIDDEN，聚合流显式只取 PUBLIC；
- * - 可见性与拉黑过滤全部在库侧、limit+1 分页之前完成，连续不可见记录不产生假空页；
- * - 纯只读：不改 seen、捞罐池分值、评论计数或通知已读状态（渲染批查 can_likes 只读）；
- * - 游标复用 KeysetCursor（UTC 微秒 + UUID），查询域绑定模式、海范围与账号摘要
- *   （跨模式 / 跨海范围 / 跨账号复用一律 400）；不把游标当鉴权，白名单变化后按当前配置过滤；
- * - 本服务无状态（不持有登录人、Builder 或连接），容器装配 singleton。
+ * - 默认聚合所有海，跨海卡片携带预警。
  */
 final readonly class DiscoveryService
 {
-    /** @var list<int> 运营配置的跨海白名单（严格 SMALLINT 正整数列表，去重） */
-    private array $allowedSeaIds;
+    /** @var list<int>|null 运营配置的跨海白名单（严格 SMALLINT 正整数列表，去重） */
+    private ?array $allowedSeaIds;
 
     /**
      * @param mixed $allowedSeaIds 运营配置的跨海白名单原始值（config('can.discovery.allowed_sea_ids')）；
@@ -46,7 +37,7 @@ final readonly class DiscoveryService
         private SafetyFacadeInterface $safety,
         mixed $allowedSeaIds,
     ) {
-        $this->allowedSeaIds = self::parseAllowedSeaIds($allowedSeaIds);
+        $this->allowedSeaIds = $allowedSeaIds === '*' ? null : self::parseAllowedSeaIds($allowedSeaIds);
     }
 
     /**
@@ -83,9 +74,13 @@ final readonly class DiscoveryService
         $scope = self::cursorScope($mode, $seaId, $viewerId);
         $cursorBounds = $cursor !== null ? KeysetCursor::decode($cursor, $scope) : null;
 
-        $allowed = $this->allowedSeas();
+        $seas = Sea::query()
+            ->when($this->allowedSeaIds !== null, fn ($q) => $q->whereIn('id', $this->allowedSeaIds))
+            ->when($seaId !== null, fn ($q) => $q->whereKey($seaId))
+            ->pluck('warning_banner', 'id')->all();
+        $allowed = array_keys($seas);
         if ($seaId !== null) {
-            // 未知海 / 未开放海 / 预警海统一 404，不区分原因（防枚举）
+            // 未知海 / 未开放海统一 404，不区分原因（防枚举）
             if (!in_array($seaId, $allowed, true)) {
                 throw new BusinessException(ErrorCode::NOT_FOUND, '情绪海不存在', 404);
             }
@@ -127,32 +122,17 @@ final readonly class DiscoveryService
         $page = $rows->take($limit)->all();
         $last = $page !== [] ? $page[array_key_last($page)] : null;
 
+        $items = CanPresenter::renderMany($page, $this->identity, $viewerId);
+        foreach ($items as $i => $item) {
+            $items[$i]['warning_banner'] = $seas[$item['sea_id']];
+        }
+
         return [
-            'items' => CanPresenter::renderMany($page, $this->identity, $viewerId),
+            'items' => $items,
             'next_cursor' => $hasMore && $last !== null
                 ? KeysetCursor::encode($last->created_at->utc()->format('Y-m-d\TH:i:s.uP'), $last->id, $scope)
                 : null,
         ];
-    }
-
-    /**
-     * 生效的允许海集合：配置白名单 ∩ 现存海 ∩ 无预警海。
-     * warning_banner 首版强制不跨海展示（跨海卡片无法可靠先于正文展示提示）。
-     *
-     * @return list<int>
-     */
-    private function allowedSeas(): array
-    {
-        if ($this->allowedSeaIds === []) {
-            return [];
-        }
-
-        return Sea::query()
-            ->whereIn('id', $this->allowedSeaIds)
-            ->whereNull('warning_banner')
-            ->pluck('id')
-            ->map(static fn (mixed $id): int => (int) $id)
-            ->all();
     }
 
     /** 发现游标查询域：绑定模式、海范围与账号摘要（沿用 sha256 前 16 位口径，不带明文账号） */
@@ -160,6 +140,6 @@ final readonly class DiscoveryService
     {
         $seaScope = $seaId === null ? 'all' : 'sea:' . $seaId;
 
-        return 'discovery:' . $mode->value . ':' . $seaScope . ':' . substr(hash('sha256', $viewerId), 0, 16);
+        return 'discovery:v2:' . $mode->value . ':' . $seaScope . ':' . substr(hash('sha256', $viewerId), 0, 16);
     }
 }

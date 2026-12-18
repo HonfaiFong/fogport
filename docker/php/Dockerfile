@@ -11,13 +11,18 @@ RUN apt-get update \
         git \
         unzip \
         procps \
+        ffmpeg \
+        util-linux \
+        libpng-dev \
+        libjpeg62-turbo-dev \
         libpq-dev \
         libevent-dev \
         libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # 内置扩展：PG 驱动 + 常驻内存进程必需（pcntl/sockets）+ bcmath
-RUN docker-php-ext-install -j"$(nproc)" pdo_pgsql pgsql bcmath pcntl sockets \
+RUN docker-php-ext-configure gd --with-jpeg \
+    && docker-php-ext-install -j"$(nproc)" pdo_pgsql pgsql bcmath pcntl sockets gd exif \
     && rm -rf /usr/src/php*
 
 # PECL 扩展：redis（业务数据与队列）、event（统一事件循环）

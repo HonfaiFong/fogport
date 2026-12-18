@@ -2,7 +2,13 @@
 
 use app\middleware\AuthMiddleware;
 use app\Modules\Notification\Controller\NotificationController;
+use app\Modules\Notification\Controller\AnnouncementController;
 use Webman\Route;
+
+Route::group('/v1/announcements', static function (): void {
+    Route::get('', [AnnouncementController::class, 'index']);
+    Route::post('/{id}/read', [AnnouncementController::class, 'read']);
+})->middleware([new AuthMiddleware()]);
 
 /**
  * Notification 模块路由（前缀 /v1）。

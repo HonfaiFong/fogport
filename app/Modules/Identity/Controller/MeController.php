@@ -67,7 +67,7 @@ final class MeController
     {
         $patch = Validator::validate(
             self::normalizeProfileText(JsonInput::body($request)),
-            ['nickname' => self::NICKNAME, 'bio' => self::BIO, 'gender' => self::GENDER],
+            ['nickname' => self::NICKNAME, 'bio' => self::BIO, 'gender' => self::GENDER, 'avatar_media_id' => ['nullable', 'uuid36']],
             self::PROFILE_MESSAGES,
         );
 

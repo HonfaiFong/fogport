@@ -49,6 +49,9 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
     private static function assertSpeakingUser(User $user): void
     {
         $user->assertNotBanned();
+        if ($user->purge_at !== null) {
+            throw new BusinessException(ErrorCode::TOKEN_REVOKED, '', 401);
+        }
         if ($user->status === User::STATUS_MUTED) {
             throw new BusinessException(ErrorCode::FORBIDDEN, '账号已被禁言', 403);
         }
@@ -81,7 +84,7 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
         }
 
         $users = $userIds === [] ? [] : User::query()
-            ->whereKey(array_unique($userIds))->get(['id', 'nickname', 'is_guardian'])->keyBy('id');
+            ->whereKey(array_unique($userIds))->get(['id', 'nickname', 'avatar_media_id', 'is_guardian'])->keyBy('id');
         // 软删的分身仍用于历史展示。
         $personas = $personaIds === [] ? [] : Persona::query()
             ->whereKey(array_unique($personaIds))->get(['id', 'alias_name', 'avatar_code', 'mood_tag'])->keyBy('id');
@@ -118,7 +121,7 @@ final readonly class IdentityFacade implements IdentityFacadeInterface
         }
 
         $users = $userIds === [] ? [] : User::query()
-            ->whereKey(array_unique($userIds))->get(['id', 'nickname', 'is_guardian'])->keyBy('id');
+            ->whereKey(array_unique($userIds))->get(['id', 'nickname', 'avatar_media_id', 'is_guardian'])->keyBy('id');
         $personas = $personaIds === [] ? [] : Persona::query()
             ->whereKey(array_unique($personaIds))->get(['id', 'alias_name', 'avatar_code', 'mood_tag'])->keyBy('id');
 

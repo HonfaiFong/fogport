@@ -135,16 +135,12 @@ final class DiscoveryApiTest extends CanTestCase
         $this->assertArrayHasKey('item', $pick, '捞罐接口行为不变');
     }
 
-    public function testWhitelistAggregatesAllowedSeasAndForceExcludesWarningBannerSeas(): void
+    public function testDefaultIncludesAllSeasWithWarnings(): void
     {
         $this->makeSea(1);
         $this->makeSea(2);
         $this->makeSea(3);
         $this->makeSea(4, ['warning_banner' => '预警海：内容可能引起不适']);
-        // 海 3 正常存在但不在白名单（未开放）；预警海 4 故意配置进白名单：生效集合必须只剩 1、2
-        // （预警海由服务层强制排除，即使运营配置错误也不会跨海露出）
-        $this->useDiscoveryWhitelist([1, 2, 4]);
-
         $alice = $this->makeCanUser('dsc-wl-alice');
         $bob = $this->makeCanUser('dsc-wl-bob');
         $bobCan1 = $this->createCanViaHttp($bob, ['sea_id' => 1, 'content' => '乙在海1']);
@@ -152,15 +148,13 @@ final class DiscoveryApiTest extends CanTestCase
         $bobCan3 = $this->createCanViaHttp($bob, ['sea_id' => 3, 'content' => '乙在排除海3']);
         $bobCan4 = $this->createCanViaHttp($bob, ['sea_id' => 4, 'content' => '乙在预警海4']);
 
-        // 跨海聚合只含允许海 1、2（新→旧），排除海与预警海不出现
         $latest = $this->getJsonData($alice, '/v1/discovery/cans?mode=latest');
-        $this->assertSame([$bobCan2['id'], $bobCan1['id']], array_column($latest['items'], 'id'));
-        $this->assertSame([2, 1], array_column($latest['items'], 'sea_id'));
+        $this->assertSame([$bobCan4['id'], $bobCan3['id'], $bobCan2['id'], $bobCan1['id']], array_column($latest['items'], 'id'));
+        $this->assertSame([4, 3, 2, 1], array_column($latest['items'], 'sea_id'));
 
-        // 单海限定：允许海正常返回；排除海 / 预警海 / 未知海统一 404 不区分原因
         $sea1Only = $this->getJsonData($alice, '/v1/discovery/cans?mode=latest&sea_id=1');
         $this->assertSame([$bobCan1['id']], array_column($sea1Only['items'], 'id'));
-        foreach ([3, 4, 999] as $seaId) {
+        foreach ([999] as $seaId) {
             $resp = $this->getRaw($alice, "/v1/discovery/cans?mode=latest&sea_id=$seaId");
             $this->assertSame(404, $resp->status(), "sea_id=$seaId 应统一 404");
             $this->assertSame(ErrorCode::NOT_FOUND, $resp->json()['code']);
@@ -168,7 +162,7 @@ final class DiscoveryApiTest extends CanTestCase
 
         // unanswered 模式同样聚合允许海
         $unanswered = $this->getJsonData($alice, '/v1/discovery/cans?mode=unanswered');
-        $this->assertSame([$bobCan2['id'], $bobCan1['id']], array_column($unanswered['items'], 'id'));
+        $this->assertSame([$bobCan4['id'], $bobCan3['id'], $bobCan2['id'], $bobCan1['id']], array_column($unanswered['items'], 'id'));
     }
 
     public function testVisibilityMatrixOwnCansAndStateTransitionsAreExcluded(): void
@@ -478,15 +472,14 @@ final class DiscoveryApiTest extends CanTestCase
         $this->assertSame(404, $resp->status(), '收紧后 sea_id=2 应 404');
         $this->assertSame(ErrorCode::NOT_FOUND, $resp->json()['code']);
 
-        // 恢复白名单后给海 2 挂预警：跨海流立即排除（服务层过滤不信任配置），sea_id=2 立即 404
         $this->useDiscoveryWhitelist([1, 2]);
         DB::table('seas')->where('id', 2)->update(['warning_banner' => '新挂预警']);
         $page3 = $this->getJsonData($alice, '/v1/discovery/cans?mode=latest&limit=1&cursor=' . urlencode($page1['next_cursor']));
         $this->assertSame([$sea1Can['id']], array_column($page3['items'], 'id'));
         $this->assertNull($page3['next_cursor']);
         $resp = $this->getRaw($alice, '/v1/discovery/cans?mode=latest&sea_id=2');
-        $this->assertSame(404, $resp->status(), '挂预警后 sea_id=2 应 404');
-        $this->assertSame(ErrorCode::NOT_FOUND, $resp->json()['code']);
+        $this->assertSame(200, $resp->status());
+        $this->assertSame('新挂预警', $resp->json()['data']['items'][0]['warning_banner']);
     }
 
     public function testDiscoveryReadIsReadOnlyWithZeroStateSideEffects(): void

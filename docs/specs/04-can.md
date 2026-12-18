@@ -2,10 +2,10 @@
 
 > 状态：已实现情绪海列表、文字罐头（发布 / 海列表 / 详情 / 作者删除）、帖内单身份、
 > 评论与共鸣、个人中心本人内容列表（`/v1/me/cans`、`/v1/me/comments`、`/v1/me/likes`）、
-> 随机捞罐与 Redis 候选池、跨海发现流（`/v1/discovery/cans`，配置白名单内两模式聚合）、
+> 随机捞罐与 Redis 候选池、跨海发现流（默认全部海）、
 > 评论精准定位与双向翻页（`/comments/{commentId}/context`、`/comments/context-page`），
 > 并向 Safety 注册 CAN / COMMENT 载体的真实解析与自动处置。
-> 媒体直传见「待实现」清单，规范随对应里程碑落地。
+> 图片罐头契约见[接口增量与部署说明](13-delivery-contract.md)。
 
 ## 1. 范围
 
@@ -29,7 +29,7 @@
 
 | 事项 | 现状 |
 | --- | --- |
-| 媒体直传（`media_items`、`POST /media/presign`） | 待媒体里程碑（届时再迁移列） |
+| 图片链路 | 业务绑定、鉴权与清理已接入，真实存储待接入 |
 
 ## 2. 数据模型
 
@@ -167,7 +167,7 @@
   禁言 403（账号已被禁言）、封禁 403 `ACCOUNT_BANNED`；发布 / 评论 / 共鸣限流 429。
 - 游标：`base64url(JSON{t, id, s?})`，`t` 为游标行 `created_at`（解码后统一换算 UTC 微秒传 SQL）、
   `s` 为可选查询域绑定。两种合约：Can 列表 / 评论 / 个人中心 / 发现流 / 上下文翻页严格域绑定（海列表绑海 ID、单罐评论绑 `can:{canId}`、
-  个人中心分别绑 `me:cans:{sha256(viewerId)前16位}` / `me:comments:{摘要}` / `me:likes:{摘要}`、发现流绑 `discovery:{mode}:{sea:{seaId}|all}:{摘要}`、
+  个人中心分别绑 `me:cans:{sha256(viewerId)前16位}` / `me:comments:{摘要}` / `me:likes:{摘要}`、发现流绑 `discovery:v2:{mode}:{sea:{seaId}|all}:{摘要}`、
   上下文翻页绑 `can-context:{canId}:{direction}:{摘要}`，均不携带明文账号，缺域 / 跨域 / 跨账号 / 跨模式 / 跨方向复用一律 400）；
   Safety `/blocks` 维持既有 t/id 游标合约（历史游标兼容，不引入域绑定）。
   形状 / 真实日历日期（2 月 31 日这类被 PHP 归一化的假日期） / ISO 偏移合法性
@@ -189,10 +189,10 @@
 
 由 `DiscoveryController` / `DiscoveryService` 承载，挂 `AuthMiddleware`，纯只读（不改 `seen`、捞罐池分值、评论计数或通知已读状态，渲染批查 `can_likes` 只读）。严格查询参数白名单：`mode`（必填 `latest`/`unanswered`）、`sea_id`（可选 SMALLINT 正整数）、`limit`（默认 20，1–50）、`cursor`；未知参数 / 非法取值一律 400 `INVALID_PARAM`。
 
-- **聚合范围（配置白名单）**：仅聚合 `config('can.discovery.allowed_sea_ids')` 白名单内、现存且 `warning_banner` 为空的海（服务层强制排除预警海——即使运营误配置也不会跨海露出，预警海仍可从海目录进入）。空白名单不聚合：不带 `sea_id` 返回 200 空页（入口由客户端按配置隐藏），绝不默认开放全部海。传 `sea_id` 时未知 / 不在白名单 / 预警海统一 404，不区分原因（防枚举）。白名单是运营配置的产品决策值，固化在 `config/can.php`，不走 `.env`；游标不当作鉴权，白名单变化后按当前生效集合过滤。
+- **聚合范围** 默认包含所有海及预警海，卡片返回 warning_banner。指定不存在或未开放的海返回 404。
 - **集合与排序**：`latest` = 生效海集合内他人的 `PUBLIC` 罐头，按 `(created_at DESC, id DESC)`，允许关评罐；`unanswered` = `latest` 集合中进一步满足 `allow_comment = true` 且 `reply_count = 0`（`reply_count` 统计 NORMAL 评论、含作者自评、折叠后可能重新归零，收到首条 NORMAL 评论即退出，无热度加权、无时间截断）。入口文案建议「暂无评论」，不承诺无人回应。
 - **可见性过滤（不复用 `scopeVisibleTo`）**：聚合流显式库侧过滤 `visibility = 'PUBLIC'`、`author_user_id <> 当前登录人`（统一排除本人全部罐头——含本人公开，防止借发现流可见性差异推断本人暗隐藏处置状态；作者自查走 M7）、`sea_id IN (生效集合)` 与双向拉黑对端（`SafetyFacadeInterface::getMutuallyBlockedUserIds()` 一次批量读后 `whereNotIn`）。全部过滤在 `limit + 1` 分页之前完成，连续不可见记录不产生假空页。
-- **游标**：复用 `KeysetCursor`（UTC 微秒 + UUID），查询域 `discovery:{mode}:{sea:{seaId}|all}:{sha256(viewerId) 前 16 位}`；跨模式 / 跨海范围 / 跨账号 / 跨接口复用与损坏游标一律 400。空页返回 200 `{"items":[],"next_cursor":null}`。响应项为 `CanPresenter` 白名单视图（`SHADOW_HIDDEN` 不会出现——非作者不可见，作者被本人排除规则排除）。
+- **游标**：复用 `KeysetCursor`（UTC 微秒 + UUID），查询域 `discovery:v2:{mode}:{sea:{seaId}|all}:{sha256(viewerId) 前 16 位}`；跨模式 / 跨海范围 / 跨账号 / 跨接口复用与损坏游标一律 400。空页返回 200 `{"items":[],"next_cursor":null}`。响应项为 `CanPresenter` 白名单视图（`SHADOW_HIDDEN` 不会出现——非作者不可见，作者被本人排除规则排除）。
 
 ### 4.3 评论精准定位与双向翻页（`/comments/{commentId}/context`、`/comments/context-page`）
 
@@ -232,7 +232,7 @@
 | `pool.seen_ttl_seconds` | 604800 | 已捞集合 TTL（7 天），只有实际认领新罐时续期 |
 | `pool.restore_window_minutes` | 120 | 每小时修剪后按 `updated_at` 恢复近期变更投影的窗口 |
 | `pool.rebuild_chunk` | 500 | 按海重建命令的分批大小 |
-| `discovery.allowed_sea_ids` | `[]` | 跨海发现流白名单：仅聚合列出的现存海（服务层强制排除带 `warning_banner` 的海；空数组 = 不聚合，发现流为空页）。运营配置的产品决策值，调整直接改 `config/can.php`，不走 `.env` |
+| discovery.allowed_sea_ids | '*' | 所有海。可显式配置整数列表收窄范围 |
 
 `SCOPED_TOKEN_SECRET`（`.env`，≥ 32 字节）供 `HmacSigner::scopedToken()` 使用，更换会使既有单帖标识失去稳定匹配。
 

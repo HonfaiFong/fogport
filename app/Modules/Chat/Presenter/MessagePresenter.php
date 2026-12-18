@@ -58,6 +58,9 @@ final class MessagePresenter
     /** body 白名单：SYSTEM_RECALL 只保留 target_seq（十进制字符串），绝不含底层账号 / 分身 / 原文 */
     private static function renderBody(Message $message): stdClass|array
     {
+        if ($message->msg_type === Message::TYPE_IMAGE || $message->msg_type === Message::TYPE_VOICE) {
+            return array_intersect_key($message->body, array_flip(['media_id', 'width', 'height', 'duration_ms']));
+        }
         if ($message->msg_type !== Message::TYPE_SYSTEM_RECALL) {
             return $message->body === [] ? new stdClass() : $message->body;
         }

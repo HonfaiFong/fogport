@@ -64,6 +64,7 @@ final class BannedDeletionTest extends IdentityTestCase
 
         // 确认注销后账号数据全部清除，票据不能重放
         $this->account->confirmDeletion($result['deletion_ticket']);
+        $this->expireDeletionPeriod();
         $this->assertSame(0, self::rowCount('users'));
         $this->assertSame(0, self::rowCount('user_social_identities'));
         $this->assertSame(0, self::rowCount('user_refresh_tokens'));
@@ -92,6 +93,7 @@ final class BannedDeletionTest extends IdentityTestCase
         $challenge = $this->auth->createChallenge('wechat', TicketStore::PURPOSE_DELETE, null, null)['challenge'];
         $result = $this->auth->requestDeletion('wechat', $challenge, 'alice');
         $this->account->confirmDeletion($result['deletion_ticket']);
+        $this->expireDeletionPeriod();
 
         $this->assertSame(0, self::rowCount('users'));
         $this->assertSame(0, self::rowCount('user_social_identities'));
