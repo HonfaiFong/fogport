@@ -24,7 +24,7 @@ use Workerman\Worker;
 class ProductionGuard implements Bootstrap
 {
     /** .env.example 中明确标注的开发占位值；生产出现任何一个即拒绝启动 */
-    private const DEV_PLACEHOLDERS = [
+    private const array DEV_PLACEHOLDERS = [
         'change_me_app_secret_32bytes',
         'change_me_scoped_token_secret',
         'fogport_dev_pwd',
@@ -33,7 +33,7 @@ class ProductionGuard implements Bootstrap
 
     public static function start(?Worker $worker): void
     {
-        if ((string) env('APP_ENV', 'local') !== 'production') {
+        if ((string) config('app.env', 'local') !== 'production') {
             return;
         }
 
@@ -140,7 +140,7 @@ class ProductionGuard implements Bootstrap
             return $violation;
         }
         if (strlen($value) < 32) {
-            return "{$prefix}{$label} 长度不足 32 字节";
+            return "$prefix$label 长度不足 32 字节";
         }
 
         return null;
@@ -153,10 +153,10 @@ class ProductionGuard implements Bootstrap
         string $emptySuffix = '',
     ): ?string {
         if (trim($value) === '') {
-            return "{$prefix}{$label} 不能为空{$emptySuffix}";
+            return "$prefix$label 不能为空$emptySuffix";
         }
         if (in_array($value, self::DEV_PLACEHOLDERS, true)) {
-            return "{$prefix}{$label} 仍是开发占位值，必须替换为强随机值";
+            return "$prefix$label 仍是开发占位值，必须替换为强随机值";
         }
 
         return null;
