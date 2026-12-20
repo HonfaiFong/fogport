@@ -95,6 +95,8 @@ final class ConversationController
     /**
      * GET /v1/conversations/unread-count：三类未读汇总（archived_unread 是 total 子集），
      * 查询参数白名单为空，任何未知参数 400。
+     *
+     * @throws JsonException
      */
     public function unreadCount(Request $request): Response
     {
@@ -151,6 +153,7 @@ final class ConversationController
         return ApiResponse::ok($request, $state);
     }
 
+    /** @throws JsonException */
     public function closure(Request $request, string $conversationId, string $action): Response
     {
         $data = Validator::validateJson($request, ['close_version' => ['required', 'strict_int', 'integer', 'min:0']]);

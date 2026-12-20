@@ -12,6 +12,7 @@ use app\Modules\Identity\Model\UserSocialIdentity;
 use app\Modules\Identity\Presenter\ProfilePresenter;
 use app\Modules\Identity\Social\SocialVerifier;
 use app\support\UuidV7;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use JsonException;
@@ -69,9 +70,12 @@ final readonly class AccountService
 
     /**
      * @param array $patch 入口已校验的字段：nickname / bio / gender，缺省字段不出现
+     * @throws BusinessException 账号不存在或当前登录态失效（401）
+     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
      */
     public function updateProfile(string $userId, array $patch): array
     {
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         return DB::transaction(function () use ($userId, $patch): array {
             $user = User::query()->whereKey($userId)->active()->lockForUpdate()->first()
                 ?? throw new BusinessException(ErrorCode::UNAUTHORIZED, '', 401);
@@ -217,7 +221,7 @@ final readonly class AccountService
                 $this->tokens->lockActiveSession($userId, $sessionId);
             }
             if ($user->purge_at === null) {
-                $user->purge_at = \Carbon\CarbonImmutable::now()->addMonthNoOverflow();
+                $user->purge_at = CarbonImmutable::now()->addMonthNoOverflow();
                 $user->save();
                 $this->tokens->revokeAll($userId, 'account_deleted');
             }
@@ -227,8 +231,9 @@ final readonly class AccountService
     /** 到期先落注销标记再删主体，跨模块清理由定时进程按标记重试。 */
     public function finalizeDue(): void
     {
-        $ids = User::query()->whereRaw('purge_at <= clock_timestamp()')->orderBy('purge_at')->limit(100)->pluck('id');
+        $ids = User::query()->whereRaw('purge_at <= clock_timestamp()')->oldest('purge_at')->limit(100)->pluck('id');
         foreach ($ids as $id) {
+            /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
             DB::transaction(function () use ($id): void {
                 $user = User::query()->whereKey($id)->whereRaw('purge_at <= clock_timestamp()')->lockForUpdate()->first();
                 if (!$user) {

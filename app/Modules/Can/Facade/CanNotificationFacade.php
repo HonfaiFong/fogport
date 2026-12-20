@@ -64,12 +64,10 @@ final readonly class CanNotificationFacade implements CanNotificationFacadeInter
                 ->keyBy('id')
                 ->all();
 
-        $results = [];
-        foreach ($queries as $notificationId => $query) {
-            $results[$notificationId] = self::resolveOne($viewerId, $query, $blockedSet, $cans, $comments);
-        }
-
-        return $results;
+        return array_map(
+            static fn (array $query) => self::resolveOne($viewerId, $query, $blockedSet, $cans, $comments),
+            $queries,
+        );
     }
 
     /**

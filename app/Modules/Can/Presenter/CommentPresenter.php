@@ -102,9 +102,9 @@ final class CommentPresenter
         $specs = [];
         foreach ($nonFolded as $comment) {
             $canAuthorId = $canAuthorIdsByCanId[$comment->can_id]
-                ?? throw new LogicException("评论 {$comment->id} 缺失父罐 {$comment->can_id} 归属信息");
+                ?? throw new LogicException("评论 $comment->id 缺失父罐 $comment->can_id 归属信息");
             $participant = $participants[$comment->can_id . ':' . $comment->author_user_id]
-                ?? throw new LogicException("评论 {$comment->id} 缺失作者身份记录（can_participants）");
+                ?? throw new LogicException("评论 $comment->id 缺失作者身份记录（can_participants）");
             $specs[$comment->id] = ParticipantAuthorSpec::forCommentAuthorByOwner($canAuthorId, $participant);
         }
         $authors = $specs === [] ? [] : $identity->renderAuthorsBatch($specs);

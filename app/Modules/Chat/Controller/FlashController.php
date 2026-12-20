@@ -7,6 +7,7 @@ namespace app\Modules\Chat\Controller;
 use app\Modules\Chat\Service\FlashService;
 use app\support\ApiResponse;
 use app\support\Http\Validator;
+use JsonException;
 use support\Request;
 use support\Response;
 
@@ -18,11 +19,13 @@ final readonly class FlashController
     {
     }
 
+    /** @throws JsonException */
     public function tags(Request $request): Response
     {
         return ApiResponse::ok($request, ['tags' => config('chat.flash_tags')]);
     }
 
+    /** @throws JsonException */
     public function join(Request $request): Response
     {
         $data = Validator::validateJson($request, [
@@ -34,16 +37,19 @@ final readonly class FlashController
         return ApiResponse::ok($request, $this->flash->join($request->requireIdentity(), $data), 202);
     }
 
+    /** @throws JsonException */
     public function status(Request $request, string $id): Response
     {
         return ApiResponse::ok($request, $this->flash->status($request->requireIdentity()['user_id'], $id));
     }
 
+    /** @throws JsonException */
     public function cancel(Request $request, string $id): Response
     {
         return ApiResponse::ok($request, $this->flash->cancel($request->requireIdentity()['user_id'], $id));
     }
 
+    /** @throws JsonException */
     public function leave(Request $request, string $id): Response
     {
         Validator::validateJson($request, []);
@@ -51,6 +57,7 @@ final readonly class FlashController
         return ApiResponse::ok($request, $this->flash->leave($request->requireIdentity()['user_id'], $id));
     }
 
+    /** @throws JsonException */
     public function reconnect(Request $request, string $id): Response
     {
         $data = Validator::validateJson($request, ['socket_id' => self::SOCKET]);

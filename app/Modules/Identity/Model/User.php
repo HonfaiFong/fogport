@@ -5,6 +5,7 @@ namespace app\Modules\Identity\Model;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\model\Model;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Carbon;
@@ -17,7 +18,7 @@ use Illuminate\Support\Carbon;
  * @property string $id
  * @property string $nickname
  * @property string|null $avatar_media_id
- * @property \Carbon\CarbonImmutable|null $purge_at
+ * @property CarbonImmutable|null $purge_at
  * @property string|null $avatar_key
  * @property string|null $bio
  * @property int|null $gender

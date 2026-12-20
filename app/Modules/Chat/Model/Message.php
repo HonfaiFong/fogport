@@ -7,6 +7,8 @@ namespace app\Modules\Chat\Model;
 use app\model\Model;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 
 /**
  * 会话消息（messages）。
@@ -92,10 +94,10 @@ final class Message extends Model
      * （提供 user_id / last_read_seq 列，如关联里的 conversation_members、聚合里的 mine 别名）。
      * 禁止 last_seq - last_read_seq 口径，禁止第二套谓词实现（见 docs/specs/05-chat.md）。
      *
-     * @param \Illuminate\Database\Eloquent\Builder|\Illuminate\Database\Query\Builder $query
+     * @param HasMany|Builder|QueryBuilder $query
      *        Eloquent 关联或 DB::table 聚合（二者均支持 whereColumn 链式调用，原样返回）
      */
-    public static function applyUnreadPredicate($query, string $memberSource)
+    public static function applyUnreadPredicate(HasMany|Builder|QueryBuilder $query, string $memberSource): HasMany|Builder|QueryBuilder
     {
         return $query
             ->whereColumn('sender_user_id', '<>', "$memberSource.user_id")

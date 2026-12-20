@@ -29,7 +29,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 #[AsCommand('seas:seed', '初始化情绪之海板块（幂等；与现有 id/slug 冲突时报错且不写入）')]
 final class SeasSeedCommand extends Command
 {
-    private const FIELDS = ['slug', 'name', 'warning_banner', 'allow_real_only', 'sort_order'];
+    private const array FIELDS = ['slug', 'name', 'warning_banner', 'allow_real_only', 'sort_order'];
 
     protected function configure(): void
     {
@@ -74,6 +74,7 @@ final class SeasSeedCommand extends Command
 
         if ($plan['toInsert'] !== []) {
             // 量级为个位数运营配置行，逐行 create 走模型 casts；整体一个事务保证「要么全插入要么全不插」
+            /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
             DB::transaction(static function () use ($plan): void {
                 foreach ($plan['toInsert'] as $row) {
                     Sea::query()->create($row);

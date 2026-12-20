@@ -20,6 +20,7 @@ use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use stdClass;
 use Throwable;
+use Webman\Event\Event;
 
 /**
  * 消息：seq 可靠同步（幂等发送 / 增量拉取 / 已读水位）、单向亮真身与消息撤回。
@@ -211,7 +212,7 @@ final readonly class MessageService
             $this->realtime->dispatch(ChatRealtimeService::EVENT_CHAT_SYNC_REQUIRED, $membership->member->conversation_id);
 
             if ($member->source_type !== Conversation::SOURCE_FLASH_MATCH) {
-                DB::afterCommit(static fn () => \Webman\Event\Event::emit('chat.message_created', [
+                DB::afterCommit(static fn () => Event::emit('chat.message_created', [
                     'kind' => 'chat', 'id' => $message->id,
                 ]));
             }
@@ -294,7 +295,7 @@ final readonly class MessageService
             'has_more' => $hasMore,
             'peer' => $peerView,
             'closed' => $mine->closed_at !== null,
-            'close_version' => (int) $mine->close_version,
+            'close_version' => $mine->close_version,
             'reopen_requested' => $mine->reopen_requested_by === $userId,
             'peer_requested' => $mine->reopen_requested_by !== null && $mine->reopen_requested_by !== $userId,
             'me' => [
@@ -486,7 +487,7 @@ final readonly class MessageService
             if ($target->recalled_at !== null) {
                 // 幂等重放：本人已撤回的可撤回消息原样返回（约束保证可撤回类型才可能有 recalled_at）
                 if ($target->sender_user_id === $userId) {
-                    return [(int) $target->seq, (int) $target->recall_seq];
+                    return [$target->seq, $target->recall_seq];
                 }
                 throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '仅能撤回本人发送的图文消息', 409);
             }
@@ -535,7 +536,7 @@ final readonly class MessageService
 
             $this->realtime->dispatch(ChatRealtimeService::EVENT_CHAT_SYNC_REQUIRED, $conversationId);
 
-            return [(int) $target->seq, (int) $control->seq];
+            return [$target->seq, $control->seq];
         });
 
         return ['target_seq' => (string) $targetSeq, 'recall_seq' => (string) $recallSeq];

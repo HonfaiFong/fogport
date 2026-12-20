@@ -3,6 +3,7 @@
 namespace app\Modules\Identity\Controller;
 
 use app\Modules\Identity\Service\AccountService;
+use app\Modules\Media\Facade\MediaFacade;
 use app\support\ApiResponse;
 use JsonException;
 use support\Request;
@@ -20,11 +21,12 @@ final readonly class UserController
     {
     }
 
+    /** @throws JsonException */
     public function avatar(Request $request, string $userId, string $mediaId): Response
     {
         $user = $this->account->publicProfile($request->requireIdentity()['user_id'], $userId);
 
-        return ApiResponse::ok($request, \app\Modules\Media\Facade\MediaFacade::access($mediaId, 'AVATAR', $user['id']));
+        return ApiResponse::ok($request, MediaFacade::access($mediaId, 'AVATAR', $user['id']));
     }
 
     /**

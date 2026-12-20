@@ -382,6 +382,7 @@ final readonly class ConversationService
         $membership = $this->locateMembership($userId, $id);
         $peerId = $membership->peer->user_id;
 
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         return DB::transaction(function () use ($userId, $peerId, $id, $version, $action): array {
             $this->safety->lockUserPair($userId, $peerId);
             $row = Conversation::query()->whereKey($id)->lockForUpdate()->first();
@@ -397,7 +398,7 @@ final readonly class ConversationService
                 throw new BusinessException(ErrorCode::SEQ_CONFLICT, '会话版本已变化，请刷新', 409);
             }
             if ($action === 'close' && $row->closed_at === null) {
-                $row->closed_at = \Carbon\CarbonImmutable::now();
+                $row->closed_at = CarbonImmutable::now();
                 ++$row->close_version;
             } elseif ($action === 'reopen' && $row->closed_at !== null) {
                 if ($row->reopen_requested_by === $peerId) {

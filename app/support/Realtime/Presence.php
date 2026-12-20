@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace app\support\Realtime;
 
+use Ramsey\Uuid\Uuid;
 use support\Redis;
 
 final class Presence
@@ -16,7 +17,7 @@ final class Presence
     public static function subscribe(string $channel, string $socket): void
     {
         $user = substr($channel, strlen('private-user-'));
-        if (!\Ramsey\Uuid\Uuid::isValid($user)) {
+        if (!Uuid::isValid($user)) {
             return;
         }
         $sid = Redis::get("ws:auth:$user:$socket");
@@ -29,7 +30,7 @@ final class Presence
     public static function heartbeat(string $channel, string $socket, bool $leave = false): void
     {
         $user = substr($channel, strlen('private-user-'));
-        if (!\Ramsey\Uuid\Uuid::isValid($user)) {
+        if (!Uuid::isValid($user)) {
             return;
         }
         if ($leave) {

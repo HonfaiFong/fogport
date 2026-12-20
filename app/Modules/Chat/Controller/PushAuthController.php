@@ -8,6 +8,7 @@ use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\support\Http\JsonInput;
 use app\support\Http\Validator;
+use app\support\Realtime\Presence;
 use RuntimeException;
 use support\Request;
 use support\Response;
@@ -53,7 +54,7 @@ final class PushAuthController
             throw new RuntimeException('实时推送密钥未配置');
         }
 
-        \app\support\Realtime\Presence::authorize($userId, $request->requireIdentity()['sid'], $data['socket_id']);
+        Presence::authorize($userId, $request->requireIdentity()['sid'], $data['socket_id']);
         $api = new Api($push['api'], $push['app_key'], $push['app_secret']);
 
         return new Response(200, ['Content-Type' => 'application/json'], $api->socketAuth($channelName, $data['socket_id']));

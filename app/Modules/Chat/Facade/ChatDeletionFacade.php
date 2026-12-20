@@ -4,14 +4,16 @@ declare(strict_types=1);
 
 namespace app\Modules\Chat\Facade;
 
+use app\Modules\Chat\Service\FlashService;
 use app\Modules\Identity\Facade\DeletionFacade;
 use app\Modules\Media\Facade\MediaFacade;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use Illuminate\Support\Facades\DB;
+use support\Container;
 
-final class ChatDeletionFacade
+final readonly class ChatDeletionFacade
 {
-    public function __construct(private readonly SafetyFacadeInterface $safety)
+    public function __construct(private SafetyFacadeInterface $safety)
     {
     }
 
@@ -23,7 +25,7 @@ final class ChatDeletionFacade
             ->update(['reopen_requested_by' => null, 'close_version' => DB::raw('close_version + 1')]);
         $flash = DB::table('flash_requests')->whereIn('conversation_id', $ids)->first();
         if ($flash) {
-            \support\Container::get(\app\Modules\Chat\Service\FlashService::class)->inspect($flash->conversation_id, true);
+            Container::get(FlashService::class)->inspect($flash->conversation_id, true);
         }
     }
 

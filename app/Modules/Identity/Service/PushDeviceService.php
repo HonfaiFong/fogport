@@ -24,7 +24,11 @@ final class PushDeviceService
         'android' => ['fcm', 'huawei', 'xiaomi', 'oppo', 'vivo', 'honor'],
     ];
 
-    /** @return array{platform: string, vendor: string, device_id: string} */
+    /**
+     * @return array{platform: string, vendor: string, device_id: string}
+     * @throws BusinessException 参数非法（400）/ 认证会话无效（401）
+     * @noinspection PhpDocMissingThrowsInspection Illuminate 事务会回滚并向全局异常处理器传播底层异常。
+     */
     public function upsert(
         string $userId,
         string $sessionId,

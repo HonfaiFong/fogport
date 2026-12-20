@@ -28,6 +28,10 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property CarbonImmutable|null $pinned_at 本人置顶时刻（NULL = 未置顶）
  * @property CarbonImmutable|null $archived_at 本人归档时刻（NULL = 未归档）
  * @property-read int|string $last_seq 随会话联查时选出的 BIGINT 字段
+ * @property-read string|null $closed_at 随会话联查时选出的 conversations.closed_at（NULL = 会话开启）
+ * @property-read int $close_version 随会话联查时选出的 conversations.close_version
+ * @property-read string|null $reopen_requested_by 随会话联查时选出的 conversations.reopen_requested_by
+ * @property-read string $source_type 随会话联查时选出的 conversations.source_type
  *
  * @mixin Builder
  */

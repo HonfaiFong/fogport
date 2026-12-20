@@ -6,7 +6,9 @@ namespace app\Modules\Media\Facade;
 
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
+use app\Modules\Media\Service\MediaService;
 use Illuminate\Support\Facades\DB;
+use Ramsey\Uuid\Uuid;
 
 final class MediaFacade
 {
@@ -27,7 +29,7 @@ final class MediaFacade
 
     public static function access(string $id, string $purpose, string $resource): array
     {
-        if (!\Ramsey\Uuid\Uuid::isValid($id)) {
+        if (!Uuid::isValid($id)) {
             throw new BusinessException(ErrorCode::NOT_FOUND, '', 404);
         }
         $key = DB::table('media_assets')->where('id', $id)->where('purpose', $purpose)
@@ -35,7 +37,7 @@ final class MediaFacade
         if (!$key) {
             throw new BusinessException(ErrorCode::NOT_FOUND, '', 404);
         }
-        $storage = \app\Modules\Media\Service\MediaService::storage();
+        $storage = MediaService::storage();
 
         return ['url' => $storage->url($key, 60), 'expires_in' => 60]
             + ($purpose === 'CHAT_VOICE' ? [] : ['thumbnail_url' => $storage->url("$key.thumb", 60)]);

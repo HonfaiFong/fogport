@@ -72,10 +72,7 @@ final class RecordNotificationOnCanInteraction
     {
         $traceId = '';
         if (function_exists('request')) {
-            $current = request();
-            if ($current !== null) {
-                $traceId = (string) $current->header('x-trace-id', '');
-            }
+            $traceId = (string) request()?->header('x-trace-id', '');
         }
 
         try {

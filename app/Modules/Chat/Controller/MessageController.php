@@ -170,6 +170,7 @@ final class MessageController
         return ApiResponse::ok($request, $result);
     }
 
+    /** @throws JsonException */
     public function media(Request $request, string $conversationId, string $seq): Response
     {
         return ApiResponse::ok($request, $this->messages->media(

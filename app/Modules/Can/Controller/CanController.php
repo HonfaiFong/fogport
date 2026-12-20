@@ -6,6 +6,7 @@ use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Can\Service\CanPool;
 use app\Modules\Can\Service\CanService;
+use app\Modules\Media\Facade\MediaFacade;
 use app\support\ApiResponse;
 use app\support\Http\Validator;
 use JsonException;
@@ -107,11 +108,12 @@ final class CanController
         return ApiResponse::ok($request, ['item' => $item]);
     }
 
+    /** @throws JsonException */
     public function media(Request $request, string $canId, string $mediaId): Response
     {
         $can = $this->cans->showCan($request->requireIdentity()['user_id'], $canId);
 
-        return ApiResponse::ok($request, \app\Modules\Media\Facade\MediaFacade::access($mediaId, 'CAN_IMAGE', $can['id']));
+        return ApiResponse::ok($request, MediaFacade::access($mediaId, 'CAN_IMAGE', $can['id']));
     }
 
     /**

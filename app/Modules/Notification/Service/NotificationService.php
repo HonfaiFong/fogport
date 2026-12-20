@@ -35,7 +35,10 @@ final readonly class NotificationService
     {
     }
 
-    /** 记录直接评论通知（CAN_COMMENTED）；冲突忽略返回 null，新增成功返回通知 ID */
+    /**
+     * 记录直接评论通知（CAN_COMMENTED）；冲突忽略返回 null，新增成功返回通知 ID
+     * @throws JsonException
+     */
     public function recordCommented(string $recipientId, string $canId, string $commentId): ?string
     {
         $recipientId = self::normalizeUuid($recipientId);
@@ -53,7 +56,10 @@ final readonly class NotificationService
         );
     }
 
-    /** 记录评论回复通知（COMMENT_REPLIED）；与直接评论共用 comment: 去重命名空间 */
+    /**
+     * 记录评论回复通知（COMMENT_REPLIED）；与直接评论共用 comment: 去重命名空间
+     * @throws JsonException
+     */
     public function recordReplied(string $recipientId, string $canId, string $commentId, string $replyToId): ?string
     {
         $recipientId = self::normalizeUuid($recipientId);
@@ -72,7 +78,10 @@ final readonly class NotificationService
         );
     }
 
-    /** 记录共鸣通知（CAN_LIKED）；同一操作者对同一罐头终身最多一次 */
+    /**
+     * 记录共鸣通知（CAN_LIKED）；同一操作者对同一罐头终身最多一次
+     * @throws JsonException
+     */
     public function recordLiked(string $recipientId, string $canId, string $actorId): ?string
     {
         $recipientId = self::normalizeUuid($recipientId);

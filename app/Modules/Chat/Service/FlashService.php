@@ -46,6 +46,7 @@ final readonly class FlashService
     {
         $user = $actor['user_id'];
         self::requireOnline($actor, $data['socket_id']);
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         $id = DB::transaction(static function () use ($actor, $data, $user) {
             if (!FlashIdentity::eligible([$user => $actor['sid']], true)) {
                 throw new BusinessException(ErrorCode::FORBIDDEN, '', 403);
@@ -154,6 +155,7 @@ final readonly class FlashService
             }
             $sessions = [$a->user_id => $a->sid, $b->user_id => $b->sid];
             ksort($sessions);
+            /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
             $matched = DB::transaction(function () use ($a, $b, $sessions) {
                 $this->safety->lockUserPair($a->user_id, $b->user_id);
                 if ($this->safety->isMutuallyBlocked($a->user_id, $b->user_id) || !FlashIdentity::eligible($sessions, true)) {
@@ -222,6 +224,7 @@ final readonly class FlashService
                 $offline[] = $r;
             }
         }
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         DB::transaction(function () use ($pair, $offline, $id, $leave, $request, $socket) {
             $users = $pair->pluck('user_id')->all();
             $this->safety->lockUserPair(...$users);

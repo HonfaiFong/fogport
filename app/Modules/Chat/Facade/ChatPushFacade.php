@@ -15,6 +15,7 @@ final readonly class ChatPushFacade
 
     public function recipient(string $id): ?string
     {
+        /** @var object{user_id: string, sender_user_id: string}|null $row 联查投影列，非完整消息模型 */
         $row = Message::query()->join('conversations as c', 'c.id', '=', 'messages.conversation_id')
             ->join('conversation_members as peer', 'peer.conversation_id', '=', 'c.id')
             ->where('messages.id', $id)->whereNull('messages.recalled_at')

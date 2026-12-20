@@ -8,6 +8,7 @@ use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Media\Contract\MediaStorage;
 use app\support\UuidV7;
+use DomainException;
 use Illuminate\Container\Container;
 use Illuminate\Support\Facades\DB;
 use Ramsey\Uuid\Uuid;
@@ -24,6 +25,7 @@ final class MediaService
             throw new BusinessException(ErrorCode::MEDIA_UNAVAILABLE, '媒体存储暂未开放', 503);
         }
 
+        /** @noinspection PhpUnhandledExceptionInspection bound 已校验，make 解析不再失败，异常交全局处理器。 */
         return $container->make(MediaStorage::class);
     }
 
@@ -37,6 +39,7 @@ final class MediaService
         if (!config('process.consumer_slow.enable')) {
             throw new BusinessException(ErrorCode::MEDIA_UNAVAILABLE, '媒体处理未启用', 503);
         }
+        /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
         $row = DB::transaction(static function () use ($user, $data) {
             DB::select('select pg_advisory_xact_lock(hashtextextended(?, 0))', ["media:$user"]);
             $assets = DB::table('media_assets')->where('owner_id', $user);
@@ -132,10 +135,10 @@ final class MediaService
         $key = "clean/$id/$lease";
         try {
             if (strlen($raw) !== $row->size_bytes) {
-                throw new \DomainException('声明大小不符');
+                throw new DomainException('声明大小不符');
             }
             [$bytes, $meta, $thumb] = MediaProcessor::process($raw, $row->mime);
-        } catch (\DomainException) {
+        } catch (DomainException) {
             $query->update(['state' => 'REJECTED', 'lease_until' => null]);
 
             return;

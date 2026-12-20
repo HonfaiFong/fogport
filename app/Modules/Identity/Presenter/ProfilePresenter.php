@@ -16,7 +16,7 @@ final class ProfilePresenter
         return [
             'id' => $user->id,
             'nickname' => $user->nickname,
-            'avatar_url' => $user?->avatar_media_id ? "/v1/users/{$user->id}/avatar/{$user->avatar_media_id}" : null,
+            'avatar_url' => $user->avatar_media_id ? "/v1/users/$user->id/avatar/$user->avatar_media_id" : null,
             'bio' => $user->bio,
             'gender' => $user->gender,
             'created_at' => $user->created_at?->utc()->toIso8601String(),

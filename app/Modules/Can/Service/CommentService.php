@@ -18,6 +18,7 @@ use app\support\KeysetCursor;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use JsonException;
 use Ramsey\Uuid\Uuid;
@@ -201,10 +202,9 @@ final readonly class CommentService
         }
 
         // keyset 翻页必须 (created_at, id) 双列稳定排序，检查建议不适用
-        // keyset 翻页必须 (created_at, id) 双列稳定排序，检查建议不适用
-        $rows = $query->orderBy('created_at')->orderBy('id')->limit($limit + 1)->get();
+        $rows = $query->oldest('created_at')->orderBy('id')->limit($limit + 1)->get();
         $hasMore = $rows->count() > $limit;
-        /** @var \Illuminate\Database\Eloquent\Collection<int, Comment> $page */
+        /** @var Collection<int, Comment> $page */
         $page = $rows->take($limit);
 
         return [

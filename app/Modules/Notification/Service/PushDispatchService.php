@@ -7,6 +7,7 @@ namespace app\Modules\Notification\Service;
 use app\Modules\Chat\Facade\ChatPushFacade;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\support\Realtime\Presence;
+use JsonException;
 use RuntimeException;
 use support\Log;
 use Throwable;
@@ -35,6 +36,7 @@ final readonly class PushDispatchService
         }
     }
 
+    /** @throws JsonException */
     public function dispatch(string $kind, string $id): void
     {
         if (!config('offline_push.enabled')) {

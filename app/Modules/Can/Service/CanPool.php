@@ -12,6 +12,7 @@ use app\Modules\Can\Presenter\CanPresenter;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use Carbon\CarbonImmutable;
+use Illuminate\Redis\Connections\Connection;
 use RuntimeException;
 use support\Log;
 use support\Redis;
@@ -205,6 +206,7 @@ LUA;
      *
      * @throws BusinessException 海不存在 404
      * @throws RuntimeException Redis 命令或脚本级错误
+     * @throws Throwable Redis 连接等系统级错误向上抛出（CanController 按同一契约文档化）
      */
     public function pick(string $viewerId, int $seaId): ?array
     {
@@ -295,12 +297,12 @@ LUA;
     /**
      * 批内候选的原子认领（protected 供测试观察）。
      *
-     * @param \Illuminate\Redis\Connections\Connection $redis Redis 连接（pick 内按操作现取）
+     * @param Connection $redis Redis 连接（pick 内按操作现取）
      * @param list<string> $candidates 批内通过 PG 复核的候选（乱序）
      * @return string 已认领的候选 ID；'' 表示本批全部已捞过（显式耗尽值）
      * @throws RuntimeException 脚本级错误（统一失败，消息不含地址 / 凭据 / 业务原文）
      */
-    protected function claimCandidates($redis, string $seenKey, array $candidates): string
+    protected function claimCandidates(Connection $redis, string $seenKey, array $candidates): string
     {
         try {
             $claimed = $redis->command('eval', [

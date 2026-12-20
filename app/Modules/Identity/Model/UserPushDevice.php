@@ -50,6 +50,9 @@ final class UserPushDevice extends Model
     /**
      * 仅返回账号活跃且所绑会话仍属于该用户且未吊销 / 未过期的设备行；
      * 存量未绑定会话（session_id IS NULL）的老行必须重新绑定后才可投递。
+     *
+     * @noinspection PhpMethodParametersCountMismatchInspection,PhpPossiblePolymorphicInvocationInspection
+     * scope 按 relation 目标模型解析（UserRefreshToken::scopeActive 带 $now），泛型 Builder 形参上无法区分同名 scope
      */
     public function scopeDeliverable(Builder $query, string $userId, string $now): Builder
     {

@@ -15,13 +15,13 @@ use Webman\Http\Response;
 use Webman\MiddlewareInterface;
 
 /** 按用户限流时须放在 AuthMiddleware 之后。 */
-final class RateLimitMiddleware implements MiddlewareInterface
+final readonly class RateLimitMiddleware implements MiddlewareInterface
 {
-    private readonly string $by;
-    private readonly int $limit;
-    private readonly int $window;
+    private string $by;
+    private int $limit;
+    private int $window;
 
-    public function __construct(private readonly string $scene)
+    public function __construct(private string $scene)
     {
         $rule = config("rate_limit.$scene");
         if (!is_array($rule)

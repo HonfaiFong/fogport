@@ -18,6 +18,7 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Ramsey\Uuid\Uuid;
 use Throwable;
+use Webman\Event\Event;
 
 /**
  * 穿透马甲拉黑：写入、列表、解除、注销清理与双向判定。
@@ -69,7 +70,7 @@ final readonly class BlockService
                 // 与 Chat 建聊 / 发送共用同一把用户对咨询锁，串行拉黑与会话写路径（提交或回滚自动释放）
                 self::lockUserPair($blockerUserId, $blockedUserId);
 
-                DB::afterCommit(static fn () => \Webman\Event\Event::emit('safety.pair_blocked', [
+                DB::afterCommit(static fn () => Event::emit('safety.pair_blocked', [
                     'a' => $blockerUserId, 'b' => $blockedUserId,
                 ]));
 

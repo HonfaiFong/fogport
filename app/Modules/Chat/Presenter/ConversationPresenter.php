@@ -26,7 +26,7 @@ final class ConversationPresenter
     {
         return [
             'closed' => $row->closed_at !== null,
-            'close_version' => (int) $row->close_version,
+            'close_version' => $row->close_version,
             'reopen_requested' => $row->reopen_requested_by === $viewer,
             'peer_requested' => $row->reopen_requested_by !== null && $row->reopen_requested_by !== $viewer,
         ];

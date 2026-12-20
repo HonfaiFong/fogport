@@ -10,6 +10,7 @@ use app\support\ApiResponse;
 use app\support\Http\Validator;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
+use JsonException;
 use Ramsey\Uuid\Uuid;
 use support\Request;
 use support\Response;
@@ -21,6 +22,7 @@ final class AnnouncementController
         return DB::table('announcements')->whereRaw('published_at <= CURRENT_TIMESTAMP AND expires_at > CURRENT_TIMESTAMP');
     }
 
+    /** @throws JsonException */
     public function index(Request $request): Response
     {
         $user = $request->requireIdentity()['user_id'];
