@@ -239,7 +239,7 @@ final class AuthService
             $user->assertNotBanned();
 
             if ($user->purge_at !== null) {
-                if (!$login || !User::query()->whereKey($userId)->whereRaw('purge_at > clock_timestamp()')->update(['purge_at' => null])) {
+                if (!$login || !User::query()->whereKey($userId)->whereRaw('purge_at > clock_timestamp()')->update(['purge_at' => null, 'purge_retry_at' => null, 'purge_attempts' => 0])) {
                     throw new BusinessException(ErrorCode::FORBIDDEN, '账号正在注销', 403);
                 }
                 $user->purge_at = null;

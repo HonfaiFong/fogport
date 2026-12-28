@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace app\Modules\Chat\Service;
 
-use app\Modules\Media\Facade\MediaFacade;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Chat\Model\Conversation;
@@ -12,6 +11,7 @@ use app\Modules\Chat\Model\ConversationMember;
 use app\Modules\Chat\Model\Message;
 use app\Modules\Chat\Presenter\MessagePresenter;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
+use app\Modules\Media\Facade\MediaFacade;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
@@ -185,10 +185,6 @@ final readonly class MessageService
             if ($member->closed_at !== null) {
                 throw new BusinessException(ErrorCode::CONVERSATION_CLOSED, '会话已关闭', 409);
             }
-            if ($member->source_type === Conversation::SOURCE_FLASH_MATCH
-                && ($type !== Message::TYPE_TEXT || FlashService::expired($member->conversation_id))) {
-                throw new BusinessException(ErrorCode::CONVERSATION_CLOSED, '闪聊不可发送此消息', 409);
-            }
             // 发言资格按锁内当前亮相状态裁决：已亮相（含 REAL 成员）以真身发言；
             // 未亮相以初始分身发言（软删分身被资格校验拒绝，历史保留）
             [$mode, $personaId] = $member->identity_revealed
@@ -196,6 +192,10 @@ final readonly class MessageService
                 : [$member->initial_mode, $member->persona_id];
             $this->identity->assertAuthorAllowedForWrite($userId, $mode, $personaId);
 
+            if ($member->source_type === Conversation::SOURCE_FLASH_MATCH
+                && ($type !== Message::TYPE_TEXT || !FlashService::alive($member->conversation_id, false))) {
+                throw new BusinessException(ErrorCode::CONVERSATION_CLOSED, '闪聊不可发送此消息', 409);
+            }
             $message = $this->appendMessage(
                 (int) $member->last_seq,
                 $membership->member->conversation_id,
@@ -205,6 +205,7 @@ final readonly class MessageService
                     : MediaFacade::bind($userId, 'CHAT_' . $type, $value, $membership->member->conversation_id),
                 $clientMsgId,
                 $preview,
+                $member->source_type === Conversation::SOURCE_FLASH_MATCH,
             );
             // 新发有效消息解除双方归档（幂等重放不经过此处；不改任何一方 pinned_at）
             $this->unarchiveBothMembers($membership->member->conversation_id);
@@ -489,7 +490,7 @@ final readonly class MessageService
                 if ($target->sender_user_id === $userId) {
                     return [$target->seq, $target->recall_seq];
                 }
-                throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '仅能撤回本人发送的图文消息', 409);
+                throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '仅能撤回本人发送的文字、图片或语音消息', 409);
             }
             $member = $this->memberWithLastSeq($conversationId, $userId);
             if ($member->source_type === Conversation::SOURCE_FLASH_MATCH) {
@@ -498,7 +499,7 @@ final readonly class MessageService
             // 亮真身 / 撤回控制消息与他人的消息一律不可撤回（已读状态不影响）
             if ($target->sender_user_id !== $userId
                 || !in_array($target->msg_type, [Message::TYPE_TEXT, Message::TYPE_IMAGE, Message::TYPE_VOICE], true)) {
-                throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '仅能撤回本人发送的图文消息', 409);
+                throw new BusinessException(ErrorCode::MESSAGE_RECALL_NOT_ALLOWED, '仅能撤回本人发送的文字、图片或语音消息', 409);
             }
             // 新撤回写开关门禁：在成员与拉黑复核、目标与类型裁决之后——身份 / 关系 / 目标错误
             // 契约（404 / 409 NOT_ALLOWED）保持不变，仅真实的新撤回写路径被开关拦下
@@ -574,15 +575,21 @@ final readonly class MessageService
         stdClass|array $body,
         ?string $clientMsgId,
         string $preview,
+        bool $flash = false,
     ): Message {
         $seq = $lastSeq + 1;
         $now = CarbonImmutable::now();
-        Conversation::query()->whereKey($conversationId)
+        $updated = Conversation::query()->whereKey($conversationId)
+            ->when($flash, static fn ($query) => $query->scopes(['liveFlash' => [$conversationId]]))
             ->update([
                 'last_seq' => $seq,
                 'last_msg_preview' => $preview,
-                'last_msg_at' => (new Conversation)->fromDateTime($now),
+                'last_msg_at' => $flash ? new \Illuminate\Database\Query\Expression('clock_timestamp()') : (new Conversation)->fromDateTime($now),
             ]);
+
+        if (!$updated) {
+            throw new BusinessException(ErrorCode::CONVERSATION_CLOSED, '会话已结束', 409);
+        }
 
         return Message::query()->create([
             'id' => UuidV7::generate(),

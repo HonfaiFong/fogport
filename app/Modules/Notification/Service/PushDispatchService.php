@@ -6,6 +6,7 @@ namespace app\Modules\Notification\Service;
 
 use app\Modules\Chat\Facade\ChatPushFacade;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
+use app\Modules\Identity\Facade\PushDeviceFacade;
 use app\support\Realtime\Presence;
 use JsonException;
 use RuntimeException;
@@ -37,7 +38,7 @@ final readonly class PushDispatchService
     }
 
     /** @throws JsonException */
-    public function dispatch(string $kind, string $id): void
+    public function dispatch(string $kind, string $id, ?string $target = null): void
     {
         if (!config('offline_push.enabled')) {
             return;
@@ -46,7 +47,7 @@ final readonly class PushDispatchService
             'chat' => $this->chat->recipient($id),
             'notification' => $this->notifications->pushRecipient($id),
         };
-        if (!$user || !$this->identity->isUserActive($user) || Presence::any($user)) {
+        if (!$user || !$this->identity->isUserActive($user) || PushDeviceFacade::hasActiveSession($user, Presence::sessions($user))) {
             return;
         }
         $endpoint = config('offline_push.endpoint');
@@ -57,7 +58,16 @@ final readonly class PushDispatchService
             throw new RuntimeException('离线推送网关配置无效');
         }
         foreach ($this->identity->getPushDevices($user) as $device) {
-            $key = hash('sha256', implode('|', [$kind, $id, $device['vendor'], $device['device_id']]));
+            $key = hash('sha256', json_encode([$kind, $id, $user, $device['vendor'], $device['device_id'], $device['push_token']], JSON_THROW_ON_ERROR));
+            if ($target === null) {
+                if (Redis::send('push-high', ['kind' => $kind, 'id' => $id, 'target' => $key]) === false) {
+                    throw new RuntimeException('设备任务入队失败');
+                }
+                continue;
+            }
+            if (!hash_equals($key, $target)) {
+                continue;
+            }
             $curl = curl_init($endpoint);
             curl_setopt_array($curl, [
                 CURLOPT_CONNECTTIMEOUT_MS => 1000, CURLOPT_TIMEOUT_MS => 3000,
@@ -70,7 +80,13 @@ final readonly class PushDispatchService
             ]);
             $raw = curl_exec($curl);
             $status = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
-            if (!is_string($raw) || $status < 200 || $status >= 300 || (json_decode($raw, true)['accepted'] ?? false) !== true) {
+            $result = is_string($raw) ? json_decode($raw, true) : null;
+            if (in_array($status, [400, 410], true) && ($result['code'] ?? null) === 'INVALID_TOKEN') {
+                PushDeviceFacade::remove($user, $device);
+
+                return;
+            }
+            if ($status < 200 || $status >= 300 || ($result['accepted'] ?? false) !== true) {
                 throw new RuntimeException("离线推送未确认，HTTP $status");
             }
         }

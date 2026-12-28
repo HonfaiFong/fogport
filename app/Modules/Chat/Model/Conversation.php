@@ -52,6 +52,15 @@ final class Conversation extends Model
         'last_msg_preview', 'last_msg_at', 'created_at',
     ];
 
+    /** 读与最后一次发言写入共用数据库时钟，防止等待锁期间过期。 */
+    public function scopeLiveFlash(Builder $query, string $id): Builder
+    {
+        return $query->where('source_type', self::SOURCE_FLASH_MATCH)
+            ->whereRaw("last_msg_at > clock_timestamp() - interval '5 minutes'")
+            ->whereNotExists(FlashRequest::query()->where('conversation_id', $id)
+                ->whereRaw("disconnect_at <= clock_timestamp() - interval '60 seconds'"));
+    }
+
     protected function casts(): array
     {
         return [

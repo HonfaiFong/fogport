@@ -95,7 +95,7 @@ final class Message extends Model
      * 禁止 last_seq - last_read_seq 口径，禁止第二套谓词实现（见 docs/specs/05-chat.md）。
      *
      * @param HasMany|Builder|QueryBuilder $query
-     *        Eloquent 关联或 DB::table 聚合（二者均支持 whereColumn 链式调用，原样返回）
+     *        Eloquent 关联或消息聚合（二者均支持 whereColumn 链式调用，原样返回）
      */
     public static function applyUnreadPredicate(HasMany|Builder|QueryBuilder $query, string $memberSource): HasMany|Builder|QueryBuilder
     {

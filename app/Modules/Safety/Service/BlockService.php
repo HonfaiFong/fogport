@@ -6,16 +6,18 @@ namespace app\Modules\Safety\Service;
 
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
+use app\Modules\Safety\Facade\BlockHistory;
+use app\Modules\Safety\Model\BlockRevision;
 use app\Modules\Safety\Model\UserBlock;
 use app\Modules\Safety\Presenter\BlockPresenter;
 use app\support\DbLock;
 use app\support\KeysetCursor;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
-use JsonException;
-use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
+use JsonException;
 use Ramsey\Uuid\Uuid;
 use Throwable;
 use Webman\Event\Event;
@@ -70,12 +72,16 @@ final readonly class BlockService
                 // 与 Chat 建聊 / 发送共用同一把用户对咨询锁，串行拉黑与会话写路径（提交或回滚自动释放）
                 self::lockUserPair($blockerUserId, $blockedUserId);
 
+                $revision = UuidV7::generate();
+                BlockRevision::query()->upsert([
+                    'pair_key' => BlockHistory::key($blockerUserId, $blockedUserId), 'revision' => $revision,
+                ], ['pair_key'], ['revision']);
                 DB::afterCommit(static fn () => Event::emit('safety.pair_blocked', [
                     'a' => $blockerUserId, 'b' => $blockedUserId,
                 ]));
 
                 return UserBlock::query()->create([
-                    'id' => UuidV7::generate(),
+                    'id' => $revision,
                     'blocker_user_id' => $blockerUserId,
                     'blocked_user_id' => $blockedUserId,
                     'source_context' => [

@@ -3,15 +3,15 @@
 use app\middleware\AuthMiddleware;
 use app\middleware\RateLimitMiddleware;
 use app\Modules\Chat\Controller\ConversationController;
+use app\Modules\Chat\Controller\FlashController;
 use app\Modules\Chat\Controller\MessageController;
 use app\Modules\Chat\Controller\PushAuthController;
-use app\Modules\Chat\Controller\FlashController;
 use Webman\Route;
 
 Route::group('/v1/flash-match', static function (): void {
     Route::get('/tags', [FlashController::class, 'tags']);
     Route::post('', [FlashController::class, 'join'])->middleware([new RateLimitMiddleware('chat.flash')]);
-    Route::get('/{id}', [FlashController::class, 'status']);
+    Route::get('/{id}', [FlashController::class, 'status'])->middleware([new RateLimitMiddleware('chat.flash_status')]);
     Route::delete('/{id}', [FlashController::class, 'cancel']);
     Route::post('/{id}/leave', [FlashController::class, 'leave']);
     Route::post('/{id}/reconnect', [FlashController::class, 'reconnect']);

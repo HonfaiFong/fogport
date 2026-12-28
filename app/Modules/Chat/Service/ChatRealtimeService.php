@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace app\Modules\Chat\Service;
 
 use app\Modules\Chat\Model\ConversationMember;
+use app\Modules\Chat\Model\FlashRequest;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\support\Realtime\RealtimePusher;
@@ -65,7 +66,9 @@ final readonly class ChatRealtimeService
                 if (!config('process.consumer_fast.enable')) {
                     return;
                 }
-                $job = ['event' => $event, 'conversation_id' => $conversationId];
+                $job = $event === 'FLASH_SYNC_REQUIRED'
+                    ? ['event' => $event, 'request_id' => $conversationId]
+                    : ['event' => $event, 'conversation_id' => $conversationId];
                 if ($actorUserId !== null) {
                     $job['actor_user_id'] = $actorUserId;
                 }
@@ -89,6 +92,15 @@ final readonly class ChatRealtimeService
         $rawConversationId = $data['conversation_id'] ?? null;
         $conversationId = is_string($rawConversationId) ? strtolower($rawConversationId) : '';
         $event = $data['event'] ?? null;
+        $requestId = $data['request_id'] ?? null;
+        if ($event === 'FLASH_SYNC_REQUIRED' && is_string($requestId) && strlen($requestId) === 36 && Uuid::isValid($requestId)) {
+            $user = FlashRequest::query()->whereKey($requestId)->whereIn('state', ['MATCHED', 'ENDED'])->value('user_id');
+            if ($user && $this->identity->isUserActive($user)) {
+                $this->pusher->pushToUser($user, $event, []);
+            }
+
+            return;
+        }
         $actorUserId = isset($data['actor_user_id']) && is_string($data['actor_user_id'])
             ? strtolower($data['actor_user_id'])
             : null;
@@ -113,8 +125,10 @@ final readonly class ChatRealtimeService
         }
 
         // 目标按两个成员行现场裁决（不接受任务自带目标）；授权查 PG 真值，无本地派生状态
-        $members = ConversationMember::query()->scopes(['ofConversation' => [$conversationId]])->orderBy('user_id')->get(['user_id']);
-        if ($members->count() !== 2 || FlashService::expired($conversationId)
+        $members = ConversationMember::query()->scopes(['ofConversation' => [$conversationId]])
+            ->join('conversations', 'conversations.id', '=', 'conversation_members.conversation_id')
+            ->orderBy('user_id')->get(['user_id', 'source_type']);
+        if ($members->count() !== 2 || ($members[0]->source_type === 'FLASH_MATCH' && !FlashService::alive($conversationId))
             || $this->safety->isMutuallyBlocked($members[0]->user_id, $members[1]->user_id)) {
             return;
         }

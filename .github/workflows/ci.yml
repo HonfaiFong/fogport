@@ -43,11 +43,14 @@ jobs:
         # noinspection UndefinedParamsPresent
         with:
           php-version: '8.3'
-          extensions: pdo_pgsql, pgsql, redis, event, pcntl, sockets, bcmath
+          extensions: pdo_pgsql, pgsql, redis, event, pcntl, sockets, bcmath, gd, exif, curl
           tools: composer:v2, phpstan:2.1.17
           coverage: none
         env:
           fail-fast: 'true'
+
+      - name: Install voice processing dependencies
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg util-linux
 
       - name: Locate Composer cache
         id: composer-cache
@@ -82,7 +85,10 @@ jobs:
         run: vendor/bin/phpunit --testsuite Unit
 
       - name: Run feature tests
-        run: vendor/bin/phpunit --testsuite Feature
+        run: |
+          vendor/bin/phpunit --testsuite Feature
+          timeout 20 php tests/smoke/flash.php start | tee /tmp/flash.log
+          grep -q FLASH_WS_OK /tmp/flash.log
         env:
           IDENTITY_TEST_DB_HOST: 127.0.0.1
           IDENTITY_TEST_DB_PORT: '5432'

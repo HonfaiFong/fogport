@@ -28,9 +28,10 @@ class PushConsumer implements Consumer
     public function consume($data): void
     {
         if (!is_string($data['id'] ?? null) || !Uuid::isValid($data['id'])
+            || (array_key_exists('target', $data) && (!is_string($data['target']) || !preg_match('/^[a-f0-9]{64}$/D', $data['target'])))
             || !in_array($data['kind'] ?? null, ['chat', 'notification'], true)) {
             throw new InvalidArgumentException('离线推送任务参数无效');
         }
-        Container::get(PushDispatchService::class)->dispatch($data['kind'], $data['id']);
+        Container::get(PushDispatchService::class)->dispatch($data['kind'], $data['id'], $data['target'] ?? null);
     }
 }

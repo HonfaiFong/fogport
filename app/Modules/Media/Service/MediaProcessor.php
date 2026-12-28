@@ -75,7 +75,7 @@ final class MediaProcessor
             $decoded = stream_get_meta_data($pcm)['uri'];
             $output = stream_get_meta_data($out)['uri'];
             $probe = self::run(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
-                '-show_entries', 'stream=codec_name,profile,channels', '-of', 'json', $input]);
+                '-show_entries', 'stream=codec_name,profile,channels,duration,sample_rate', '-of', 'json', $input]);
             $streams = json_decode($probe, true, flags: JSON_THROW_ON_ERROR)['streams'];
             if (count($streams) !== 1 || ($streams[0]['codec_name'] ?? '') !== 'aac'
                 || ($streams[0]['profile'] ?? '') !== 'LC' || ($streams[0]['channels'] ?? 0) !== 1) {
@@ -84,13 +84,17 @@ final class MediaProcessor
             self::run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-xerror', '-protocol_whitelist', 'file',
                 '-f', 'mov', '-i', $input, '-t', '61', '-ar', '16000', '-ac', '1', '-f', 's16le', $decoded]);
             $size = fstat($pcm)['size'];
-            if ($size < 32000 || $size > 1920000) {
+            // AAC 尾帧可含静音补齐，容器时长必须与解码样本相差不超过一帧。
+            $seconds = (float) ($streams[0]['duration'] ?? 0);
+            $rate = (int) ($streams[0]['sample_rate'] ?? 0);
+            if ($rate < 8000 || $seconds < 1 || $seconds > 60
+                || abs($size / 32000 - $seconds) > 1024 / $rate + 0.001) {
                 throw new DomainException('语音长度超限');
             }
             self::run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-f', 's16le', '-ar', '16000', '-ac', '1',
-                '-i', $decoded, '-map_metadata', '-1', '-c:a', 'aac', '-b:a', '48k', '-f', 'mp4', $output]);
+                '-i', $decoded, '-t', (string) $seconds, '-map_metadata', '-1', '-c:a', 'aac', '-b:a', '48k', '-f', 'mp4', $output]);
 
-            return [stream_get_contents($out), ['duration_ms' => intdiv($size, 32)], null];
+            return [stream_get_contents($out), ['duration_ms' => (int) round($seconds * 1000)], null];
         } finally {
             fclose($source);
             fclose($pcm);

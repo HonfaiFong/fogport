@@ -6,8 +6,8 @@ namespace app\Modules\Media\Facade;
 
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
+use app\Modules\Media\Model\MediaAsset;
 use app\Modules\Media\Service\MediaService;
-use Illuminate\Support\Facades\DB;
 use Ramsey\Uuid\Uuid;
 
 final class MediaFacade
@@ -15,9 +15,10 @@ final class MediaFacade
     /** 必须在业务写入事务中调用。 */
     public static function bind(string $owner, string $purpose, string $id, string $resource): array
     {
-        $row = DB::table('media_assets')->where('id', $id)->where('owner_id', $owner)
+        MediaService::requireEnabled($purpose);
+        $row = MediaAsset::query()->where('id', $id)->where('owner_id', $owner)
             ->where('purpose', $purpose)->where('state', 'READY')->lockForUpdate()->first();
-        if (!$row || !DB::table('media_assets')->where('id', $id)->whereRaw('expires_at > clock_timestamp()')
+        if (!$row || !MediaAsset::query()->where('id', $id)->whereRaw('expires_at > clock_timestamp()')
             ->update(['state' => 'BOUND', 'resource_id' => $resource])) {
             throw new BusinessException(ErrorCode::MEDIA_UNAVAILABLE, '媒体未就绪或已失效', 409);
         }
@@ -32,7 +33,7 @@ final class MediaFacade
         if (!Uuid::isValid($id)) {
             throw new BusinessException(ErrorCode::NOT_FOUND, '', 404);
         }
-        $key = DB::table('media_assets')->where('id', $id)->where('purpose', $purpose)
+        $key = MediaAsset::query()->where('id', $id)->where('purpose', $purpose)
             ->where('resource_id', $resource)->where('state', 'BOUND')->value('object_key');
         if (!$key) {
             throw new BusinessException(ErrorCode::NOT_FOUND, '', 404);
@@ -45,7 +46,7 @@ final class MediaFacade
 
     public static function release(string $purpose, string $resource, ?string $id = null): void
     {
-        DB::table('media_assets')->where('resource_id', $resource)->where('purpose', $purpose)
+        MediaAsset::query()->where('resource_id', $resource)->where('purpose', $purpose)
             ->where('state', 'BOUND')->when($id !== null, fn ($q) => $q->where('id', $id))
             ->update(['state' => 'DELETE_PENDING', 'resource_id' => null]);
     }

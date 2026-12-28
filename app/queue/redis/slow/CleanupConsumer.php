@@ -23,6 +23,11 @@ class CleanupConsumer implements Consumer
 
     public function consume($data): void
     {
+        if (is_string($data['cleanup_key'] ?? null)) {
+            Container::get(MediaService::class)->cleanup($data['cleanup_key']);
+
+            return;
+        }
         if (!is_string($data['id'] ?? null) || !Uuid::isValid($data['id'])) {
             throw new InvalidArgumentException('媒体任务 ID 无效');
         }

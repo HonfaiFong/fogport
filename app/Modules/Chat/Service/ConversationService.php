@@ -11,9 +11,11 @@ use app\Modules\Chat\Enum\ConversationFolder;
 use app\Modules\Chat\Enum\ConversationPreferenceField;
 use app\Modules\Chat\Model\Conversation;
 use app\Modules\Chat\Model\ConversationMember;
+use app\Modules\Chat\Model\FlashRequest;
 use app\Modules\Chat\Model\Message;
 use app\Modules\Chat\Presenter\ConversationPresenter;
 use app\Modules\Identity\Facade\IdentityFacadeInterface;
+use app\Modules\Safety\Facade\BlockHistory;
 use app\Modules\Safety\Facade\SafetyFacadeInterface;
 use app\support\KeysetCursor;
 use app\support\UuidV7;
@@ -269,8 +271,8 @@ final readonly class ConversationService
     {
         $viewerId = strtolower($viewerId);
         $query = Message::applyUnreadPredicate(
-            DB::table('messages')
-                ->whereNotExists(DB::table('flash_requests')->whereColumn('flash_requests.conversation_id', 'messages.conversation_id'))
+            Message::query()
+                ->whereNotExists(FlashRequest::query()->whereColumn('flash_requests.conversation_id', 'messages.conversation_id'))
                 ->join('conversation_members as mine', static fn ($join) => $join
                     ->on('mine.conversation_id', '=', 'messages.conversation_id')
                     ->where('mine.user_id', '=', $viewerId))
@@ -388,7 +390,7 @@ final readonly class ConversationService
             $row = Conversation::query()->whereKey($id)->lockForUpdate()->first();
             if (!$row || $row->source_type === Conversation::SOURCE_FLASH_MATCH
                 || $this->safety->isMutuallyBlocked($userId, $peerId)
-                || !$this->identity->isUserActive($peerId)) {
+                || ($action === 'reopen' && !$this->identity->isUserActive($peerId))) {
                 throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
             }
             if ($version !== $row->close_version) {
@@ -401,16 +403,21 @@ final readonly class ConversationService
                 $row->closed_at = CarbonImmutable::now();
                 ++$row->close_version;
             } elseif ($action === 'reopen' && $row->closed_at !== null) {
-                if ($row->reopen_requested_by === $peerId) {
+                $revision = BlockHistory::current($userId, $peerId);
+                if ($row->reopen_requested_by === $peerId && $row->reopen_revision === $revision) {
                     $row->closed_at = null;
                     $row->reopen_requested_by = null;
                     ++$row->close_version;
                 } else {
                     $row->reopen_requested_by = $userId;
+                    $row->reopen_revision = $revision;
                 }
             } elseif ($action === 'withdraw' && $row->reopen_requested_by === $userId) {
                 $row->reopen_requested_by = null;
                 ++$row->close_version;
+            }
+            if ($row->reopen_requested_by === null) {
+                $row->reopen_revision = null;
             }
             if ($row->isDirty()) {
                 $row->save();
@@ -439,7 +446,9 @@ final readonly class ConversationService
             throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
         }
         /** @var \Illuminate\Database\Eloquent\Collection<string, ConversationMember> $members */
-        $members = ConversationMember::query()->scopes(['ofConversation' => [$conversationId]])->get()->keyBy('user_id');
+        $members = ConversationMember::query()->where('conversation_members.conversation_id', $conversationId)
+            ->join('conversations', 'conversations.id', '=', 'conversation_members.conversation_id')
+            ->get(['conversation_members.*', 'conversations.source_type'])->keyBy('user_id');
         $member = $members->get($userId)
             ?? throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
         // 按成员行的 user_id 属性过滤取对端：Eloquent except() 按模型主键重建字典
@@ -447,7 +456,7 @@ final readonly class ConversationService
         $peer = $members->first(static fn (ConversationMember $candidate): bool => $candidate->user_id !== $userId)
             ?? throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '会话不存在', 404);
 
-        if (FlashService::expired($conversationId)) {
+        if ($member->source_type === Conversation::SOURCE_FLASH_MATCH && !FlashService::alive($conversationId)) {
             throw new BusinessException(ErrorCode::CONVERSATION_NOT_FOUND, '闪聊已结束', 404);
         }
 

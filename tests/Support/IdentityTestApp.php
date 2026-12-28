@@ -28,7 +28,7 @@ use PDO;
 final class IdentityTestApp
 {
     /** 当前最新迁移版本（AddChatMemberPreferencesAndRecall，M10 私聊增强） */
-    public const int MIGRATION_HEAD = 20261218060000;
+    public const int MIGRATION_HEAD = 20261218070000;
 
     /** M10 之前的最后一个版本（AddDiscoveryPublicIndex，M8） */
     public const int MIGRATION_M8_HEAD = 20261217010000;

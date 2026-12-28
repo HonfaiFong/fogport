@@ -2,21 +2,24 @@
 
 namespace app\Modules\Identity\Service;
 
-use app\Modules\Media\Facade\MediaFacade;
 use app\exception\BusinessException;
 use app\exception\ErrorCode;
 use app\Modules\Identity\Contract\UserBlockCheckerInterface;
+use app\Modules\Identity\Facade\DeletionFacade;
+use app\Modules\Identity\Model\AccountDeletion;
 use app\Modules\Identity\Model\User;
 use app\Modules\Identity\Model\UserRefreshToken;
 use app\Modules\Identity\Model\UserSocialIdentity;
 use app\Modules\Identity\Presenter\ProfilePresenter;
 use app\Modules\Identity\Social\SocialVerifier;
+use app\Modules\Media\Facade\MediaFacade;
 use app\support\UuidV7;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use JsonException;
 use Ramsey\Uuid\Uuid;
+use Throwable;
 use Webman\Event\Event;
 
 /**
@@ -231,23 +234,28 @@ final readonly class AccountService
     /** 到期先落注销标记再删主体，跨模块清理由定时进程按标记重试。 */
     public function finalizeDue(): void
     {
-        $ids = User::query()->whereRaw('purge_at <= clock_timestamp()')->oldest('purge_at')->limit(100)->pluck('id');
+        $ids = User::query()->whereRaw('purge_at <= CURRENT_TIMESTAMP')
+            ->whereRaw('(purge_retry_at IS NULL OR purge_retry_at <= CURRENT_TIMESTAMP)')
+            ->oldest('purge_at')->limit(100)->pluck('id');
         foreach ($ids as $id) {
-            /** @noinspection PhpUnhandledExceptionInspection 事务自动回滚后，异常交给全局异常处理器。 */
-            DB::transaction(function () use ($id): void {
-                $user = User::query()->whereKey($id)->whereRaw('purge_at <= clock_timestamp()')->lockForUpdate()->first();
-                if (!$user) {
-                    return;
-                }
-                if ($user->status === User::STATUS_BANNED) {
-                    UserRefreshToken::query()->where('user_id', $id)->lockForUpdate()->get(['id']);
-                    $this->bannedIdentities->markUserSocialIdentities($id, 'banned_account_deleted', preserveExistingActive: true);
-                }
-                DB::table('account_deletions')->insert(['user_id' => $id]);
-                MediaFacade::release('AVATAR', $id);
-                $user->delete();
-                DB::afterCommit(static fn () => Event::emit('identity.user_deleted', ['user_id' => $id]));
-            });
+            try {
+                DB::transaction(function () use ($id): void {
+                    $user = User::query()->whereKey($id)->whereRaw('purge_at <= clock_timestamp()')->lockForUpdate()->first();
+                    if (!$user) {
+                        return;
+                    }
+                    if ($user->status === User::STATUS_BANNED) {
+                        UserRefreshToken::query()->where('user_id', $id)->lockForUpdate()->get(['id']);
+                        $this->bannedIdentities->markUserSocialIdentities($id, 'banned_account_deleted', preserveExistingActive: true);
+                    }
+                    AccountDeletion::query()->insert(['user_id' => $id]);
+                    MediaFacade::release('AVATAR', $id);
+                    $user->delete();
+                    DB::afterCommit(static fn () => Event::emit('identity.user_deleted', ['user_id' => $id]));
+                });
+            } catch (Throwable $e) {
+                DeletionFacade::retry($id, $e, true);
+            }
         }
     }
 

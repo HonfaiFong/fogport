@@ -35,7 +35,11 @@ class Crontab
     public function onWorkerStart(): void
     {
         new WorkermanCrontab('* * * * *', static function (): void {
-            MediaService::sweep();
+            try {
+                MediaService::sweep();
+            } catch (Throwable $e) {
+                Log::error('媒体巡检失败', ['exception' => $e::class]);
+            }
             Container::get(AccountService::class)->finalizeDue();
             foreach (DeletionFacade::pending() as $id) {
                 try {
@@ -44,12 +48,21 @@ class Crontab
                     InboxFacade::purge($id);
                     DeletionFacade::complete($id);
                 } catch (Throwable $e) {
-                    Log::error('注销清理待重试', ['user_id' => $id, 'exception' => $e::class]);
+                    DeletionFacade::retry($id, $e);
                 }
+            }
+            try {
+                CanDeletionFacade::flushRemovals();
+            } catch (Throwable $e) {
+                Log::error('捞罐池移除待重试', ['exception' => $e::class]);
             }
         });
         new WorkermanCrontab('*/2 * * * * *', static function (): void {
-            Container::get(FlashService::class)->sweep();
+            try {
+                Container::get(FlashService::class)->sweep();
+            } catch (Throwable $e) {
+                Log::error('闪聊巡检失败', ['exception' => $e::class]);
+            }
         });
         $this->registerSessionCleanup();
         $this->registerCanPoolMaintenance();

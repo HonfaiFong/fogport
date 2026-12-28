@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use app\Modules\Chat\Service\ChatRealtimeService;
 use app\Modules\Identity\Service\TicketStore;
 use app\support\Realtime\PushServer;
 use app\support\UuidV7;
@@ -29,6 +30,17 @@ $server->onWorkerStart = static function ($worker) use ($handler) {
 $server->onConnect = [$handler, 'onConnect'];
 $server->onMessage = [$handler, 'onMessage'];
 $server->onClose = [$handler, 'onClose'];
+
+$consumer = new Worker();
+$consumer->onWorkerStart = static function () {
+    HttpKernel::boot();
+    Timer::add(0.1, static function () {
+        $line = IdentityTestApp::redis()->command('rpop', ['{redis-queue}-waiting' . ChatRealtimeService::QUEUE]);
+        if ($line) {
+            \support\Container::get(ChatRealtimeService::class)->consume(json_decode($line, true, flags: JSON_THROW_ON_ERROR)['data']);
+        }
+    });
+};
 
 $clients = new Worker();
 $clients->onWorkerStart = static function () {

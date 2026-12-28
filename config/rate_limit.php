@@ -21,6 +21,7 @@ return [
     ],
     'media' => ['upload' => ['by' => 'user', 'limit' => 20, 'window' => 60]],
     'chat' => [
+        'flash_status' => ['by' => 'user', 'limit' => 60, 'window' => 60],
         'flash' => ['by' => 'user', 'limit' => 10, 'window' => 60],
         'create' => ['by' => 'user', 'limit' => 10, 'window' => 60],
         'send' => ['by' => 'user', 'limit' => 60, 'window' => 60],
